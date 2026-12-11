@@ -1,0 +1,4274 @@
+// 前端:配置编辑器 + 请求日志。纯 HTML/CSS/JS,无构建步骤。
+// 依赖 withGlobalTauri 提供的 window.__TAURI__。
+
+const { invoke } = window.__TAURI__.core;
+
+// ---- 全局状态 ----
+let cfg = null; // 当前配置对象
+let status = null; // 网关状态
+let logTimer = null;
+// 路由卡片折叠状态(按路由名记;无名路由用下标 "idx:N" 记)。
+const routeCollapseState = new Map();
+// 路由目标框折叠状态(键 = "路由名#目标序号";目标增删会重排,折叠态跟着序号走)。
+const targetCollapseState = new Map();
+
+// ---- 主题(默认跟随系统) ----
+const THEMES = ["system", "light", "dark"];
+let themeMode = "system";
+
+// ---- 字体大小(小/标准/大,存 localStorage,立即生效) ----
+const FONT_SIZES = ["small", "normal", "large"];
+let fontSizeMode = "normal";
+
+function systemPrefersDark() {
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+}
+
+function applyTheme() {
+  const dark = themeMode === "dark" || (themeMode === "system" && systemPrefersDark());
+  document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  // 主题下拉框在「设置」面板里,这里只同步选中值(选项文案由 renderSettings 负责)。
+  const sel = document.getElementById("themeSelect");
+  if (sel && [...sel.options].some((o) => o.value === themeMode)) sel.value = themeMode;
+}
+
+function setTheme(mode) {
+  if (!THEMES.includes(mode)) return;
+  themeMode = mode;
+  try {
+    localStorage.setItem("agent-theme", mode);
+  } catch (e) {
+    /* 隐私模式下 localStorage 不可用,忽略 */
+  }
+  applyTheme();
+}
+
+function initTheme() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem("agent-theme");
+  } catch (e) {
+    /* ignore */
+  }
+  themeMode = saved && THEMES.includes(saved) ? saved : "system";
+  applyTheme();
+  // 跟随系统时,系统主题变化实时切换。
+  if (window.matchMedia) {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = () => {
+      if (themeMode === "system") applyTheme();
+    };
+    if (mq.addEventListener) mq.addEventListener("change", onChange);
+    else if (mq.addListener) mq.addListener(onChange);
+  }
+}
+
+function applyFontSize() {
+  if (fontSizeMode === "normal") {
+    document.documentElement.removeAttribute("data-font-size");
+  } else {
+    document.documentElement.setAttribute("data-font-size", fontSizeMode);
+  }
+  // 设置页下拉框同步选中值(选项文案由 renderSettings 负责)。
+  const sel = document.getElementById("fontSizeSelect");
+  if (sel && [...sel.options].some((o) => o.value === fontSizeMode)) sel.value = fontSizeMode;
+}
+
+function setFontSize(mode) {
+  if (!FONT_SIZES.includes(mode)) return;
+  fontSizeMode = mode;
+  try {
+    localStorage.setItem("agent-font-size", mode);
+  } catch (e) {
+    /* 隐私模式下 localStorage 不可用,忽略 */
+  }
+  applyFontSize();
+}
+
+function initFontSize() {
+  let saved = null;
+  try {
+    saved = localStorage.getItem("agent-font-size");
+  } catch (e) {
+    /* ignore */
+  }
+  fontSizeMode = saved && FONT_SIZES.includes(saved) ? saved : "normal";
+  applyFontSize();
+}
+
+// ---- 通用 DOM 工具 ----
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function setStatus(text, isError) {
+  document.getElementById("statusText").textContent = text;
+  document.getElementById("statusDot").className = isError ? "dot err" : "dot";
+}
+
+function field(labelKey, inputEl) {
+  const wrap = el("div", "field");
+  const label = el("label", null, t(labelKey));
+  wrap.append(label, inputEl);
+  return wrap;
+}
+
+function textInput(value, onInput, placeholderKey) {
+  const i = el("input");
+  i.value = value ?? "";
+  if (placeholderKey) i.placeholder = t(placeholderKey);
+  i.addEventListener("input", () => onInput(i.value));
+  return i;
+}
+
+// 密钥输入框:直接显示脱敏值(如 abcd****wxyz);用户填新值则保存新值,
+// 含 **** 的掩码值保存时后端自动保留原密钥。
+function secretInput(value, onInput) {
+  const i = el("input", "secret-input");
+  i.type = "text";
+  i.value = value ?? "";
+  i.placeholder = t("placeholder_api_key");
+  i.addEventListener("input", () => onInput(i.value));
+  return i;
+}
+
+function selectInput(options, value, onChange) {
+  const s = el("select");
+  options.forEach(([v, label]) => {
+    const o = el("option", null, label);
+    o.value = v;
+    if (v === value) o.selected = true;
+    s.appendChild(o);
+  });
+  s.addEventListener("change", () => onChange(s.value));
+  return s;
+}
+
+function protocolOptions() {
+  return [
+    ["", t("protocol_auto")],
+    ["anthropic", t("protocol_anthropic")],
+    ["openai", t("protocol_openai")],
+    ["responses", t("protocol_responses")],
+    ["gemini", t("protocol_gemini")],
+  ];
+}
+
+// 按地址特征推断协议(与后端 guess_protocol 同一套规则,前端即时判断,
+// 地址输入后立刻自动适配,不用点「检测协议」或等拉取模型)。
+// 返回 "anthropic" / "openai" / "responses" / "gemini" 或 null(看不出)。
+function detectProtocolFromUrl(url) {
+  const u = String(url || "").toLowerCase();
+  if (!u.trim()) return null;
+  // 路径后缀特征(优先级最高:/v1beta/anthropic 这类明确写出协议的)。
+  if (/\/v1beta\b/.test(u) || /\/gemini\b/.test(u)) return "gemini";
+  if (/\/anthropic\b/.test(u)) return "anthropic";
+  if (/\/openai\b/.test(u)) return "openai";
+  if (/\/responses\b/.test(u)) return "responses";
+  // 域名特征。
+  if (u.includes("generativelanguage.googleapis.com") || u.includes("aiplatform.googleapis.com")) {
+    return "gemini";
+  }
+  if (u.includes("anthropic")) return "anthropic";
+  if (u.includes("openrouter.ai")) return "openai";
+  if (u.includes("deepseek")) return "openai";
+  if (u.includes("moonshot") || u.includes("bigmodel.cn") || u.includes("dashscope")) return "openai";
+  if (u.includes("minimax")) return "anthropic";
+  if (u.includes("openai.com")) return "openai";
+  if (u.includes("x.ai") || u.includes("grok")) return "openai";
+  if (u.includes("mistral.ai")) return "openai";
+  if (u.includes("together.ai") || u.includes("groq.com") || u.includes("fireworks.ai")) return "openai";
+  if (u.includes("nvidia.com") || u.includes("integrate.api.nvidia")) return "openai";
+  return null;
+}
+
+// ---- 页签 ----
+function setupTabs() {
+  document.querySelectorAll(".side-item").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".side-item").forEach((x) => x.classList.remove("active"));
+      tab.classList.add("active");
+      document.querySelectorAll(".panel").forEach((p) => p.classList.add("hidden"));
+      document.getElementById("panel-" + tab.dataset.tab).classList.remove("hidden");
+      if (tab.dataset.tab === "logs") refreshLogs();
+      if (tab.dataset.tab === "agents") loadAgentClients();
+      if (tab.dataset.tab === "update") refreshUpdatePanel();
+      if (tab.dataset.tab === "sensitive") renderSensitivePanel();
+    });
+  });
+}
+
+// ---- 更新页 ----
+// 编译时间(unix 秒)格式化成本地时间字符串。
+function formatBuildTime(ts) {
+  const n = Number(ts);
+  if (!n) return "—";
+  const d = new Date(n * 1000);
+  const p = (x) => String(x).padStart(2, "0");
+  return (
+    `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ` +
+    `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+  );
+}
+
+// 渲染更新页:版本号(0.0.<编译时间>)+ 编译时间 + 系统信息 + 更新操作。
+// 「复制诊断信息」把版本/系统/架构/程序路径打包成文本,提交 bug 时一键粘贴。
+let lastVersionInfo = {};
+async function refreshUpdatePanel() {
+  try {
+    const v = await invoke("get_version");
+    lastVersionInfo = v || {};
+    document.getElementById("updateVersion").textContent = v.version || "—";
+    document.getElementById("updateBuildTime").textContent = formatBuildTime(v.build_ts);
+    document.getElementById("updateOs").textContent = v.os || "—";
+    document.getElementById("updateArch").textContent = v.arch || "—";
+    const exeEl = document.getElementById("updateExe");
+    exeEl.textContent = v.app_exe || "—";
+    exeEl.title = v.app_exe || "";
+  } catch (e) {
+    lastVersionInfo = {};
+    document.getElementById("updateVersion").textContent = String(e);
+    document.getElementById("updateBuildTime").textContent = "—";
+  }
+  document.getElementById("updateCheckResult").textContent = "";
+}
+
+// 组装诊断信息文本(复制按钮用)。
+function bugReportText() {
+  const v = lastVersionInfo || {};
+  return [
+    `版本: ${v.version || "?"}`,
+    `编译时间: ${formatBuildTime(v.build_ts)}`,
+    `操作系统: ${v.os || "?"} (${v.arch || "?"})`,
+    `程序文件: ${v.app_exe || "?"}`,
+    `时间: ${new Date().toLocaleString()}`,
+  ].join("\n");
+}
+
+// 复制诊断信息到剪贴板(execCommand 兜底,WebView2 老内核没有 navigator.clipboard)。
+async function copyBugInfo() {
+  const text = bugReportText();
+  let ok = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    ok = true;
+  } catch (_) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.select();
+      ok = document.execCommand("copy");
+      ta.remove();
+    } catch (_) {
+      ok = false;
+    }
+  }
+  setStatus(ok ? t("bug_info_copied") : t("bug_info_copy_failed"), !ok);
+}
+
+// 检查更新:扫本机目录 + 配置的下载 URL,结果显示在更新页。
+async function checkUpdate() {
+  const out = document.getElementById("updateCheckResult");
+  out.textContent = t("update_checking");
+  try {
+    const r = await invoke("check_update");
+    out.textContent = r.available
+      ? t("update_found").replace("{v}", r.version).replace("{src}", r.source)
+      : t("update_none");
+  } catch (e) {
+    out.textContent = t("status_error") + ": " + String(e);
+  }
+}
+
+// 更新并重启:先确认,再由后端替换运行中的 exe 并拉起新版本。
+async function updateAndRestart() {
+  // 先检查拿版本号给用户确认;没更新直接提示。
+  const out = document.getElementById("updateCheckResult");
+  out.textContent = t("update_checking");
+  let r;
+  try {
+    r = await invoke("check_update");
+  } catch (e) {
+    out.textContent = t("status_error") + ": " + String(e);
+    return;
+  }
+  if (!r.available) {
+    out.textContent = t("update_none");
+    return;
+  }
+  out.textContent = t("update_found").replace("{v}", r.version).replace("{src}", r.source);
+  if (!confirm(t("update_confirm").replace("{v}", r.version))) return;
+  out.textContent = t("update_applying");
+  try {
+    await invoke("apply_update");
+    // 成功时旧进程很快退出;若还在,提示失败。
+    setTimeout(() => setStatus(t("restart_failed"), true), 8000);
+  } catch (e) {
+    out.textContent = t("restart_failed") + ": " + String(e);
+  }
+}
+
+// ---- 上游 ----
+// 供应商列表:只展示紧凑卡片(名称 + 协议/地址摘要 + 按钮),
+// 点「添加」或点某条供应商都弹出编辑弹窗,不再在列表里内联铺开表单。
+function renderUpstreams() {
+  const list = document.getElementById("upstreamsList");
+  list.innerHTML = "";
+  cfg.upstreams.forEach((u, idx) => {
+    const card = el("div", "card upstream-row");
+    if (u.enabled === false) card.classList.add("disabled");
+    const head = el("div", "card-head");
+    // 名称:单击打开编辑弹窗。
+    const nameTxt = el("span", "name-text", u.name);
+    nameTxt.title = t("provider_edit_hint");
+    nameTxt.addEventListener("click", () => openUpstreamModal(u, false));
+    head.append(nameTxt);
+    // 摘要:协议 · 地址 · 模型数。
+    const nModels = (u.models || []).length;
+    head.append(
+      el("span", "hint upstream-summary", `${u.protocol || "?"} · ${u.base_url || "—"} · ${nModels} ${t("models_count_suffix")}`)
+    );
+    const spacer = el("div", "grow");
+    head.append(spacer);
+    // 编辑按钮 → 弹窗。
+    const editBtn = el("button", "btn small", t("btn_edit"));
+    editBtn.addEventListener("click", () => openUpstreamModal(u, false));
+    head.append(editBtn);
+    // 生效 / 失效按钮。
+    const toggleBtn = el(
+      "button",
+      "btn small " + (u.enabled === false ? "ghost" : "primary"),
+      u.enabled === false ? t("btn_disable") : t("btn_enable")
+    );
+    toggleBtn.addEventListener("click", async () => {
+      u.enabled = u.enabled === false;
+      renderUpstreams();
+      // 立即落盘:卡片上的生效/失效是高频操作,只改内存的话重开应用就还原。
+      try {
+        await invoke("save_upstream", { upstream: u });
+        setStatus(t("provider_saved").replace("{n}", u.name), false);
+      } catch (e) {
+        setStatus(t("status_error") + ": " + String(e), true);
+        u.enabled = u.enabled === false; // 保存失败回滚
+        renderUpstreams();
+      }
+    });
+    head.append(toggleBtn);
+    const del = el("button", "btn small danger", t("btn_delete"));
+    del.addEventListener("click", async () => {
+      if (!confirm(t("confirm_delete"))) return;
+      cfg.upstreams.splice(idx, 1);
+      renderUpstreams();
+      // 立即落盘(删除是破坏性操作,更不能只改内存)。
+      try {
+        await invoke("save_config", { config: cfg });
+        setStatus(t("status_ok"), false);
+      } catch (e) {
+        setStatus(t("status_error") + ": " + String(e), true);
+      }
+    });
+    head.append(del);
+    card.append(head);
+    list.append(card);
+  });
+}
+
+// 构建单个供应商的表单(编辑弹窗内):协议/地址/密钥/模型/默认模型/代理/超时/插件。
+function buildUpstreamForm(u) {
+  const grid = el("div", "form-grid");
+  // 名称独占一行(表单顶部);协议挪到密钥后(名称 → 地址 → 密钥 → 协议)。
+  const nameField = field("label_name", textInput(u.name, (v) => (u.name = v)));
+  nameField.classList.add("full-row");
+  grid.append(nameField);
+  // 地址输入后自动适配协议:主动调用后端 detect_protocol 探测(去抖300ms),
+  // 推断出结果时直接改写表单协议(手动选过的不覆盖——见 protocolTouched)。
+  const protoSel = selectInput(protocolOptions(), u.protocol, (v) => {
+    u.protocol = v;
+    // 用户手动选了协议:之后地址输入不再自动改。
+    u.protocolTouched = true;
+  });
+  let detectTimer = null;
+  const urlField = textInput(u.base_url, async (v) => {
+    u.base_url = v;
+    if (detectTimer) clearTimeout(detectTimer);
+    detectTimer = setTimeout(async () => {
+      if (!v.trim()) return;
+      try {
+        const p = await invoke("detect_protocol", {
+          upstream: { base_url: v, model: (u.models || [])[0] || "" },
+        });
+        if (p && !u.protocolTouched && u.protocol !== p) {
+          u.protocol = p;
+          protoSel.value = p;
+          setStatus(t("protocol_autodetected") + ": " + p, false);
+        }
+      } catch (e) {
+        // 探测失败不阻塞输入,保持当前协议(保存时再兜底)。
+      }
+    }, 300);
+  });
+  grid.append(field("label_base_url", urlField));
+  grid.append(
+    field(
+      "label_api_key",
+      secretInput(u.api_key, (v) => (u.api_key = v))
+    )
+  );
+  grid.append(field("label_protocol", protoSel));
+  // 模型列表:表格组件(模型/别名/上下文/多模态/有效/免费/压缩),占满整行。
+  const modelsField = el("div", "field full-row");
+  modelsField.append(el("label", null, t("label_models")));
+  // 拉取模型/自动判断按钮放在模型表格前面，与搜索/全选/批量测试/删除同一工具条
+  const modelsBtnRow = el("div", "models-actions");
+  const fetchBtn = el("button", "btn small", t("btn_fetch_models"));
+  fetchBtn.addEventListener("click", () => fetchAndPickModels(u, fetchBtn, refreshModelsPicker));
+  modelsBtnRow.append(fetchBtn);
+  const detectBtn = el("button", "btn small ghost", t("btn_detect_protocol"));
+  detectBtn.addEventListener("click", async () => {
+    try {
+      const p = await invoke("detect_protocol", {
+        upstream: { base_url: u.base_url, model: (u.models || [])[0] || "" },
+      });
+      u.protocol = p;
+      protoSel.value = p;
+      setStatus(t("detect_protocol_ok") + ": " + p, false);
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  });
+  modelsBtnRow.append(detectBtn);
+  modelsField.append(modelsBtnRow);
+
+  const modelsPicker = buildModelsPicker(u);
+  modelsField.append(modelsPicker);
+  // 表格的 renderRows 在 buildModelsPicker 内部——拉取弹窗应用后要重绘表格,
+  // 用「重新构建整个 picker」代替(替换 DOM 节点,视觉一致)。
+  // 注意:这里的 u 就是调用方传入的对象;编辑弹窗场景里传的是深拷贝草稿,
+  // 新建场景里传的是孤立新对象——直接改它都是安全的。
+  const refreshModelsPicker = () => {
+    const fresh = buildModelsPicker(u);
+    modelsPicker.replaceWith(fresh);
+  };
+  const aliasHint = el("div", "hint", t("models_alias_hint"));
+  modelsField.append(aliasHint);
+  grid.append(modelsField);
+  grid.append(
+    field(
+      "label_default_model",
+      textInput(u.default_model, (v) => (u.default_model = v || null))
+    )
+  );
+  grid.append(
+    field("label_proxy", textInput(u.proxy, (v) => (u.proxy = v || null), "placeholder_proxy"))
+  );
+  grid.append(field("label_timeout", textInput(u.timeout_secs, (v) => (u.timeout_secs = Number(v) || 0))));
+  grid.append(
+    field(
+      "label_upstream",
+      textInput(u.plugin, (v) => (u.plugin = v || null))
+    )
+  );
+  return grid;
+}
+
+// 供应商编辑弹窗:新建与修改共用;保存只写这一个供应商(不动其他配置)。
+// 编辑时操作的是**副本**(模型删改/勾选等只在副本上生效),点「保存」才把
+// 副本内容写回配置对象——取消/关闭不留半成品改动。
+function openUpstreamModal(u, isNew) {
+  // 编辑已有供应商:深拷贝一份做草稿;新建时对象本来就是孤立的,直接用。
+  const draft = isNew
+    ? u
+    : JSON.parse(JSON.stringify({ ...u, protocolTouched: u.protocolTouched || false }));
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal upstream-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, isNew ? t("provider_add_title") : t("provider_edit_title")));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  body.append(buildUpstreamForm(draft));
+  modal.append(body);
+
+  const foot = el("div", "modal-foot");
+  const cancelBtn = el("button", "btn small ghost", t("models_cancel"));
+  const saveBtn = el("button", "btn small primary", t("btn_save_provider"));
+  foot.append(cancelBtn, saveBtn);
+  modal.append(foot);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  cancelBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  saveBtn.addEventListener("click", async () => {
+    if (!draft.name || !draft.name.trim()) {
+      setStatus(t("provider_name_required"), true);
+      return;
+    }
+    saveBtn.disabled = true;
+    const oldText = saveBtn.textContent;
+    saveBtn.textContent = t("saving");
+    try {
+      await invoke("save_upstream", { upstream: draft });
+      // 后端保存成功:把草稿内容写回配置对象(同一条引用,列表/路由页立即可见)。
+      Object.assign(u, draft);
+      setStatus(t("provider_saved").replace("{n}", draft.name), false);
+      renderUpstreams();
+      close();
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+      saveBtn.disabled = false;
+      saveBtn.textContent = oldText;
+    }
+  });
+
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// 路由编辑弹窗:新建与修改共用(与供应商弹窗一致)。
+// 弹窗里就是路由卡片同款表单(renderRoutes 的 grid 部分),
+// 保存只写这一条路由(整份保存,不动其他路由)。
+function openRouteModal(r, isNew) {
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal route-modal");
+  const head = el("div", "modal-head");
+  head.append(
+    el("h3", null, isNew ? t("route_add_title") : t("route_edit_title"))
+  );
+  // 路由名称输入框就在标题旁:前面加「路由名称」标签(红框位置)。
+  // 绑定草稿 name,保存时随草稿一起写;安全分类器路由名可选,普通路由保存时校验非空。
+  const nameLabel = el("span", "route-name-label", t("route_name_label"));
+  const nameInput = el("input", "route-name-input");
+  nameInput.value = r.name || "";
+  nameInput.placeholder = t("label_name");
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(nameLabel, nameInput, closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  // 编辑弹窗走深拷贝草稿:只改副本,点「保存」后端成功才 Object.assign 写回。
+  const draft = JSON.parse(JSON.stringify(r));
+  // 草稿的生效状态:旧数据 undefined 视为生效。
+  draft.enabled = draft.enabled !== false;
+  // 弹窗头部的「生效/失效」滑动开关(与卡片头部同款):只改草稿,保存才写回。
+  const dSwLab = el("label", "slide-switch");
+  const dSwInput = el("input");
+  dSwInput.type = "checkbox";
+  dSwInput.checked = draft.enabled;
+  dSwInput.title = draft.enabled ? t("target_disable") : t("target_enable");
+  const dSwText = el("span", "slide-switch-text", draft.enabled ? t("target_enable") : t("target_disable"));
+  dSwText.title = dSwInput.title;
+  dSwLab.append(dSwInput, dSwText);
+  dSwInput.addEventListener("change", () => {
+    draft.enabled = dSwInput.checked;
+    dSwInput.title = draft.enabled ? t("target_disable") : t("target_enable");
+    dSwText.textContent = draft.enabled ? t("target_enable") : t("target_disable");
+    dSwText.title = dSwInput.title;
+  });
+  head.insertBefore(dSwLab, closeBtn);
+  nameInput.addEventListener("input", () => (draft.name = nameInput.value.trim() || null));
+  // idx = cfg.routes 里的下标(新建时先 push 占位再弹窗,这里重新取)。
+  const idx = cfg.routes.indexOf(r);
+  const grid = el("div", "form-grid");
+  body.append(grid);
+  modal.append(body);
+
+  // 弹窗场景下的重绘:只重建 modal 内的 grid（不是背景面板），这样目标
+  // 添加/提供商切换等操作只刷新弹窗内容，不会把弹窗状态丢到背景。
+  const rerenderModal = () => {
+    grid.innerHTML = "";
+    buildRouteFormInto(grid, draft, idx, false, rerenderModal);
+  };
+  buildRouteFormInto(grid, draft, idx, false, rerenderModal);
+  modal.append(body);
+
+  const foot = el("div", "modal-foot");
+  const cancelBtn = el("button", "btn small ghost", t("models_cancel"));
+  const saveBtn = el("button", "btn small primary", t("btn_save_provider"));
+  foot.append(cancelBtn, saveBtn);
+  modal.append(foot);
+
+  const close = () => {
+    // 新建取消:把占位路由从列表里拿掉,不留空卡片。
+    if (isNew) {
+      const i = cfg.routes.indexOf(r);
+      if (i >= 0) cfg.routes.splice(i, 1);
+    }
+    overlay.remove();
+    renderRoutes();
+  };
+  closeBtn.addEventListener("click", close);
+  cancelBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  saveBtn.addEventListener("click", async () => {
+    if (draft.kind !== "classifier" && !draft.name?.trim()) {
+      setStatus(t("route_name_required"), true);
+      return;
+    }
+    saveBtn.disabled = true;
+    const oldText = saveBtn.textContent;
+    saveBtn.textContent = t("saving");
+    try {
+      // 先把草稿副本写回活对象(cfg.routes[idx])，再保存整份配置。
+      // 否则 save_config 发出去的 cfg 里路由还是旧值，取消选中等改动不会落盘。
+      Object.assign(r, draft);
+      await invoke("save_config", { config: cfg });
+      setStatus(t("route_saved"), false);
+      close();
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+      saveBtn.disabled = false;
+      saveBtn.textContent = oldText;
+    }
+  });
+
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// ---- 模型多选组件 ----
+// 表格形式:模型 | 别名 | 上下文长度 | 是否有效 | 是否免费 | 上下文压缩 | 是否选中。
+// 表头可按输入过滤,「全选」勾选过滤后的所有行;每行可直接编辑。
+function buildModelsPicker(u) {
+  const wrap = el("div", "models-picker");
+  const metaOf = (m) => {
+    const map = u.model_meta || (u.model_meta = {});
+    return map[m] || (map[m] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false });
+  };
+
+  // 表头排序状态。
+  let sortKey = null; // 当前排序列的字段名
+  let sortDir = 1; // 1=升序, -1=降序
+
+  const table = el("table", "model-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  const cols = ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_image", "label_model_multimodal", "label_model_compact"];
+  const colFields = ["name", "alias", "ctx", "valid", "free", "image", "multimodal", "compact"];
+  const colLabels = {
+    name: t("label_model_name"),
+    alias: t("label_model_alias"),
+    ctx: t("label_model_ctx"),
+    valid: t("label_model_valid"),
+    free: t("label_model_free"),
+    image: t("label_model_image"),
+    multimodal: t("label_model_multimodal"),
+    compact: t("label_model_compact"),
+  };
+  cols.forEach((k, i) => {
+    const th = el("th", null, `${t(k)}  `);
+    // 排序箭头。
+    const arrow = el("span", "sort-arrow");
+    th.append(arrow);
+    th.style.cursor = "pointer";
+    th.title = t("sort_hint").replace("{col}", colLabels[colFields[i]]);
+    th.addEventListener("click", () => {
+      if (sortKey === colFields[i]) {
+        sortDir = -sortDir;
+      } else {
+        sortKey = colFields[i];
+        sortDir = 1;
+      }
+      renderRows();
+      renderHeaderArrows();
+    });
+    htr.append(th);
+  });
+  const renderHeaderArrows = () => {
+    [...htr.children].forEach((child, i) => {
+      const arrow = child.querySelector(".sort-arrow");
+      if (!arrow) return;
+      if (sortKey === colFields[i]) {
+        arrow.textContent = sortDir === 1 ? " ▲" : " ▼";
+      } else {
+        arrow.textContent = "";
+      }
+    });
+  };
+  htr.append(el("th", null, t("label_model_selected")));
+  htr.append(el("th", null, ""));
+  thead.append(htr);
+  table.append(thead);
+
+  const tbody = el("tbody");
+  const rows = [];
+  let filterText = "";
+
+  const renderRows = () => {
+    tbody.innerHTML = "";
+    rows.length = 0;
+    const list = u.models || [];
+    if (!list.length) {
+      const tr = el("tr");
+      const td = el("td", "hint", t("models_none_selected"));
+      td.colSpan = 10;
+      tr.append(td);
+      tbody.append(tr);
+      return;
+    }
+    // 应用表头排序。
+    const sortable = [...list];
+    if (sortKey) {
+      sortable.sort((a, b) => {
+        const ma = metaOf(a);
+        const mb = metaOf(b);
+        let va, vb;
+        switch (sortKey) {
+          case "name": va = a; vb = b; break;
+          case "alias": va = (ma.alias || "").toLowerCase(); vb = (mb.alias || "").toLowerCase(); break;
+          case "ctx": va = ma.context_window || 0; vb = mb.context_window || 0; break;
+          case "valid": va = ma.valid === false ? 0 : 1; vb = mb.valid === false ? 0 : 1; break;
+          case "free": va = ma.free ? 1 : 0; vb = mb.free ? 1 : 0; break;
+          case "image": va = ma.image ? 1 : 0; vb = mb.image ? 1 : 0; break;
+          case "multimodal": va = ma.multimodal ? 1 : 0; vb = mb.multimodal ? 1 : 0; break;
+          case "compact": va = ma.compact ? 1 : 0; vb = mb.compact ? 1 : 0; break;
+          default: va = a; vb = b;
+        }
+        if (va < vb) return -sortDir;
+        if (va > vb) return sortDir;
+        return 0;
+      });
+    } else {
+      sortable.sort((a, b) => a.localeCompare(b));
+    }
+    sortable.forEach((m) => {
+      const meta = metaOf(m);
+      const publicName = (meta.alias && meta.alias.trim()) || m;
+      const tr = el("tr", "model-row");
+      // 模型(上游名)。
+      const nameTd = el("td");
+      const nameInput = el("input", "cell-input");
+      nameInput.value = m;
+      nameInput.title = publicName !== m ? `${t("label_model_alias")}: ${publicName}` : "";
+      nameInput.addEventListener("change", () => renameModel(u, m, nameInput.value.trim()));
+      nameTd.append(nameInput);
+      tr.append(nameTd);
+      // 别名(公开名),留空则公开名 = 模型名。
+      const aliasTd = el("td");
+      const aliasInput = el("input", "cell-input");
+      aliasInput.value = meta.alias || "";
+      aliasInput.placeholder = t("models_alias_placeholder");
+      aliasInput.addEventListener("change", () => {
+        const v = aliasInput.value.trim();
+        if (v) meta.alias = v;
+        else delete meta.alias;
+        renderRows();
+      });
+      aliasTd.append(aliasInput);
+      tr.append(aliasTd);
+      // 上下文长度。
+      const ctxTd = el("td");
+      const ctxInput = el("input", "cell-input");
+      ctxInput.value = meta.context_window || "";
+      ctxInput.placeholder = t("models_ctx_placeholder");
+      ctxInput.addEventListener("change", () => {
+        const v = Number(ctxInput.value.trim());
+        meta.context_window = v > 0 ? v : null;
+      });
+      ctxTd.append(ctxInput);
+      tr.append(ctxTd);
+      // 是否有效(与「选中」同源:都是 meta.valid,双列任一改动同步另一列)。
+      const validTd = el("td", "cell-center");
+      const validCb = el("input");
+      validCb.type = "checkbox";
+      validCb.checked = meta.valid !== false;
+      validCb.addEventListener("change", () => {
+        meta.valid = validCb.checked;
+        selCb.checked = validCb.checked;
+        tr.classList.toggle("model-invalid", !validCb.checked);
+      });
+      validTd.append(validCb);
+      tr.append(validTd);
+      // 是否免费。
+      const freeTd = el("td", "cell-center");
+      const freeCb = el("input");
+      freeCb.type = "checkbox";
+      freeCb.checked = !!meta.free;
+      freeCb.addEventListener("change", () => {
+        meta.free = freeCb.checked;
+      });
+      freeTd.append(freeCb);
+      tr.append(freeTd);
+      // 是否支持图片(多模态视觉输入)。
+      const imgTd = el("td", "cell-center");
+      const imgCb = el("input");
+      imgCb.type = "checkbox";
+      imgCb.checked = !!meta.image;
+      imgCb.title = t("label_model_image");
+      imgCb.addEventListener("change", () => {
+        meta.image = imgCb.checked;
+      });
+      imgTd.append(imgCb);
+      tr.append(imgTd);
+      // 是否多模态(图像/音频/视频输入)。
+      const mmTd = el("td", "cell-center");
+      const mmCb = el("input");
+      mmCb.type = "checkbox";
+      mmCb.checked = !!meta.multimodal;
+      mmCb.title = t("label_model_multimodal");
+      mmCb.addEventListener("change", () => {
+        meta.multimodal = mmCb.checked;
+      });
+      mmTd.append(mmCb);
+      tr.append(mmTd);
+      // 上下文压缩(请求超过上下文窗口时网关自动截断早期消息)。
+      const compactTd = el("td", "cell-center");
+      const compactCb = el("input");
+      compactCb.type = "checkbox";
+      compactCb.checked = !!meta.compact;
+      compactCb.title = t("models_compact_hint");
+      compactCb.addEventListener("change", () => {
+        meta.compact = compactCb.checked;
+      });
+      compactTd.append(compactCb);
+      tr.append(compactTd);
+      // 是否选中(与「有效」同源:都是 meta.valid,双列任一改动同步另一列)。
+      const selTd = el("td", "cell-center");
+      const selCb = el("input");
+      selCb.type = "checkbox";
+      selCb.checked = meta.valid !== false;
+      selCb.addEventListener("change", () => {
+        meta.valid = selCb.checked;
+        validCb.checked = selCb.checked;
+        tr.classList.toggle("model-invalid", !selCb.checked);
+      });
+      selTd.append(selCb);
+      tr.append(selTd);
+      // 删除。
+      const opTd = el("td", "cell-ops");
+      const del = el("button", "btn small danger", "×");
+      del.addEventListener("click", () => {
+        u.models = (u.models || []).filter((x2) => x2 !== m);
+        if (u.model_meta) delete u.model_meta[m];
+        renderRows();
+      });
+      opTd.append(del);
+      tr.append(opTd);
+      if (meta.valid === false) tr.classList.add("model-invalid");
+      // 过滤。
+      const hit = !filterText || m.toLowerCase().includes(filterText) || (meta.alias || "").toLowerCase().includes(filterText);
+      tr.style.display = hit ? "" : "none";
+      tbody.append(tr);
+      rows.push({ tr, m, meta, validCb, selCb, imgCb });
+    });
+    renderHeaderArrows();
+  };
+  renderRows();
+  table.append(tbody);
+
+  // 过滤输入 + 全选。
+  const toolRow = el("div", "model-toolbar");
+  const filter = el("input", "model-filter inline");
+  filter.placeholder = t("models_filter_placeholder");
+  filter.addEventListener("input", () => {
+    filterText = filter.value.trim().toLowerCase();
+    rows.forEach(({ tr, m, meta }) => {
+      const hit =
+        !filterText ||
+        m.toLowerCase().includes(filterText) ||
+        (meta.alias || "").toLowerCase().includes(filterText);
+      tr.style.display = hit ? "" : "none";
+    });
+  });
+  const selectAll = el("button", "btn small ghost", t("models_select_all"));
+  selectAll.addEventListener("click", () => {
+    rows.forEach(({ validCb, m, meta }) => {
+      const hit = !filterText || m.toLowerCase().includes(filterText) || (meta.alias || "").toLowerCase().includes(filterText);
+      if (!hit) return;
+      meta.valid = true;
+      validCb.checked = true;
+      validCb.closest("tr").classList.remove("model-invalid");
+    });
+    renderRows();
+  });
+  toolRow.append(filter, selectAll);
+  // 批量测试:逐个向上游发最小对话请求测试有效性，并同时测试是否支持图片。
+  // 有效=绿、无效=红，写回「有效」列；图片支持=绿、不支持=红，写回「图片」列。
+  const testBtn = el("button", "btn small ghost", t("btn_test_models"));
+  let testing = false;
+  testBtn.addEventListener("click", async () => {
+    if (testing) return;
+    if (!(u.models || []).length) {
+      setStatus(t("models_none"), true);
+      return;
+    }
+    testing = true;
+    testBtn.disabled = true;
+    const oldText = testBtn.textContent;
+    testBtn.textContent = t("testing_models");
+    // 过滤后的可见行才测试(用户可能只想测一部分)。
+    const visible = rows.filter(
+      ({ tr }) => tr.style.display !== "none"
+    );
+    let okCount = 0;
+    let imgOkCount = 0;
+    for (const { tr, m, meta, validCb, imgCb } of visible) {
+      // 1) 普通有效性测试。
+      try {
+        const res = await invoke("test_models", {
+          upstream: { ...u, models: [m] },
+        });
+        const r = (res && res[0]) || {};
+        const ok = !!r.ok;
+        meta.valid = ok;
+        validCb.checked = ok;
+        tr.classList.toggle("model-test-ok", ok);
+        tr.classList.toggle("model-test-fail", !ok);
+        if (ok) okCount++;
+        else tr.title = r.error || `HTTP ${r.status ?? ""}`;
+      } catch (e) {
+        meta.valid = false;
+        validCb.checked = false;
+        tr.classList.add("model-test-fail");
+        tr.title = String(e);
+      }
+      // 2) 图片解析测试。
+      try {
+        const res = await invoke("test_models_image", {
+          upstream: { ...u, models: [m] },
+        });
+        const r = (res && res[0]) || {};
+        const ok = !!r.ok;
+        meta.image = ok;
+        if (imgCb) imgCb.checked = ok;
+        tr.classList.toggle("model-test-image-ok", ok);
+        tr.classList.toggle("model-test-image-fail", !ok);
+        if (ok) imgOkCount++;
+      } catch (e) {
+        meta.image = false;
+        if (imgCb) imgCb.checked = false;
+        tr.classList.add("model-test-image-fail");
+      }
+    }
+    testBtn.disabled = false;
+    testBtn.textContent = oldText;
+    testing = false;
+    setStatus(
+      t("test_models_done").replace("{ok}", okCount).replace("{n}", visible.length)
+        + "  " + t("test_models_image_done").replace("{ok}", imgOkCount).replace("{n}", visible.length),
+      false
+    );
+  });
+  toolRow.append(testBtn);
+  // 删除所有模型。
+  const clearAll = el("button", "btn small danger", t("models_clear_all"));
+  clearAll.addEventListener("click", () => {
+    if (!confirm(t("confirm_clear_models"))) return;
+    u.models = [];
+    u.model_meta = {};
+    renderRows();
+  });
+  toolRow.append(clearAll);
+  // 工具行放在模型表格上方(搜索/全选/批量测试/删除所有模型紧贴列表)。
+  wrap.append(toolRow);
+  wrap.append(table);
+
+  // 手动添加一行。
+  const inputRow = el("div", "model-input-row");
+  const input = el("input");
+  input.placeholder = t("models_add_placeholder");
+  const addModel = () => {
+    const v = input.value.trim();
+    if (v && !(u.models || []).includes(v)) {
+      u.models = [...(u.models || []), v];
+      renderRows();
+    }
+    input.value = "";
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addModel();
+    }
+  });
+  const addBtn = el("button", "btn small ghost", t("models_add"));
+  addBtn.addEventListener("click", addModel);
+  inputRow.append(input, addBtn);
+  wrap.append(inputRow);
+
+  // 选择模型按钮(打开勾选对话框)。
+  const pickBtn = el("button", "btn small ghost", t("btn_select_models"));
+  pickBtn.addEventListener("click", () => openModelPicker(u, u.models || [], renderRows));
+  wrap.append(pickBtn);
+
+  return wrap;
+}
+
+// 重命名上游模型:同步迁移 model_meta 里的键。
+function renameModel(u, oldName, newName) {
+  if (!newName || newName === oldName) return;
+  const map = u.model_meta || {};
+  if (map[newName]) return; // 已存在同名模型,不覆盖。
+  const meta = map[oldName];
+  delete map[oldName];
+  if (meta) map[newName] = meta;
+  u.models = (u.models || []).map((x) => (x === oldName ? newName : x));
+  renderUpstreams();
+}
+
+// 补全上游地址:补协议头、剥掉末尾的 /v1 /v1beta /openai /anthropic 等路径后缀,
+// 拼模型列表端点时由后端统一处理。返回 {url, changed}。
+function normalizeBaseUrl(raw) {
+  let url = (raw || "").trim();
+  const orig = url;
+  if (!url) return { url, changed: false };
+  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
+  url = url.replace(/\/+$/, "");
+  url = url.replace(/\/(v1|v1beta|v1beta1|openai|anthropic)$/i, "");
+  return { url, changed: url !== orig };
+}
+
+async function fetchAndPickModels(u, btn, onApplied) {
+  if (!u.base_url || !u.base_url.trim()) {
+    setStatus(t("fetch_models_fail") + ": 请先填写地址", true);
+    alert(t("fetch_models_fail") + ": 请先填写地址");
+    return;
+  }
+  // 地址自动补全(补 https://、剥 /v1 等后缀)只用于本次请求,不改写用户输入的地址。
+  const norm = normalizeBaseUrl(u.base_url);
+  btn.disabled = true;
+  const oldText = btn.textContent;
+  btn.textContent = t("fetching_models");
+  // 状态栏带上供应商名与目标地址,网络慢/不通时用户能看到在拉谁(而不是"没反应")。
+  setStatus(`${t("fetching_models")} [${u.name || "?"} → ${norm.url}]`, false);
+  let models = [];
+  try {
+    models = await invoke("fetch_models", {
+      upstream: {
+        name: u.name || "",
+        protocol: u.protocol,
+        base_url: norm.url,
+        api_key: u.api_key,
+        proxy: u.proxy,
+      },
+    });
+  } catch (e) {
+    const msg = t("fetch_models_fail") + " [" + (u.name || "?") + "]: " + String(e);
+    setStatus(msg, true);
+    // 编辑弹窗盖着页面,底部状态栏看不见——失败必须弹窗,否则像"没反应"。
+    alert(msg);
+    btn.disabled = false;
+    btn.textContent = oldText;
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = oldText;
+
+  if (!models.length) {
+    setStatus(t("models_none"), true);
+    alert(t("models_none"));
+    return;
+  }
+
+  // 拉取成功后自动对每个模型执行有效性测试(最小对话请求),结果写回 meta.valid。
+  // 失败的模型不影响后续选择,仅在模型选择对话框里通过行标记体现。
+  const testedMeta = {}; // modelId -> ok
+  const testBtnText = btn.textContent;
+  btn.textContent = t("testing_models");
+  btn.disabled = true;
+  try {
+    for (const m of models) {
+      const mid = typeof m === "string" ? m : m.id;
+      try {
+        const res = await invoke("test_models", {
+          upstream: { ...u, models: [mid] },
+        });
+        const r = (res && res[0]) || {};
+        testedMeta[mid] = !!r.ok;
+      } catch (e) {
+        testedMeta[mid] = false;
+      }
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = testBtnText;
+  }
+
+  // onApplied:勾选应用后的重绘回调(编辑弹窗里传模型表格的 renderRows,
+  // 让新模型立刻可见;顶层调用没有表格回调,传 null)。
+  openModelPicker(u, models, onApplied || null, testedMeta);
+  setStatus(t("fetch_models_ok").replace("{n}", models.length), false);
+}
+
+// 模型条目统一成 {id, context_window?, free?}:后端返回对象数组,老数据是纯字符串。
+function toModelEntries(models) {
+  return (models || []).map((m) =>
+    typeof m === "string" ? { id: m, context_window: null, free: false, multimodal: false } : { multimodal: false, ...m }
+  );
+}
+
+// 上下文窗口的短标注,如 "1M" / "200K"。
+function modelCtxLabel(n) {
+  n = Number(n);
+  if (!n) return "";
+  const short =
+    n >= 1000000 ? (n / 1000000).toFixed(n % 1000000 ? 1 : 0) + "M" : Math.round(n / 1000) + "K";
+  return short;
+}
+
+// 弹出模型选择对话框:勾选需要的模型后应用。
+// onApplied:应用成功后的回调(编辑弹窗里的模型表格用重绘自己,
+// 否则勾选的新模型要关掉弹窗重开才显示)。
+// testedMeta:拉取后自动批量测试得到的 modelId -> ok 映射,用于行着色并写回 meta.valid。
+function openModelPicker(u, models, onApplied, testedMeta) {
+  const entries = toModelEntries(models);
+  // 已选中的:现有的普通模型名(别名映射默认也勾上)。
+  const existing = new Set(u.models || []);
+  const chosen = new Set(entries.filter((e) => existing.has(e.id)).map((e) => e.id));
+
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal model-picker-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, t("btn_select_models")));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  // 筛选行：只保留关键字输入（去掉「全部/多模态/免费/已选」下拉，列表本身已够长）。
+  const filterRow = el("div", "model-picker-filter-row");
+  const filter = el("input", "model-filter");
+  filter.placeholder = t("models_filter_placeholder");
+  filterRow.append(filter);
+  body.append(filterRow);
+
+  const list = el("div", "model-list");
+  const boxes = [];
+  const mmStates = {}; // id → 多模态复选框状态,应用时写入 model_meta。
+  const metaOfEntry = new Map(entries.map((e) => [e.id, e]));
+  const addModelRow = (e) => {
+    const row = el("label", "model-item");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = chosen.has(e.id);
+    cb.addEventListener("change", () => {
+      if (cb.checked) chosen.add(e.id);
+      else chosen.delete(e.id);
+    });
+    row.append(cb, el("span", "model-name", e.id));
+    if (e.context_window) {
+      row.append(el("span", "model-ctx", modelCtxLabel(e.context_window)));
+    }
+    if (e.free) {
+      row.append(el("span", "model-free", t("label_model_free")));
+    }
+    // 自动批量测试得到的有效性标记:行标记(有效/无效)。
+    const tested = testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, e.id);
+    if (tested) {
+      const ok = !!testedMeta[e.id];
+      row.classList.toggle("model-test-ok", ok);
+      row.classList.toggle("model-test-fail", !ok);
+    }
+    // 多模态复选框:上游带模态信息的默认勾上,可手动改。
+    const mmCb = el("input", "model-item-mm");
+    mmCb.type = "checkbox";
+    mmCb.checked = !!e.multimodal;
+    mmCb.title = t("label_model_multimodal");
+    mmCb.addEventListener("change", () => {
+      mmStates[e.id] = mmCb.checked;
+    });
+    mmStates[e.id] = !!e.multimodal;
+    mmCb.addEventListener("click", (ev) => ev.stopPropagation());
+    row.append(mmCb);
+    list.append(row);
+    boxes.push({ cb, m: e.id });
+  };
+  entries.forEach(addModelRow);
+  body.append(list);
+  modal.append(body);
+
+  // 过滤:关键字 + 类型条件叠加。
+  const applyFilter = () => {
+    const q = filter.value.trim().toLowerCase();
+    const kind = kindSel.value;
+    boxes.forEach(({ cb, m }) => {
+      const e = metaOfEntry.get(m) || {};
+      let hit = !q || m.toLowerCase().includes(q);
+      if (hit && kind === "mm") hit = !!e.multimodal;
+      if (hit && kind === "free") hit = !!e.free;
+      if (hit && kind === "chosen") hit = chosen.has(m);
+      cb.parentElement.style.display = hit ? "" : "none";
+    });
+  };
+  filter.addEventListener("input", applyFilter);
+
+  // 手工添加不在列表里的模型(如上游刚发布、列表接口还没收录的)。
+  const addRow = el("div", "model-picker-add-row");
+  const addInput = el("input", "model-filter");
+  addInput.placeholder = t("models_picker_add_placeholder");
+  const addBtn = el("button", "btn small ghost", t("models_picker_add_btn"));
+  const addManual = () => {
+    const name = addInput.value.trim();
+    if (!name) return;
+    if (boxes.some((b) => b.m === name)) {
+      // 已在列表里:直接勾上并选中。
+      const b = boxes.find((x) => x.m === name);
+      b.cb.checked = true;
+      chosen.add(name);
+    } else {
+      const entry = { id: name, context_window: null, free: false, multimodal: false };
+      entries.push(entry);
+      metaOfEntry.set(name, entry);
+      addModelRow(entry);
+      chosen.add(name);
+      // 手工输入的行勾上并滚动到位。
+      const last = boxes[boxes.length - 1];
+      last.cb.checked = true;
+      last.cb.parentElement.scrollIntoView({ block: "nearest" });
+    }
+    addInput.value = "";
+    applyFilter();
+  };
+  addBtn.addEventListener("click", addManual);
+  addInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      addManual();
+    }
+  });
+  addRow.append(addInput, addBtn);
+  body.append(addRow);
+
+  const foot = el("div", "modal-foot");
+  const selectAll = el("button", "btn small ghost", t("models_select_all"));
+  selectAll.addEventListener("click", () => {
+    // 只全选当前过滤后可见的行(与供应商模型表格一致)。
+    boxes.forEach(({ cb, m }) => {
+      if (cb.parentElement.style.display === "none") return;
+      cb.checked = true;
+      chosen.add(m);
+    });
+  });
+  const cancelBtn = el("button", "btn small ghost", t("models_cancel"));
+  const okBtn = el("button", "btn small primary", t("models_apply"));
+  foot.append(selectAll, cancelBtn, okBtn);
+  modal.append(foot);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  cancelBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  okBtn.addEventListener("click", () => {
+    // 保留已有模型(含别名),把新勾选的加进来。
+    const merged = [...new Set([...(u.models || []), ...chosen])];
+    u.models = merged;
+    // 把拉取到的上下文窗口 / 免费标记写入 model_meta。
+    // 带上下文长度的模型默认勾选「压缩」(网关在其超限时自动截断)。
+    const map = u.model_meta || (u.model_meta = {});
+    entries.forEach((e) => {
+      if (!chosen.has(e.id)) return;
+      const meta = map[e.id] || (map[e.id] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false });
+      if (e.context_window) {
+        meta.context_window = e.context_window;
+        meta.compact = true;
+      }
+      if (e.free) meta.free = true;
+      if (mmStates[e.id] != null) meta.multimodal = mmStates[e.id];
+      // 拉取后自动批量测试的结果:写回「有效」列。
+      if (testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, e.id)) {
+        meta.valid = !!testedMeta[e.id];
+      }
+    });
+    // 先回调(编辑弹窗里的模型表格重绘,新模型立即可见),再重绘列表页。
+    if (typeof onApplied === "function") onApplied();
+    renderUpstreams();
+    close();
+  });
+
+  overlay.append(modal);
+  document.body.append(overlay);
+  filter.focus();
+}
+
+// ---- 路由 ----
+// SSID 多选组件:下拉展开复选框列表,勾选即写入路由的 network 条件。
+// 列表来自后端探测的「可见 + 已保存 + 当前连接」的 Wi-Fi;
+// 已配置但列表里没有的(比如别的机器上的名字)也保留,可继续编辑。
+function ssidMultiSelect(selected, onChange) {
+  const cur = selected.slice();
+  const wrap = el("div", "ssid-select");
+  // 选择变化时把最新列表回写到调用方持有的字段(不回写则重绘/保存后丢失)。
+  const notify = () => {
+    if (onChange) onChange(cur.slice());
+  };
+  // 触发按钮:显示已选数量/名称。
+  const btn = el("button", "btn small ghost ssid-btn");
+  const syncBtn = () => {
+    btn.textContent = cur.length
+      ? t("ssid_selected").replace("{n}", cur.length) + ": " + cur.join(", ")
+      : t("ssid_pick");
+  };
+  syncBtn();
+  const panel = el("div", "ssid-panel");
+  const boxes = [];
+  const toggle = (name, on) => {
+    const i = cur.indexOf(name);
+    if (on && i < 0) cur.push(name);
+    if (!on && i >= 0) cur.splice(i, 1);
+    syncBtn();
+    notify();
+  };
+  const buildRows = (names, curName) => {
+    panel.innerHTML = "";
+    boxes.length = 0;
+    names.forEach((n) => {
+      const lab = el("label", "model-item");
+      const cb = el("input");
+      cb.type = "checkbox";
+      cb.checked = cur.includes(n);
+      cb.addEventListener("change", () => toggle(n, cb.checked));
+      boxes.push(cb);
+      lab.append(cb, el("span", "model-name", n));
+      // 当前连接的网络加标记(排序在最前)。
+      if (curName && n === curName) lab.append(el("span", "flow-item-on", " ●"));
+      panel.append(lab);
+    });
+    if (!names.length) panel.append(el("div", "hint", t("ssid_none")));
+  };
+  // 点开时才向后端探测一次;点组件外部或按 Esc 时收起。
+  const onDocDown = (ev) => {
+    if (!wrap.contains(ev.target)) closePanel();
+  };
+  const onKey = (ev) => {
+    if (ev.key === "Escape") closePanel();
+  };
+  const closePanel = () => {
+    if (panel.style.display === "none") return;
+    panel.style.display = "none";
+    document.removeEventListener("mousedown", onDocDown, true);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  btn.addEventListener("click", async () => {
+    const open = panel.style.display !== "none";
+    if (open) {
+      closePanel();
+      return;
+    }
+    panel.style.display = "";
+    document.addEventListener("mousedown", onDocDown, true);
+    document.addEventListener("keydown", onKey, true);
+    if (!panel.dataset.loaded) {
+      panel.innerHTML = "";
+      panel.append(el("div", "hint", t("ssid_loading")));
+      try {
+        const names = await invoke("list_wifi_networks");
+        // 默认勾选当前连接的网络(用户还没勾过任何一项时);
+        // 已选但探测不到的也列出来(避免取消勾选后找不回)。
+        if (!cur.length) {
+          try {
+            const curSsid = await invoke("current_wifi_ssid");
+            if (curSsid && !cur.includes(curSsid)) {
+              cur.push(curSsid);
+              syncBtn();
+              notify();
+            }
+          } catch { /* 探测失败不影响列表展示 */ }
+        }
+        cur.forEach((s) => {
+          if (!names.includes(s)) names.push(s);
+        });
+        // 当前连接的排最前(带标记)。
+        let curName = "";
+        try {
+          curName = await invoke("current_wifi_ssid");
+        } catch { /* 忽略 */ }
+        if (curName && names.includes(curName)) {
+          names.splice(names.indexOf(curName), 1);
+          names.unshift(curName);
+        }
+        buildRows(names, curName);
+        panel.dataset.loaded = "1";
+      } catch (e) {
+        panel.innerHTML = "";
+        panel.append(el("div", "hint", String(e)));
+      }
+    }
+  });
+  wrap.append(btn, panel);
+  panel.style.display = "none";
+  return wrap;
+}
+
+// 某供应商的有效模型列表(enabled 且 model_meta.valid 不为 false)。
+function validModelsOf(upstreamName) {
+  const u = (cfg.upstreams || []).find((x) => x.name === upstreamName);
+  if (!u || u.enabled === false) return [];
+  return (u.models || []).filter((mm) => {
+    const meta = (u.model_meta || {})[mm];
+    return !meta || meta.valid !== false;
+  });
+}
+
+function renderRoutes() {
+  const list = document.getElementById("routesList");
+  list.innerHTML = "";
+  // 卡片顺序 = 匹配顺序:按优先级从高到低渲染(后端 resolve_all 也是优先级大者先匹配,
+  // 稳定排序保证同优先级按配置顺序)。上面的卡片优先匹配,下面用 ↑/↓ 调整。
+  const ordered = cfg.routes
+    .map((r, idx) => ({ r, idx }))
+    .sort((a, b) => (b.r.priority || 0) - (a.r.priority || 0));
+  // ↑/↓ 调整匹配顺序:交换相邻卡片位置,并把优先级规范成自上而下递减
+  // (视觉顺序 = 匹配顺序 = 优先级顺序,最高优先级在最上面)。立即落盘。
+  const moveRoute = (from, to) => {
+    if (to < 0 || to >= ordered.length || from === to) return;
+    const snapshot = cfg.routes.slice();
+    const oldPrio = cfg.routes.map((x) => x.priority || 0);
+    const item = ordered.splice(from, 1)[0];
+    ordered.splice(to, 0, item);
+    // 数组顺序同步为视觉顺序;优先级自上而下递减(顶 = N-1,底 = 0)。
+    cfg.routes = ordered.map((o) => o.r);
+    ordered.forEach((o, i) => (o.r.priority = ordered.length - 1 - i));
+    renderRoutes();
+    invoke("save_config", { config: cfg })
+      .then(() => setStatus(t("status_ok"), false))
+      .catch((e) => {
+        setStatus(t("status_error") + ": " + String(e), true);
+        cfg.routes = snapshot;
+        cfg.routes.forEach((x, i) => (x.priority = oldPrio[i]));
+        renderRoutes();
+      });
+  };
+  ordered.forEach(({ r, idx }, pos) => {
+    const m = r.match || (r.match = {});
+    // 兼容旧数据:targets 为空时从 upstream/model 生成单目标。
+    if (!Array.isArray(r.targets) || !r.targets.length) {
+      r.targets = [{ upstream: r.upstream || "", models: r.model ? [r.model] : [], model: null }];
+    }
+    // 目标里的旧 `model` 字段迁移到 `models` 列表。
+    r.targets.forEach((tg) => {
+      if (!Array.isArray(tg.models)) tg.models = [];
+      if (!tg.models.length && tg.model) {
+        tg.models = [tg.model];
+        tg.model = null;
+      }
+    });
+    const card = el("div", "card");
+    const head = el("div", "card-head");
+    // 路由种类:普通转发路由 / 安全分类器路由(特殊路由)。
+    const isClassifier = r.kind === "classifier";
+    if (isClassifier) card.classList.add("classifier-card");
+    // 折叠指示箭头:❯ 折叠 / ❮ 展开,单击切换(与 AI 供应商一致)。
+    const arrow = el("span", "collapse-arrow", "❯");
+    arrow.title = t("provider_collapse_hint");
+    // 名称:折叠时是纯文字,展开时才变成可编辑的输入框。
+    const nameHolder = el("span", "name-holder");
+    head.append(arrow, nameHolder);
+    // 折叠状态按路由名记;无名路由退化成按下标记。
+    const stateKey = () => (r.name ? "name:" + r.name : "idx:" + idx);
+    if (!routeCollapseState.has(stateKey())) routeCollapseState.set(stateKey(), true);
+    if (routeCollapseState.get(stateKey())) card.classList.add("collapsed");
+    const isCollapsed = () => card.classList.contains("collapsed");
+    const renderName = () => {
+      nameHolder.innerHTML = "";
+      if (isCollapsed()) {
+        // 折叠:纯文字展示,单击弹出编辑弹窗(与供应商一致)。
+        const txt = el("span", "name-text", r.name || t("route_unnamed"));
+        txt.title = t("provider_edit_hint");
+        txt.addEventListener("click", () => openRouteModal(r, false));
+        nameHolder.append(txt);
+        if (isClassifier) nameHolder.append(el("span", "route-badge", t("route_kind_classifier")));
+      } else {
+        // 展开:可编辑输入框,双击折叠。
+        const nameInput = textInput(r.name || "", (v) => {
+          // 改名时同步折叠状态表的键,避免折叠状态丢失。
+          const oldKey = stateKey();
+          r.name = v || null;
+          if (stateKey() !== oldKey) {
+            routeCollapseState.set(stateKey(), routeCollapseState.get(oldKey) ?? true);
+            routeCollapseState.delete(oldKey);
+          }
+        });
+        nameInput.classList.add("name-input");
+        nameInput.addEventListener("dblclick", toggleCollapse);
+        nameHolder.append(nameInput);
+      }
+      arrow.textContent = isCollapsed() ? "❯" : "❮";
+    };
+    const toggleCollapse = () => {
+      card.classList.toggle("collapsed");
+      routeCollapseState.set(stateKey(), isCollapsed());
+      renderName();
+    };
+    arrow.addEventListener("click", toggleCollapse);
+    renderName();
+    // 路由种类:普通路由 / 安全分类器路由(特殊路由)。
+    const kindSel = el("select", "route-kind-select");
+    [
+      ["normal", t("route_kind_normal")],
+      ["classifier", t("route_kind_classifier")],
+    ].forEach(([v, label]) => {
+      const o = document.createElement("option");
+      o.value = v;
+      o.textContent = label;
+      if (v === "classifier" ? isClassifier : !isClassifier) o.selected = true;
+      kindSel.append(o);
+    });
+    kindSel.addEventListener("change", () => {
+      if (kindSel.value === "classifier") {
+        r.kind = "classifier";
+        if (!r.keywords) r.keywords = [];
+        if (!r.action) r.action = "block";
+        if (!r.name) r.name = t("route_kind_classifier");
+      } else {
+        r.kind = null;
+      }
+      renderRoutes();
+    });
+    head.append(kindSel);
+    // 路由整体「生效/失效」滑动开关(与目标级开关同款):失效的路由跳过匹配、
+    // 不发布到 /v1/models,被引用/主路由回退时同样跳过;配置保留,卡片半透明。
+    const rEnabledNow = r.enabled !== false;
+    const rSwLab = el("label", "slide-switch");
+    const rSwInput = el("input");
+    rSwInput.type = "checkbox";
+    rSwInput.checked = rEnabledNow;
+    rSwInput.title = rEnabledNow ? t("target_disable") : t("target_enable");
+    const rSwText = el("span", "slide-switch-text", rEnabledNow ? t("target_enable") : t("target_disable"));
+    rSwText.title = rSwInput.title;
+    rSwLab.append(rSwInput, rSwText);
+    rSwInput.addEventListener("change", async () => {
+      r.enabled = rSwInput.checked;
+      renderRoutes();
+      // 切换即落盘(与目标级生效/失效一致);失败回滚。
+      try {
+        await invoke("save_config", { config: cfg });
+        setStatus(t("route_saved"), false);
+      } catch (e) {
+        setStatus(t("status_error") + ": " + String(e), true);
+        r.enabled = r.enabled !== true; // 回滚
+        renderRoutes();
+      }
+    });
+    head.append(rSwLab);
+    if (r.enabled === false) card.classList.add("disabled");
+    head.append(el("div", "grow"));
+    // ↑/↓ 交换相邻卡片(= 匹配顺序),立即落盘,失败回滚。
+    const upBtn = el("button", "btn small ghost icon-btn", "↑");
+    upBtn.title = t("btn_move_up");
+    upBtn.disabled = pos === 0;
+    upBtn.addEventListener("click", () => moveRoute(pos, pos - 1));
+    head.append(upBtn);
+    const downBtn = el("button", "btn small ghost icon-btn", "↓");
+    downBtn.title = t("btn_move_down");
+    downBtn.disabled = pos === ordered.length - 1;
+    downBtn.addEventListener("click", () => moveRoute(pos, pos + 1));
+    head.append(downBtn);
+    // 保存本路由(整份保存,但只有这一个路由是刚改过的)。
+    // 文案不变只禁用,避免「保存/保存中…」宽度抖动造成的闪烁。
+    const saveBtn = el("button", "btn small primary", t("btn_save_provider"));
+    saveBtn.addEventListener("click", async () => {
+      if (saveBtn.disabled) return;
+      // 新建时协议默认「— 自动推测」:保存前若仍为空，按地址特征推断一个合法协议，
+      // 推不出来就默认 OpenAI 兼容（市面端点最多），避免把非法空值写进配置。
+      if (!r.protocol) {
+        r.protocol = detectProtocolFromUrl(r.base_url) || "openai";
+      }
+      saveBtn.disabled = true;
+      saveBtn.classList.add("saving");
+      try {
+        await invoke("save_config", { config: cfg });
+        setStatus(t("route_saved"), false);
+      } catch (e) {
+        setStatus(t("status_error") + ": " + String(e), true);
+      }
+      saveBtn.disabled = false;
+      saveBtn.classList.remove("saving");
+    });
+    head.append(saveBtn);
+    const del = el("button", "btn small danger", t("btn_delete"));
+    del.addEventListener("click", () => {
+      if (!confirm(t("confirm_delete"))) return;
+      cfg.routes.splice(idx, 1);
+      renderRoutes();
+    });
+    head.append(del);
+    card.append(head);
+
+    const grid = el("div", "form-grid");
+    buildRouteFormInto(grid, r, idx, true);
+    card.append(grid);
+    list.append(card);
+  });
+}
+
+// 构建路由表单体(优先级/主路由 + 目标列表),列表卡片与编辑弹窗共用。
+// 卡片里追加到 card 的 grid;弹窗里放进 modal-body。
+// autoSave:卡片场景传 true——目标「生效/失效」是高频操作,切换后立即落盘
+// (与供应商的生效/失效一致);弹窗场景保持 false,点弹窗「保存」才写。
+function buildRouteFormInto(grid, r, idx, autoSave = false, rerender) {
+    const isClassifier = r.kind === "classifier";
+    const doRerender = rerender || renderRoutes;
+    if (isClassifier) {
+      // 安全分类器路由(特殊路由):关键词 + 命中动作 + 提示词;目标 = 分类模型。
+      grid.append(
+        field(
+          "classifier_keywords",
+          textInput((r.keywords || []).join(","), (v) => {
+            r.keywords = v
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+          })
+        )
+      );
+      grid.append(
+        field(
+          "classifier_action",
+          selectInput(
+            [
+              ["block", t("classifier_action_block")],
+              ["model", t("classifier_action_model")],
+            ],
+            r.action === "model" ? "model" : "block",
+            (v) => (r.action = v)
+          )
+        )
+      );
+      grid.append(
+        field(
+          "classifier_prompt",
+          textInput(r.prompt, (v) => (r.prompt = v || null))
+        )
+      );
+      const clHint = el("div", "hint full-row", t("classifier_route_hint"));
+      grid.append(clHint);
+    } else {
+    // 匹配条件移到目标框里(每个目标可带自己的条件,按条件分流);
+    // 路由级只留 优先级 / 主路由。
+    grid.append(field("label_priority", textInput(r.priority, (v) => (r.priority = Number(v) || 0))));
+    // 主路由:本路由目标全不可用时回退到主路由的目标。
+    const masterNames = (cfg.routes.map((x) => x.name).filter((n) => n && n !== r.name) || []);
+    grid.append(
+      field(
+        "label_master_route",
+        selectInput(
+          [["", "—"], ...masterNames.map((n) => [n, n])],
+          r.master || "",
+          (v) => (r.master = v || null)
+        )
+      )
+    );
+    }
+
+    // 目标列表:一个路由可选多个供应商,每个供应商下可勾选多个模型,按顺序容灾。
+    // 目标也可以引用另一个已保存的路由(内联展开它的目标)。
+    const targetsField = el("div", "field full-row");
+    targetsField.append(el("label", null, isClassifier ? t("label_classifier_targets") : t("label_targets")));
+    const enabledNames = cfg.upstreams.filter((u) => u.enabled !== false).map((u) => u.name);
+    // 可引用的已保存路由:有名字且不是自己(后端还会做嵌套深度/循环保护)。
+    // 分类器路由不引用路由:它必须指向具体的分类模型供应商。
+    const refNames = isClassifier
+      ? []
+      : cfg.routes
+          .map((x) => x.name)
+          .filter((n) => n && n !== r.name);
+    r.targets.forEach((tg, ti) => {
+      const box = el("div", "target-box");
+      const row = el("div", "target-row");
+      // 目标框折叠:按 "路由名#序号" 记,默认折叠;折叠时只留头部行。
+      const targetKey = (r.name ? r.name : "idx:" + idx) + "#" + ti;
+      if (!targetCollapseState.has(targetKey)) targetCollapseState.set(targetKey, true);
+      // 折叠指示箭头:❯ 折叠 / ❮ 展开,单击切换(与卡片折叠一致)。
+      const tArrow = el("span", "collapse-arrow target-arrow", "❯");
+      tArrow.title = t("provider_collapse_hint");
+      row.append(tArrow);
+      const toggleTarget = () => {
+        box.classList.toggle("target-collapsed");
+        targetCollapseState.set(targetKey, box.classList.contains("target-collapsed"));
+        tArrow.textContent = box.classList.contains("target-collapsed") ? "❯" : "❮";
+      };
+      tArrow.addEventListener("click", toggleTarget);
+      if (targetCollapseState.get(targetKey)) box.classList.add("target-collapsed");
+      tArrow.textContent = box.classList.contains("target-collapsed") ? "❯" : "❮";
+      // 序号标记。
+      row.append(el("span", "target-idx", `#${ti + 1}`));
+      // 目标级匹配条件(可选):引用路由或 AI 供应商的目标都可带条件,
+      // 请求满足才用该目标,不满足跳过(容灾到下一个目标)。
+      // 展开/收起按钮放在头部行(AI 供应商/引用路由下拉的右边),条件字段在主体里。
+      const tm = tg.match || (tg.match = { model: null, model_prefix: [], client_protocol: null, header: null, client_ip: [], network: [], has_image: null });
+      const condGrid = el("div", "form-grid target-cond-grid");
+      const condToggle = el("button", "btn small ghost", t("target_cond_toggle"));
+      condToggle.title = t("target_cond_toggle");
+      // 目标下拉:两组选项 —— AI 供应商 / 引用路由。值加前缀区分(u:/r:)。
+      const sel = el("select");
+      const isRouteRef = !!tg.route;
+      const gProv = document.createElement("optgroup");
+      gProv.label = t("label_upstream");
+      const names = enabledNames.slice();
+      if (!isRouteRef && tg.upstream && !names.includes(tg.upstream)) names.unshift(tg.upstream);
+      names.forEach((n) => {
+        const o = document.createElement("option");
+        o.value = "u:" + n;
+        o.textContent = n;
+        if (!isRouteRef && tg.upstream === n) o.selected = true;
+        gProv.append(o);
+      });
+      sel.append(gProv);
+      const gRoute = document.createElement("optgroup");
+      gRoute.label = t("label_route_ref");
+      const rnames = refNames.slice();
+      if (isRouteRef && tg.route && !rnames.includes(tg.route)) rnames.unshift(tg.route);
+      rnames.forEach((n) => {
+        const o = document.createElement("option");
+        o.value = "r:" + n;
+        o.textContent = n;
+        if (isRouteRef && tg.route === n) o.selected = true;
+        gRoute.append(o);
+      });
+      if (rnames.length) sel.append(gRoute);
+      sel.addEventListener("change", () => {
+        const v = sel.value || "";
+        if (v.startsWith("r:")) {
+          tg.route = v.slice(2); // 引用路由:展开被引用路由的目标。
+        } else {
+          tg.route = null;
+          tg.upstream = v.slice(2);
+        }
+        // 切换目标类型后,已选模型不再适用,全部清掉(显示顺序也一并清空)。
+        tg.models = [];
+        tg.model = null;
+        tg.model_order = [];
+        doRerender();
+      });
+      row.append(sel);
+      // 生效/失效滑动开关:失效的目标路由展开时直接跳过(普通目标与引用路由目标都可标)。
+      // 缺省视为生效;开关显示当前状态(开=生效/关=失效),失效时整个目标框半透明。
+      const enabledNow = tg.enabled !== false;
+      const swLab = el("label", "slide-switch");
+      const swInput = el("input");
+      swInput.type = "checkbox";
+      swInput.checked = enabledNow;
+      swInput.title = enabledNow ? t("target_disable") : t("target_enable");
+      const swText = el("span", "slide-switch-text", enabledNow ? t("target_enable") : t("target_disable"));
+      swText.title = swInput.title;
+      swLab.append(swInput, swText);
+      swInput.addEventListener("change", async () => {
+        tg.enabled = swInput.checked;
+        if (autoSave) {
+          try {
+            await invoke("save_config", { config: cfg });
+            setStatus(t("route_saved"), false);
+          } catch (e) {
+            setStatus(t("status_error") + ": " + String(e), true);
+            tg.enabled = tg.enabled === false; // 保存失败回滚
+          }
+        }
+        doRerender();
+      });
+      row.append(swLab);
+      if (tg.enabled === false) box.classList.add("target-disabled");
+      // 条件展开/收起按钮:紧挨 AI 供应商/引用路由下拉右边。
+      row.append(condToggle);
+      // 已选模型数提示。
+      // 注意:勾选处理器会把 tg.models 替换成新数组,这里必须用函数每次现读,
+      // 否则 picked 是旧数组快照,重绘时勾选状态/容灾排序会被"还原"。
+      const picked = () => tg.models || [];
+      const count = el(
+        "span",
+        "hint",
+        picked().length ? t("models_picked").replace("{n}", picked().length) : t("models_none_picked")
+      );
+      row.append(count);
+      // 删除该目标。
+      const delT = el("button", "btn small danger icon-btn", "×");
+      delT.title = t("btn_delete");
+      delT.addEventListener("click", () => {
+        r.targets.splice(ti, 1);
+        if (!r.targets.length) {
+          r.targets.push({ upstream: enabledNames[0] || "", models: [], model: null, route: null });
+        }
+        renderRoutes();
+      });
+      // ↑/↓ 交换相邻目标(= 容灾顺序,排前面的先尝试)。弹窗场景只改草稿,
+      // 卡片场景 autoSave 由各处的保存逻辑处理(与生效/失效开关一致)。
+      const mkMoveBtn = (dir, pushRight) => {
+        const b = el("button", "btn small ghost icon-btn", dir < 0 ? "↑" : "↓");
+        if (pushRight) b.classList.add("push-right");
+        const j = ti + dir;
+        if (j < 0 || j >= r.targets.length) b.disabled = true;
+        b.title = dir < 0 ? t("btn_move_up") : t("btn_move_down");
+        b.addEventListener("click", () => {
+          [r.targets[ti], r.targets[j]] = [r.targets[j], r.targets[ti]];
+          // 折叠状态按 "路由#序号" 记,交换后跟随目标移动。
+          const kA = (r.name ? r.name : "idx:" + idx) + "#" + ti;
+          const kB = (r.name ? r.name : "idx:" + idx) + "#" + j;
+          const sa = targetCollapseState.get(kA);
+          targetCollapseState.set(kA, targetCollapseState.get(kB));
+          targetCollapseState.set(kB, sa);
+          if (autoSave) {
+            invoke("save_config", { config: cfg })
+              .then(() => setStatus(t("route_saved"), false))
+              .catch((e) => setStatus(t("status_error") + ": " + String(e), true));
+          }
+          doRerender();
+        });
+        return b;
+      };
+      // ↑/↓ 放到行最右(× 删除按钮左边),中间留空——按用户指定的位置。
+      row.append(mkMoveBtn(-1, true), mkMoveBtn(1));
+      row.append(delT);
+      box.append(row);
+      // 目标框主体:模型选择区 + 匹配条件区;折叠时整个隐藏。
+      const targetBody = el("div", "target-body");
+
+      // 模型多选区:该供应商的有效模型,复选框直接勾选。
+      // 引用路由的目标不直接选模型(模型由被引用路由的目标决定)。
+      const models = tg.route ? [] : validModelsOf(tg.upstream);
+      // 目标级模型全序(已选+未选混排):↑/↓ 移动的是这个顺序里的行,
+      // 勾选集合(tg.models)独立于此顺序——勾选/取消不移动行,移动不改勾选。
+      // 容灾链 = 全序中已选模型的子序列(保持相对顺序)。
+      // 旧配置没有 model_order 时按「已选在前(容灾序),未选按上游列表序」惰性构建。
+      const modelOrder = () => {
+        if (!Array.isArray(tg.model_order)) tg.model_order = [];
+        // 剔除已不属于该上游的模型,补上上游新增的模型(追加在末尾)。
+        const set = new Set(models);
+        tg.model_order = tg.model_order.filter((m) => set.has(m));
+        models.forEach((m) => {
+          if (!tg.model_order.includes(m)) tg.model_order.push(m);
+        });
+        // 已选模型若不在全序里(旧配置/外部改动),插到最前面按容灾序排。
+        const miss = picked().filter((m) => !tg.model_order.includes(m));
+        if (miss.length) tg.model_order = [...miss, ...tg.model_order];
+        return tg.model_order;
+      };
+      // 从全序重建容灾链:全序中已选模型的子序列。
+      // pickedSet 可选:勾选处理器在 tg.models 更新前调用时传入新集合。
+      const syncModelsFromOrder = (pickedSet) => {
+        const set = pickedSet || new Set(picked());
+        tg.models = modelOrder().filter((m) => set.has(m));
+        tg.model = null;
+      };
+      // 上游的 model_meta,用于显示该模型是否支持图片。
+      const upstreamForMeta = (cfg.upstreams || []).find((x) => x.name === tg.upstream);
+      const metaOfTarget = (mm) => {
+        const map = (upstreamForMeta && upstreamForMeta.model_meta) || {};
+        return map[mm] || {};
+      };
+      if (tg.route) {
+        targetBody.append(el("div", "hint", t("route_ref_hint").replace("{n}", tg.route)));
+      } else if (models.length) {
+        // 模型表格:一行一个模型,列 = 模型 | 别名 | 上下文长度 | 有效 | 免费 | 图片 | 多模态 | 选中。
+        const syncTargetCount = () => {
+          count.textContent = tg.models.length
+            ? t("models_picked").replace("{n}", tg.models.length)
+            : t("models_none_picked");
+        };
+        // 表头排序状态。
+        const targetColFields = [
+          ["label_model_name", "name"],
+          ["label_model_alias", "alias"],
+          ["label_model_ctx", "ctx"],
+          ["label_model_valid", "valid"],
+          ["label_model_free", "free"],
+          ["label_model_image", "image"],
+          ["label_model_multimodal", "multimodal"],
+        ];
+        let targetSortKey = null;
+        let targetSortDir = 1;
+        const targetRenderHeaderArrows = () => {
+          [...targetHtr.children].forEach((child, i) => {
+            const arrow = child.querySelector(".sort-arrow");
+            if (!arrow) return;
+            if (targetSortKey === i) {
+              arrow.textContent = targetSortDir === 1 ? " ▲" : " ▼";
+            } else {
+              arrow.textContent = "";
+            }
+          });
+        };
+        const targetTable = el("table", "target-model-table");
+        const targetThead = el("thead");
+        const targetHtr = el("tr");
+        targetColFields.forEach(([label, field], i) => {
+          const th = el("th", null, `${t(label)}  `);
+          const arrow = el("span", "sort-arrow");
+          th.append(arrow);
+          th.style.cursor = "pointer";
+          th.title = t("sort_hint").replace("{col}", t(label));
+          th.addEventListener("click", () => {
+            if (targetSortKey === i) {
+              targetSortDir = -targetSortDir;
+            } else {
+              targetSortKey = i;
+              targetSortDir = 1;
+            }
+            renderTargetTable();
+            targetRenderHeaderArrows();
+          });
+          // 列宽可拖动。
+          const resizer = el("div", "col-resizer");
+          resizer.addEventListener("mousedown", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            const startX = ev.clientX;
+            const startWidth = th.offsetWidth;
+            const onMove = (e) => {
+              th.style.width = (startWidth + e.clientX - startX) + "px";
+            };
+            const onUp = () => {
+              window.removeEventListener("mousemove", onMove);
+              window.removeEventListener("mouseup", onUp);
+            };
+            window.addEventListener("mousemove", onMove);
+            window.addEventListener("mouseup", onUp);
+          });
+          th.append(resizer);
+          targetHtr.append(th);
+        });
+        targetHtr.append(el("th", null, t("label_model_selected")));
+        targetHtr.append(el("th", null, "")); // 第9列:↑/↓ 调整容灾优先级
+        targetThead.append(targetHtr);
+        targetTable.append(targetThead);
+        // 筛选框:按模型名称/别名过滤。
+        const targetFilterInput = el("input", "model-filter target-model-filter");
+        targetFilterInput.placeholder = t("models_filter_placeholder");
+        let targetFilterText = "";
+        const applyTargetFilter = () => {
+          targetFilterText = targetFilterInput.value.trim().toLowerCase();
+          renderTargetTable();
+        };
+        targetFilterInput.addEventListener("input", applyTargetFilter);
+        targetBody.append(targetFilterInput);
+        // 只显示已选/显示全部切换。
+        const showPickedToggle = el("button", "btn small ghost", t("btn_show_picked"));
+        let showPickedOnly = false;
+        showPickedToggle.title = t("btn_show_picked");
+        showPickedToggle.addEventListener("click", () => {
+          showPickedOnly = !showPickedOnly;
+          showPickedToggle.textContent = showPickedOnly ? t("btn_show_all") : t("btn_show_picked");
+          showPickedToggle.title = showPickedToggle.textContent;
+          applyTargetFilter();
+        });
+        targetBody.append(showPickedToggle);
+        const targetTbody = el("tbody");
+        const renderTargetTable = () => {
+          targetTbody.innerHTML = "";
+          // 显示顺序 = 目标级模型全序(已选+未选混排,↑/↓ 可移动任意行)。
+          const orderedAll = modelOrder();
+          // 应用筛选。
+          const filtered = orderedAll.filter((mm) => {
+            if (!targetFilterText && !showPickedOnly) return true;
+            const mmMeta = metaOfTarget(mm);
+            const nameMatch = !targetFilterText
+              || mm.toLowerCase().includes(targetFilterText)
+              || ((mmMeta.alias || "").toLowerCase().includes(targetFilterText));
+            const pickedMatch = !showPickedOnly || picked().includes(mm);
+            return nameMatch && pickedMatch;
+          });
+          // 手动点过表头才重排,否则保持全序(容灾序)显示。
+          const sorted = [...filtered];
+          if (targetSortKey !== null) {
+            const sortField = targetColFields[targetSortKey][1];
+            sorted.sort((a, b) => {
+              const ma = metaOfTarget(a);
+              const mb = metaOfTarget(b);
+              let va, vb;
+              switch (sortField) {
+                case "name": va = a; vb = b; break;
+                case "alias": va = (ma.alias || "").toLowerCase(); vb = (mb.alias || "").toLowerCase(); break;
+                case "ctx": va = ma.context_window || 0; vb = mb.context_window || 0; break;
+                case "valid": va = ma.valid === false ? 0 : 1; vb = mb.valid === false ? 0 : 1; break;
+                case "free": va = ma.free ? 1 : 0; vb = mb.free ? 1 : 0; break;
+                case "image": va = ma.image ? 1 : 0; vb = mb.image ? 1 : 0; break;
+                case "multimodal": va = ma.multimodal ? 1 : 0; vb = mb.multimodal ? 1 : 0; break;
+                default: va = a; vb = b;
+              }
+              if (va < vb) return -targetSortDir;
+              if (va > vb) return targetSortDir;
+              return 0;
+            });
+          }
+          sorted.forEach((mm) => {
+            const mmMeta = metaOfTarget(mm);
+            const tr = el("tr", "target-model-row");
+            // 模型名(可编辑，改名后同步更新 tg.models 里的引用，保持原位置)。
+            const nameTd = el("td");
+            const nameInput = el("input", "cell-input");
+            nameInput.value = mm;
+            nameInput.addEventListener("change", () => {
+              const newName = nameInput.value.trim();
+              if (newName && newName !== mm) {
+                const i = models.indexOf(mm);
+                if (i >= 0) models[i] = newName;
+                tg.models = tg.models.map((m) => m === mm ? newName : m);
+                if (Array.isArray(tg.model_order)) {
+                  tg.model_order = tg.model_order.map((m) => m === mm ? newName : m);
+                }
+                renderTargetTable();
+                syncTargetCount();
+              }
+            });
+            nameTd.append(nameInput);
+            tr.append(nameTd);
+            // 别名。
+            const aliasTd = el("td");
+            const aliasInput = el("input", "cell-input");
+            aliasInput.value = (mmMeta.alias || "").trim();
+            aliasInput.placeholder = t("models_alias_placeholder");
+            aliasInput.addEventListener("change", () => {
+              const v = aliasInput.value.trim();
+              if (v) mmMeta.alias = v; else delete mmMeta.alias;
+            });
+            aliasTd.append(aliasInput);
+            tr.append(aliasTd);
+            // 上下文长度。
+            const ctxTd = el("td");
+            const ctxInput = el("input", "cell-input");
+            ctxInput.value = mmMeta.context_window || "";
+            ctxInput.placeholder = t("models_ctx_placeholder");
+            ctxInput.addEventListener("change", () => {
+              mmMeta.context_window = Number(ctxInput.value.trim()) || null;
+            });
+            ctxTd.append(ctxInput);
+            tr.append(ctxTd);
+            // 有效(只读显示)。
+            const validTd = el("td", "cell-center");
+            const validCb = el("input");
+            validCb.type = "checkbox";
+            validCb.disabled = true;
+            validCb.checked = mmMeta.valid !== false;
+            validTd.append(validCb);
+            tr.append(validTd);
+            // 免费(只读显示)。
+            const freeTd = el("td", "cell-center");
+            const freeCb = el("input");
+            freeCb.type = "checkbox";
+            freeCb.disabled = true;
+            freeCb.checked = !!mmMeta.free;
+            freeTd.append(freeCb);
+            tr.append(freeTd);
+            // 图片(只读显示)。
+            const imageTd = el("td", "cell-center");
+            const imageCb = el("input");
+            imageCb.type = "checkbox";
+            imageCb.disabled = true;
+            imageCb.checked = !!mmMeta.image;
+            imageCb.title = t("target_model_image_title");
+            imageTd.append(imageCb);
+            tr.append(imageTd);
+            // 多模态(只读显示)。
+            const mmTd = el("td", "cell-center");
+            const mmCb = el("input");
+            mmCb.type = "checkbox";
+            mmCb.disabled = true;
+            mmCb.checked = !!mmMeta.multimodal;
+            mmTd.append(mmCb);
+            tr.append(mmTd);
+            // 选中(勾选该模型作为该目标的容灾模型)。
+            // 勾选/取消只改集合,不移动行;容灾链 = 全序中已选的子序列。
+            const selTd = el("td", "cell-center");
+            const selectedCb = el("input");
+            selectedCb.type = "checkbox";
+            selectedCb.checked = picked().includes(mm);
+            selectedCb.addEventListener("change", () => {
+              const set = new Set(tg.models || []);
+              if (selectedCb.checked) set.add(mm); else set.delete(mm);
+              syncModelsFromOrder(set);
+              syncTargetCount();
+              // 勾选改动容灾链,与其他目标内改动(↑/↓、改名)一致地立即落盘。
+              persist();
+            });
+            selTd.append(selectedCb);
+            tr.append(selTd);
+            // ↑/↓ 调整全序位置(已选/未选行都可移动):交换相邻行,
+            // 容灾链自动 = 全序中已选的子序列;移动不改勾选状态。
+            const opsTd = el("td", "cell-ops");
+            const order = modelOrder();
+            const rowPos = order.indexOf(mm);
+            const persist = () => {
+              if (autoSave) {
+                invoke("save_config", { config: cfg })
+                  .then(() => setStatus(t("route_saved"), false))
+                  .catch((e) => setStatus(t("status_error") + ": " + String(e), true));
+              } else if (doRerender) {
+                doRerender();
+              }
+            };
+            const upBtn = el("button", "btn small ghost icon-btn", "↑");
+            upBtn.title = t("btn_move_up");
+            upBtn.disabled = rowPos === 0;
+            upBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              const p = modelOrder().indexOf(mm);
+              if (p > 0) {
+                const ord = modelOrder();
+                [ord[p - 1], ord[p]] = [ord[p], ord[p - 1]];
+                syncModelsFromOrder();
+                syncTargetCount();
+                renderTargetTable();
+                targetRenderHeaderArrows();
+                persist();
+              }
+            });
+            const downBtn = el("button", "btn small ghost icon-btn", "↓");
+            downBtn.title = t("btn_move_down");
+            downBtn.disabled = rowPos === order.length - 1;
+            downBtn.addEventListener("click", (ev) => {
+              ev.stopPropagation();
+              const ord = modelOrder();
+              const p = ord.indexOf(mm);
+              if (p >= 0 && p < ord.length - 1) {
+                [ord[p + 1], ord[p]] = [ord[p], ord[p + 1]];
+                syncModelsFromOrder();
+                syncTargetCount();
+                renderTargetTable();
+                targetRenderHeaderArrows();
+                persist();
+              }
+            });
+            opsTd.append(upBtn, downBtn);
+            tr.append(opsTd);
+            targetTbody.append(tr);
+          });
+          targetRenderHeaderArrows();
+        };
+        renderTargetTable();
+        targetTable.append(targetTbody);
+        targetBody.append(targetTable);
+      } else {
+        targetBody.append(el("div", "hint", t("models_none")));
+      }
+
+      const buildCond = () => {
+        condGrid.innerHTML = "";
+        condGrid.append(field("label_match_model", textInput(tm.model, (v) => (tm.model = v || null))));
+        condGrid.append(
+          field(
+            "label_match_prefix",
+            textInput((tm.model_prefix || []).join(","), (v) => {
+              tm.model_prefix = v
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            })
+          )
+        );
+        condGrid.append(
+          field(
+            "label_match_protocol",
+            selectInput(
+              [["", "—"], ...protocolOptions()],
+              tm.client_protocol || "",
+              (v) => (tm.client_protocol = v || null)
+            )
+          )
+        );
+        condGrid.append(
+          field(
+            "label_match_ip",
+            textInput((tm.client_ip || []).join(","), (v) => {
+              tm.client_ip = v
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            })
+          )
+        );
+        condGrid.append(
+          field(
+            "label_match_network",
+            ssidMultiSelect(tm.network || [], (v) => {
+              tm.network = v;
+            })
+          )
+        );
+        condGrid.append(
+          field(
+            "label_match_image",
+            selectInput(
+              [
+                ["", "—"],
+                ["true", t("match_image_yes")],
+                ["false", t("match_image_no")],
+              ],
+              tm.has_image === true ? "true" : tm.has_image === false ? "false" : "",
+              (v) => (tm.has_image = v === "" ? null : v === "true")
+            )
+          )
+        );
+      };
+      // 有任一条件值时默认展开;否则折叠,点按钮展开/收起。
+      const condHasValue = () =>
+        !!tm.model ||
+        (tm.model_prefix || []).length > 0 ||
+        !!tm.client_protocol ||
+        !!tm.header ||
+        (tm.client_ip || []).length > 0 ||
+        (tm.network || []).length > 0 ||
+        tm.has_image !== null;
+      const condOpen = condHasValue();
+      if (condOpen) {
+        buildCond();
+        condToggle.textContent = t("target_cond_hide");
+      }
+      condToggle.addEventListener("click", () => {
+        if (condGrid.childElementCount) {
+          // 只收起,不清除已选条件(值都在 tg.match 里,重绘/保存不丢)。
+          condGrid.innerHTML = "";
+          condToggle.textContent = t("target_cond_toggle");
+        } else {
+          tg.match = tm;
+          buildCond();
+          condToggle.textContent = t("target_cond_hide");
+          // 目标框整体折叠时先展开,否则条件字段看不见。
+          if (box.classList.contains("target-collapsed")) toggleTarget();
+        }
+      });
+      targetBody.append(condGrid);
+      box.append(targetBody);
+      targetsField.append(box);
+    });
+    // 添加目标按钮:添加一个供应商目标;旁边一个按钮直接添加对已保存路由的引用。
+    const addTarget = el("button", "btn small", t("btn_add_target"));
+    addTarget.addEventListener("click", () => {
+      // 默认选第一个未用过的启用供应商。
+      const used = r.targets.map((x) => x.upstream);
+      const next = enabledNames.find((n) => !used.includes(n)) || enabledNames[0] || "";
+      r.targets.push({ upstream: next, models: [], model: null, route: null });
+      doRerender();
+    });
+    targetsField.append(addTarget);
+    if (refNames.length) {
+      const addRef = el("button", "btn small", t("btn_add_route_ref"));
+      addRef.addEventListener("click", () => {
+        const used = r.targets.map((x) => x.route).filter(Boolean);
+        const next = refNames.find((n) => !used.includes(n)) || refNames[0];
+        r.targets.push({ upstream: "", models: [], model: null, route: next });
+        doRerender();
+      });
+      targetsField.append(addRef);
+    }
+    const targetsHint = el("div", "hint", isClassifier ? t("classifier_targets_hint") : t("targets_hint"));
+    targetsField.append(targetsHint);
+    grid.append(targetsField);
+}
+
+// ---- 插件 ----
+function renderPlugins() {
+  const list = document.getElementById("pluginsList");
+  list.innerHTML = "";
+  cfg.plugins.forEach((p, idx) => {
+    const card = el("div", "card");
+    const head = el("div", "card-head");
+    head.append(textInput(p.name, (v) => (p.name = v)));
+    head.append(el("div", "grow"));
+    const del = el("button", "btn small danger", t("btn_delete"));
+    del.addEventListener("click", () => {
+      if (!confirm(t("confirm_delete"))) return;
+      cfg.plugins.splice(idx, 1);
+      renderPlugins();
+    });
+    head.append(del);
+    card.append(head);
+
+    const grid = el("div", "form-grid");
+    grid.append(
+      field(
+        "label_kind",
+        selectInput(
+          [
+            ["upstream", t("plugin_kind_upstream")],
+            ["transform", t("plugin_kind_transform")],
+          ],
+          p.kind,
+          (v) => (p.kind = v)
+        )
+      )
+    );
+    grid.append(field("label_command", textInput(p.command, (v) => (p.command = v))));
+    grid.append(
+      field(
+        "label_args",
+        textInput((p.args || []).join(" "), (v) => {
+          p.args = v.split(/\s+/).filter(Boolean);
+        })
+      )
+    );
+    grid.append(field("label_timeout", textInput(p.timeout_secs, (v) => (p.timeout_secs = Number(v) || 120))));
+    card.append(grid);
+    list.append(card);
+  });
+}
+
+// ---- 敏感信息:被安全分类器拦截的记录 ----
+async function renderSensitivePanel() {
+  const list = document.getElementById("sensitiveList");
+  list.innerHTML = "";
+  let logs;
+  try {
+    logs = await invoke("get_sensitive_logs");
+  } catch (e) {
+    list.append(el("div", "hint", String(e)));
+    return;
+  }
+  if (!logs || logs.length === 0) {
+    list.append(el("div", "hint", t("sensitive_empty")));
+    return;
+  }
+  const table = el("table", "log-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  [t("sensitive_client"), t("sensitive_route"), t("sensitive_action"), t("sensitive_session"), t("sensitive_time"), t("sensitive_detail"), ""].forEach(
+    (k) => htr.append(el("th", null, k))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  // 最新的在前面。
+  [...logs].reverse().forEach((entry, revIdx) => {
+    const idx = logs.length - 1 - revIdx;
+    const tr = el("tr");
+    tr.append(el("td", null, entry.client || ""));
+    tr.append(el("td", null, entry.route || ""));
+    tr.append(el("td", null, entry.action || ""));
+    tr.append(el("td", null, entry.session || ""));
+    tr.append(el("td", null, formatTime(entry.time)));
+    const detailTd = el("td");
+    const detailText = String(entry.matched || "");
+    const pre = el("pre", null, detailText.length > 120 ? detailText.slice(0, 120) + "…" : detailText);
+    pre.title = detailText;
+    detailTd.append(pre);
+    tr.append(detailTd);
+    const opsTd = el("td", "cell-center");
+    const viewBtn = el("button", "btn small ghost", t("btn_view_detail"));
+    viewBtn.addEventListener("click", () => openSensitiveDetail(entry));
+    const delBtn = el("button", "btn small danger", t("btn_delete"));
+    delBtn.addEventListener("click", async () => {
+      if (!confirm(t("confirm_delete_sensitive"))) return;
+      try {
+        await invoke("delete_sensitive_log", { idx });
+        await renderSensitivePanel();
+        setStatus(t("status_ok"), false);
+      } catch (e) {
+        setStatus(String(e), true);
+      }
+    });
+    opsTd.append(viewBtn, delBtn);
+    tr.append(opsTd);
+    tbody.append(tr);
+  });
+  table.append(tbody);
+  list.append(table);
+}
+
+// 敏感信息详情弹窗:展示路由/客户端/会话/IP/动作/时间/完整匹配内容。
+function openSensitiveDetail(entry) {
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal log-detail-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, t("sensitive_title")));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  const meta = el("div", "log-detail-meta");
+  const bits = [
+    entry.session ? `${t("sensitive_session")}: ${entry.session}` : "",
+    entry.client ? `${t("sensitive_client")}: ${entry.client}` : "",
+    entry.route ? `${t("sensitive_route")}: ${entry.route}` : "",
+    entry.action ? `${t("sensitive_action")}: ${entry.action}` : "",
+    formatTime(entry.time),
+  ].filter(Boolean);
+  meta.append(el("span", "hint", bits.join("  ·  ")));
+  body.append(meta);
+
+  const sec = el("div", "log-detail-section");
+  sec.append(el("h4", null, t("sensitive_detail")));
+  sec.append(el("pre", "log-detail-text", entry.matched || t("log_detail_empty")));
+  body.append(sec);
+  modal.append(body);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// ---- 阻塞内容:新增(输入关键词搜索日志,返回匹配条目+前一条上下文,生成差异) ----
+async function openBlockedSearchModal() {
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal blocked-search-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, t("sensitive_title")));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+
+  // 输入行
+  const inputRow = el("div", "field");
+  inputRow.append(el("label", null, t("sensitive_detail")));
+  const kwInput = el("input");
+  kwInput.type = "text";
+  kwInput.placeholder = t("blocked_search_placeholder");
+  inputRow.append(kwInput);
+  const searchBtn = el("button", "btn small primary", t("btn_search"));
+  inputRow.append(searchBtn);
+  body.append(inputRow);
+
+  // 结果区
+  const resultBox = el("div", "blocked-result-box");
+  const resultHint = el("div", "hint", t("blocked_search_hint"));
+  resultBox.append(resultHint);
+  body.append(resultBox);
+  modal.append(body);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+
+  const runSearch = async () => {
+    const kw = kwInput.value.trim();
+    if (!kw) {
+      resultHint.textContent = t("blocked_search_hint");
+      resultBox.innerHTML = "";
+      resultBox.append(resultHint);
+      return;
+    }
+    let results;
+    try {
+      results = await invoke("search_logs", { keyword: kw });
+    } catch (e) {
+      resultHint.textContent = String(e);
+      return;
+    }
+    resultBox.innerHTML = "";
+    if (!results || results.length === 0) {
+      resultBox.append(el("div", "hint", t("blocked_search_none")));
+      return;
+    }
+    const count = results.filter((r) => r.type === "match").length;
+    const title = el("div", "blocked-result-title");
+    title.textContent = t("blocked_search_found").replace("{n}", String(count));
+    resultBox.append(title);
+    results.forEach((r) => {
+      const item = el("div", "blocked-item " + r.type);
+      const meta = el("div", "blocked-item-meta");
+      if (r.type === "match") {
+        meta.append(el("span", null, `【匹配 #${r.index}】`));
+      } else {
+        meta.append(el("span", null, `【上下文 #${r.index}】`));
+      }
+      item.append(meta);
+
+      const entry = r.entry || {};
+      const detail = String(entry.matched || entry.msg || entry.model || entry.route || JSON.stringify(entry));
+      const pre = el("pre", "blocked-item-text", detail);
+      item.append(pre);
+
+      if (r.type === "match") {
+        const meta2 = el("div", "blocked-item-meta hint");
+        meta2.textContent = `时间: ${entry.time || ""}  客户端: ${entry.client || ""}  路由: ${entry.route || ""}  动作: ${entry.action || ""}`;
+        item.append(meta2);
+      } else {
+        const meta2 = el("div", "blocked-item-meta hint");
+        meta2.textContent = `（前一条，未匹配的上下文）`;
+        item.append(meta2);
+      }
+      resultBox.append(item);
+    });
+  };
+
+  searchBtn.addEventListener("click", runSearch);
+  kwInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") runSearch();
+  });
+
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// ---- Agent:客户端配置管理 ----
+// 各客户端配置文件的写入/还原由后端 clientcfg 模块完成(写入前自动备份)。
+let agentClients = [];
+// 每个客户端卡片里填的网关地址与本机密钥(按客户端 key 记)。
+const agentFormState = new Map();
+
+function currentBaseUrl() {
+  // 本机对外 URL 优先(局域网内其它设备也能用);否则用回环地址。
+  const urls = (status && status.local_urls) || [];
+  if (urls.length) return urls[0];
+  const s = cfg && cfg.server ? cfg.server : {};
+  return `http://127.0.0.1:${s.port || 8787}`;
+}
+
+async function loadAgentClients() {
+  try {
+    agentClients = await invoke("get_client_configs");
+  } catch (e) {
+    setStatus(t("status_error") + ": " + String(e), true);
+    agentClients = [];
+  }
+  renderAgents();
+}
+
+function renderAgents() {
+  const list = document.getElementById("agentsList");
+  if (!list) return;
+  list.innerHTML = "";
+  list.append(el("div", "hint", t("agents_hint")));
+
+  // ---- 安全分类器模型(快捷设置):并入 Claude Code 卡片 ----
+  // 实际写入路由页里的分类器路由(kind=classifier)的 targets:
+  // - 选路由 → 目标 = {route: <路由名>}(内联展开该路由的目标);
+  // - 选供应商模型 → 目标 = {upstream: <供应商>, models: [<模型>]}。
+  // 没有分类器路由时应用会自动创建一条(关键词留空 = 不启用)。
+  const classifierField = buildClassifierField();
+  // ---- 默认路由(快捷设置):并入 Claude Code 卡片 ----
+  // 选中一条普通路由后,Claude Code 启动的默认模型 = `<route_prefix>/<路由名>`,
+  // 请求带着这个名字进来,网关剥前缀直接命中该路由(不经其它路由的匹配条件)。
+  const defaultRouteField = buildDefaultRouteField();
+  // ---- 默认模型(快捷设置):并入 Antigravity CLI 卡片 ----
+  // agy 启动后的首个请求就用 settings.json 顶层 model 键指向的模型。
+  const agyModelField = buildAntigravityModelField();
+
+  agentClients.forEach((c) => {
+    const card = el("div", "card");
+    const head = el("div", "card-head");
+    head.append(el("h3", null, c.display || c.key));
+    // 配置文件路径。
+    head.append(el("code", "agent-path", c.path || t("agent_not_found")));
+    head.append(el("div", "grow"));
+    // 当前指向。
+    const cur = el("span", "hint");
+    cur.textContent = c.base_url
+      ? `${t("agent_col_current")}: ${c.base_url}`
+      : `${t("agent_col_current")}: ${t("agent_not_found")}`;
+    head.append(cur);
+    card.append(head);
+
+    const grid = el("div", "form-grid");
+    // 网关地址(默认当前网关地址)。
+    let base = agentFormState.get(c.key) || {};
+    const baseInput = textInput(base.base_url || currentBaseUrl(), (v) => {
+      base.base_url = v;
+      agentFormState.set(c.key, base);
+    });
+    baseInput.placeholder = "http://127.0.0.1:8787";
+    grid.append(field("agent_input_baseurl", baseInput));
+    // 本机密钥。
+    const keyInput = secretInput(base.api_key || "", (v) => {
+      base.api_key = v;
+      agentFormState.set(c.key, base);
+    });
+    grid.append(field("agent_input_key", keyInput));
+    // 安全分类器模型下拉放在 Claude Code 卡片里。
+    if (c.key === "claude" && classifierField) grid.append(classifierField);
+    // 默认路由下拉同样只放 Claude Code 卡片。
+    if (c.key === "claude" && defaultRouteField) grid.append(defaultRouteField);
+    // agy 默认模型下拉只放 Antigravity CLI 卡片。
+    if (c.key === "antigravity" && agyModelField) grid.append(agyModelField);
+    card.append(grid);
+    // Antigravity:密钥走用户环境变量(setx),对新终端才生效,必须提示。
+    if (c.key === "antigravity") {
+      const note = el("div", "hint antigravity-note", t("agent_antigravity_hint"));
+      note.style.marginTop = "6px";
+      card.append(note);
+    }
+
+    const actions = el("div", "card-actions");
+    // 写入网关配置。
+    const applyBtn = el("button", "btn small primary", t("agent_btn_apply"));
+    applyBtn.addEventListener("click", async () => {
+      if (!confirm(t("agent_confirm_apply"))) return;
+      applyBtn.disabled = true;
+      try {
+        // 写入前从网关拉生效模型列表(/v1/models 只返回生效供应商的有效模型):
+        // - dsh 的自定义 provider 必须显式列出模型,没有就不可用;
+        // - codex / claude code 写入默认模型(列表第一个);
+        // - opencode 静态列出全部生效模型。
+        // 每项 {id, provider}:provider 来自 owned_by,codex 目录显示名加「供应商/」前缀。
+        // 注意:必须走 Tauri 命令读网关内存配置,不能用页面 fetch——
+        // WebView 源是 tauri://localhost,跨域请求网关 HTTP 端点会被 CORS 拦掉。
+        let models = [];
+        try {
+          models = (await invoke("gateway_effective_models")).filter((m) => m.id);
+        } catch (e) {
+          // 拉不到模型也继续写入,但要提示:codex 模型目录不会更新,客户端里还是旧清单。
+          setStatus(t("status_error") + ": " + t("agent_models_fetch_failed") + " (" + String(e) + ")", true);
+        }
+        const what = await invoke("apply_client_config", {
+          client: c.key,
+          baseUrl: base.base_url || currentBaseUrl(),
+          apiKey: base.api_key || "",
+          models,
+          // agy:带上「默认模型」下拉的当前选择(空 = 用清单第一个)。
+          antigravityModel: c.key === "antigravity" ? agyModelSelection || null : null,
+        });
+        setStatus(t("agent_applied").replace("{what}", what), false);
+        await loadAgentClients();
+      } catch (e) {
+        setStatus(t("status_error") + ": " + String(e), true);
+      }
+      applyBtn.disabled = false;
+    });
+    actions.append(applyBtn);
+    // 还原备份:先弹出备份历史(时间戳列表),由用户挑一份还原。
+    const restoreBtn = el("button", "btn small ghost", t("agent_btn_restore"));
+    restoreBtn.addEventListener("click", () => openBackupHistoryModal(c, restoreBtn));
+    actions.append(restoreBtn);
+    card.append(actions);
+    list.append(card);
+  });
+}
+
+// ---- Agent 页:备份历史弹窗 ----
+// 「还原备份」点开后不再直接还原最新一份,而是列出 ~/.linx-agent/
+// client-backups/<client>/ 下的全部时间戳备份,用户挑一份还原(旧→新排列,
+// 最新在最下)。还原前当前态自动另存到 pre-restore/,不慌。
+async function openBackupHistoryModal(c, restoreBtn) {
+  let backups = [];
+  try {
+    backups = (await invoke("list_client_backups", { client: c.key })) || [];
+  } catch (e) {
+    setStatus(t("status_error") + ": " + String(e), true);
+    return;
+  }
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal agent-backups-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, `${t("agent_backups_title")} — ${c.display || c.key}`));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  if (!backups.length) {
+    body.append(el("div", "hint", t("agent_backups_empty")));
+  } else {
+    const table = el("table");
+    const thead = el("thead");
+    const hr = el("tr");
+    // 列头:备份文件 / 时间 / 操作。
+    hr.append(el("th", null, t("agent_col_path")));
+    hr.append(el("th", null, t("log_col_time")));
+    hr.append(el("th", null, ""));
+    thead.append(hr);
+    table.append(thead);
+    const tbody = el("tbody");
+    backups.forEach((b) => {
+      const tr = el("tr");
+      // 备份文件名(不显示绝对路径,悬浮 title 显示完整路径)。
+      const fileName = (b.path || "").split(/[\\/]/).pop();
+      const pathTd = el("td");
+      const pathCode = el("code", "agent-path", fileName);
+      pathCode.title = b.path || "";
+      pathTd.append(pathCode);
+      tr.append(pathTd);
+      const secs = Number(b.mtime || b.stamp) || 0;
+      const when = secs > 0 ? new Date(secs * 1000).toLocaleString() : "";
+      tr.append(el("td", "hint", when));
+      const op = el("td");
+      // 查看配置:弹出该份备份的内容(只读)。
+      const viewBtn = el("button", "btn small ghost", t("agent_backups_view"));
+      viewBtn.addEventListener("click", () => {
+        openBackupContentModal(c, b, viewBtn);
+      });
+      op.append(viewBtn);
+      const btn = el("button", "btn small primary", t("agent_backups_restore"));
+      btn.addEventListener("click", async () => {
+        if (!confirm(t("agent_backups_confirm"))) return;
+        btn.disabled = true;
+        try {
+          await invoke("restore_client_config", { client: c.key, stamp: b.stamp });
+          setStatus(t("agent_backups_restored").replace("{path}", b.path || ""), false);
+          overlay.remove();
+          if (restoreBtn) restoreBtn.disabled = false;
+          await loadAgentClients();
+        } catch (e) {
+          setStatus(t("status_error") + ": " + String(e), true);
+          btn.disabled = false;
+        }
+      });
+      op.append(btn);
+      tr.append(op);
+      tbody.append(tr);
+    });
+    table.append(tbody);
+    body.append(table);
+  }
+  modal.append(body);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// 备份内容查看弹窗(只读):显示该份备份的完整文本与字节数。
+async function openBackupContentModal(c, b, viewBtn) {
+  let data;
+  try {
+    data = await invoke("read_client_backup", { client: c.key, stamp: b.stamp });
+  } catch (e) {
+    setStatus(t("status_error") + ": " + String(e), true);
+    return;
+  }
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal agent-backups-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, `${t("agent_view_cfg_title")} — ${c.display || c.key}`));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+  const body = el("div", "modal-body");
+  // 备份路径 + 大小。
+  const meta = el("div", "hint");
+  meta.textContent = `${data.path || ""} (${t("agent_view_cfg_bytes").replace("{n}", data.bytes ?? "?")})`;
+  body.append(meta);
+  const pre = el("pre", "log-detail-text agent-backup-content", data.content || "");
+  body.append(pre);
+  modal.append(body);
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// ---- Agent 页:安全分类器模型快捷行 ----
+// 安全分类器 = 路由页里 kind=classifier 的特殊路由,分类模型由它的 targets 决定。
+// 这里提供快捷下拉:选「引用路由」(目标 = {route: 名})或「AI 供应商模型」
+// (目标 = {upstream: 名, models: [模型]});**选完即生效**(无应用按钮)——
+// 写入第一条分类器路由(没有就自动创建一条,关键词留空 = 不启用)并保存,
+// 同时同步写 Claude Code settings.json 的 CLAUDE_CODE_AUTO_MODE_MODEL。
+
+// 找当前生效的分类器路由(第一条 kind=classifier;没有返回 null)。
+function classifierRoute() {
+  return (cfg.routes || []).find((r) => r.kind === "classifier") || null;
+}
+
+// 「跟随分类器路由自身」(c:)的显式选择记忆:配置里 targets=[引用某路由] 与
+// 「跟随自身」同形(自身 targets 就是那条引用),重渲染后区分不了——显式选过
+// c: 的用 localStorage 记住回显。配置仍是唯一事实源:r:/m: 与配置不一致时
+// 一律以配置反解为准,只有 c: 需要记忆(c: 永远语义为真:跟随自身 targets)。
+const CLASSIFIER_SEL_STORE_KEY = "classifier_model_sel";
+function classifierSelfSelected() {
+  try {
+    return localStorage.getItem(CLASSIFIER_SEL_STORE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+// 从分类器路由的 targets 反解当前选中的值(下拉回显用):
+// 单目标引用路由 → "r:<路由名>";单目标单供应商单模型 → "m:<供应商>|<模型>";
+// 有目标但不匹配上面两种(多目标/混合配置,在路由页手工配的)→ "c:<分类器路由名>"
+// (跟随分类器路由自身的配置);无分类器路由或无目标 → ""。
+function classifierSelection(r) {
+  // 显式选过「跟随自身」:回显 c:<名>(不管 targets 是什么形态,语义都是跟随)。
+  const self = classifierSelfSelected();
+  if (self && r && r.name === self) return "c:" + r.name;
+  if (!r || !Array.isArray(r.targets) || r.targets.length !== 1) {
+    if (r && Array.isArray(r.targets) && r.targets.length && r.name)
+      return "c:" + r.name;
+    return "";
+  }
+  const tg = r.targets[0];
+  if (tg.route) return "r:" + tg.route;
+  if (!tg.route && tg.upstream && Array.isArray(tg.models) && tg.models.length === 1) {
+    return "m:" + tg.upstream + "|" + tg.models[0];
+  }
+  if (r.name) return "c:" + r.name; // 单目标但是供应商+多模型等混合配置。
+  return "";
+}
+
+function buildClassifierField() {
+  const sel = el("select");
+  // 当前值。
+  let cur = classifierSelection(classifierRoute());
+  // 「不指定」:不在快捷卡设置,配置保留在路由页的分类器路由里。
+  const none = el("option", null, t("classifier_model_none"));
+  none.value = "";
+  sel.append(none);
+  // 组一:引用路由(普通路由的名字)。安全分类器路由本身也列出
+  // (值 "c:<名>" = 跟随分类器路由自己在路由页里配的目标,不改写它)——
+  // 否则下拉里找不到「安全分类器」这条路由,用户以为配置丢了。
+  const routeNames = (cfg.routes || [])
+    .filter((r) => r.name)
+    .map((r) => ({ name: r.name, cls: r.kind === "classifier" }));
+  if (routeNames.length) {
+    const g1 = document.createElement("optgroup");
+    g1.label = t("classifier_model_group_routes");
+    routeNames.forEach(({ name: n, cls }) => {
+      const o = document.createElement("option");
+      o.value = cls ? "c:" + n : "r:" + n;
+      o.textContent = cls
+        ? `${t("classifier_model_prefix_route")} ${n} (${t("route_kind_classifier")})`
+        : `${t("classifier_model_prefix_route")} ${n}`;
+      g1.append(o);
+    });
+    sel.append(g1);
+  }
+  // 组二:AI 供应商模型(enabled 供应商的有效模型)。
+  const g2 = document.createElement("optgroup");
+  g2.label = t("classifier_model_group_models");
+  (cfg.upstreams || [])
+    .filter((u) => u.enabled !== false)
+    .forEach((u) => {
+      validModelsOf(u.name).forEach((m) => {
+        const o = document.createElement("option");
+        o.value = "m:" + u.name + "|" + m;
+        o.textContent = `${u.name} › ${m}`;
+        g2.append(o);
+      });
+    });
+  if (g2.children.length) sel.append(g2);
+  sel.value = cur;
+  if (sel.value !== cur) sel.value = ""; // 当前值不在候选里(如目标被删)回退到不指定。
+
+  // 选完即生效(无应用按钮):把选择写进分类器路由 targets 并保存配置,
+  // 同时同步写 Claude Code 的 CLAUDE_CODE_AUTO_MODE_MODEL。
+  sel.addEventListener("change", async () => {
+    const v = sel.value || "";
+    if (!v) {
+      // 不指定:不在快捷行里设置,配置留在路由页的分类器路由里(避免误清手工配置)。
+      setStatus(t("classifier_model_none_hint"), false);
+      return;
+    }
+    const label = sel.options[sel.selectedIndex]?.textContent || v;
+    if (!confirm(t("classifier_model_confirm").replace("{v}", label))) {
+      sel.value = cur; // 取消则回退到原选择。
+      return;
+    }
+    sel.disabled = true;
+    try {
+      let r = classifierRoute();
+      if (!r) {
+        setStatus(t("classifier_model_no_classifier"), false);
+        r = {
+          name: t("route_kind_classifier"),
+          match: {},
+          upstream: "",
+          model: null,
+          targets: [],
+          protocol: null,
+          priority: 0,
+          master: null,
+          kind: "classifier",
+          keywords: [],
+          action: "block",
+          prompt: null,
+        };
+        cfg.routes.push(r);
+      }
+      // 按选择重写 targets(关键词/动作/提示词等其余字段不动)。
+      // "c:<名>"(选了分类器路由自身)= 跟随它在路由页里配的目标,不重写
+      // (重写会变成自引用死循环,expand_route_targets 会跳过)。
+      if (v.startsWith("r:")) {
+        r.targets = [{ upstream: "", models: [], model: null, route: v.slice(2) }];
+      } else if (v.startsWith("c:")) {
+        // 无改动:分类器路由已存在(值只能来自现有分类器路由),targets 保持原样。
+      } else if (v.startsWith("m:")) {
+        const rest = v.slice(2);
+        const bar = rest.indexOf("|");
+        const up = bar >= 0 ? rest.slice(0, bar) : rest;
+        const mdl = bar >= 0 ? rest.slice(bar + 1) : null;
+        r.targets = [
+          mdl
+            ? { upstream: up, models: [mdl], model: null, route: null }
+            : { upstream: up, models: [], model: null, route: null },
+        ];
+      }
+      // 记住/清除「跟随自身」的显式选择(回显用,配置与 c: 同形时区分不了)。
+      try {
+        if (v.startsWith("c:")) localStorage.setItem(CLASSIFIER_SEL_STORE_KEY, v.slice(2));
+        else localStorage.removeItem(CLASSIFIER_SEL_STORE_KEY);
+      } catch {}
+      await invoke("save_config", { config: cfg });
+      // 同步写 Claude Code settings.json 的 CLAUDE_CODE_AUTO_MODE_MODEL
+      // (选完立即生效,不用再点 Claude Code 卡片的「应用」)。
+      try {
+        await invoke("sync_claude_auto_mode_model");
+      } catch (e2) {
+        setStatus(t("status_error") + ": " + String(e2), true);
+      }
+      cur = v; // 记住已生效的选择,后续取消可回退到这里。
+      setStatus(
+        t("classifier_model_applied").replace(
+          "{v}",
+          sel.options[sel.selectedIndex]?.textContent || v
+        ),
+        false
+      );
+      renderRoutes();
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+    }
+    sel.disabled = false;
+  });
+  // 下拉单独占满(field 容器内),放 Claude Code 卡片的表单区。
+  return field("classifier_model_title", sel);
+}
+
+// ---- Agent 页:默认路由快捷行 ----
+// 选中一条普通路由(非安全分类器)后,Claude Code 启动的默认模型 =
+// `<route_prefix>/<路由名>`:请求带着这个名字进来,网关剥前缀直接命中该路由。
+// **选完即生效**(无应用按钮):写进 server.default_route 落盘 + 热重载,
+// 同时把 Claude Code settings.json 的 ANTHROPIC_MODEL / ANTHROPIC_DEFAULT_OPUS_MODEL
+// 改成前缀名(set_default_route 命令一并完成)。选「不指定」= 清掉配置键,
+// 下次 apply 恢复为生效模型清单的第一个。
+function buildDefaultRouteField() {
+  const sel = el("select");
+  // 当前值:status.server.default_route(loadAll 时并入 cfg.server)。
+  const cur = (cfg.server && cfg.server.default_route) || "";
+  // 「不指定」:Claude 默认模型用生效模型清单的第一个。
+  const none = el("option", null, t("default_route_none"));
+  none.value = "";
+  sel.append(none);
+  // 候选 = 普通路由(非分类器、有名字)。
+  const routeNames = (cfg.routes || [])
+    .filter((r) => r.kind !== "classifier" && r.name)
+    .map((r) => r.name);
+  routeNames.forEach((n) => {
+    const o = document.createElement("option");
+    o.value = n;
+    o.textContent = n;
+    sel.append(o);
+  });
+  sel.value = cur;
+  if (sel.value !== cur) sel.value = ""; // 配置里的路由已被删:回退到不指定。
+
+  // 选完即生效。
+  sel.addEventListener("change", async () => {
+    const v = sel.value || "";
+    sel.disabled = true;
+    try {
+      await invoke("set_default_route", { route: v || null });
+      cfg.server.default_route = v || null;
+      setStatus(
+        v
+          ? t("default_route_applied").replace("{v}", v)
+          : t("default_route_cleared"),
+        false
+      );
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+      sel.value = cur; // 失败回退到原选择。
+    }
+    sel.disabled = false;
+    cur = sel.value; // 成功后记住新选择(供下次失败回退)。
+  });
+  return field("default_route_title", sel);
+}
+
+// agy 默认模型下拉的当前选择。**模块级**——apply 处理器在 renderAgents 里,
+// 局部变量它拿不到(ReferenceError: agyModelSelection is not defined),
+// 由 buildAntigravityModelField 初始化、下拉 change 时更新。
+let agyModelSelection = null;
+
+// ---- Agent 页:agy 默认模型快捷行(Antigravity CLI 卡片) ----
+// agy 的启动默认模型存在 `~/.gemini/antigravity-cli/settings.json` 顶层 `model`
+// 键(customModels 里的 key,即网关公开名):启动后首个请求就用它,网关路由
+// 按公开名直接命中。**选完即生效**(无应用按钮):调 set_antigravity_model
+// 直接改文件。候选 = 生效模型清单(/v1/models 同款:供应商有效模型 + 发布的路由),
+// 与 apply 写进 customModels 的清单一致。选「不指定」= 删键,下次 apply 恢复清单第一个。
+function buildAntigravityModelField() {
+  const sel = el("select");
+  // 当前值:agy settings.json 顶层 model(get_client_configs 返回 current_model)。
+  const client = agentClients.find((x) => x.key === "antigravity");
+  const cur = (client && client.current_model) || "";
+  agyModelSelection = (client && client.current_model) || "";
+  const none = el("option", null, t("antigravity_model_none"));
+  none.value = "";
+  sel.append(none);
+  // 候选 = 生效模型清单(与 apply 写入 customModels 的清单同源)。
+  const candidates = antigravityModelCandidates();
+  candidates.forEach((m) => {
+    const o = document.createElement("option");
+    o.value = m.id;
+    o.textContent = m.provider && !m.id.startsWith(m.provider + "/")
+      ? `${m.provider}/${m.id}`
+      : m.id;
+    sel.append(o);
+  });
+  sel.value = cur;
+  if (sel.value !== cur) sel.value = ""; // 配置里的模型已不在清单:回退到不指定。
+
+  // 选完即生效。
+  sel.addEventListener("change", async () => {
+    const v = sel.value || "";
+    sel.disabled = true;
+    try {
+      await invoke("set_antigravity_model", { model: v || null });
+      if (client) client.current_model = v || null;
+      agyModelSelection = v || null;
+      setStatus(
+        v
+          ? t("antigravity_model_applied").replace("{v}", v)
+          : t("antigravity_model_cleared"),
+        false
+      );
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+      sel.value = cur; // 失败回退到原选择。
+    }
+    sel.disabled = false;
+    cur = sel.value; // 成功后记住新选择(供下次失败回退)。
+  });
+  return field("antigravity_model_title", sel);
+}
+
+// agy 默认模型的候选清单:与 apply 写进 customModels 的生效模型同源。
+// 优先用网关当前发布清单(gateway_effective_models);拉不到时从内存配置
+// 按同样规则推导(供应商有效模型 + 普通路由前缀名)。
+function antigravityModelCandidates() {
+  const prefix = (cfg.server && cfg.server.route_prefix) || "Linx";
+  const out = [];
+  (cfg.upstreams || [])
+    .filter((u) => u.enabled !== false)
+    .forEach((u) => {
+      validModelsOf(u.name).forEach((m) => {
+        const meta = (u.model_meta || {})[m] || {};
+        const pubName = (meta.alias && String(meta.alias).trim()) || m;
+        out.push({ id: pubName, provider: u.name });
+      });
+    });
+  const pm = (cfg.server && cfg.server.publish_models) || { providers: false, routes: true };
+  const pubProviders = pm.providers !== false;
+  const pubRoutes = pm.routes !== false;
+  if (pubRoutes) {
+    (cfg.routes || [])
+      .filter((r) => r.kind !== "classifier" && r.enabled !== false && r.name)
+      .forEach((r) => out.push({ id: `${prefix}/${r.name}`, provider: prefix }));
+  }
+  // 只发布供应商模型时不重复添加路由(上面已按开关拼好);只保留去重后的清单。
+  const seen = new Set();
+  return out.filter((m) => (seen.has(m.id) ? false : (seen.add(m.id), true)));
+}
+
+// ---- 设置 ----
+function renderSettings() {
+  const form = document.getElementById("settingsForm");
+  form.innerHTML = "";
+  const s = cfg.server || (cfg.server = {});
+  const lg = cfg.logging || (cfg.logging = {});
+
+  form.append(field("label_host", textInput(s.host, (v) => (s.host = v))));
+  form.append(field("label_port", textInput(s.port, (v) => (s.port = Number(v) || 8787))));
+  form.append(field("label_proxy", textInput(s.proxy, (v) => (s.proxy = v || null), "placeholder_proxy")));
+  // 路由发布为模型时的对外前缀(留空 = Linx),单独占一行。
+  const routePrefixField = field(
+    "label_route_prefix",
+    textInput(s.route_prefix, (v) => (s.route_prefix = v || null), "placeholder_route_prefix")
+  );
+  routePrefixField.classList.add("full-row");
+  form.append(routePrefixField);
+
+  // ---- 发布模型:AI 供应商 / 路由(至少选一个,默认只发布路由) ----
+  const pm = s.publish_models || (s.publish_models = { providers: false, routes: true });
+  const pubCard = el("div", "full-row");
+  pubCard.append(el("h3", null, t("publish_models_title")));
+  const pubHint = el("div", "hint", t("publish_models_hint"));
+  // 取消勾选时若会导致两项全空,则阻止并把另一项勾上(至少选一个)。
+  const guardPublish = (key, checked) => {
+    pm[key] = checked;
+    if (!pm.providers && !pm.routes) {
+      const other = key === "providers" ? "routes" : "providers";
+      pm[other] = true;
+      setStatus(t("publish_models_at_least_one"), true);
+    }
+    renderSettings();
+  };
+  const mkPub = (key, labelKey) => {
+    const lab = el("label", "target-model-item");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = !!pm[key];
+    cb.addEventListener("change", () => guardPublish(key, cb.checked));
+    lab.append(cb, document.createTextNode(t(labelKey)));
+    return lab;
+  };
+  pubCard.append(mkPub("providers", "publish_models_providers"));
+  pubCard.append(mkPub("routes", "publish_models_routes"));
+  pubCard.append(pubHint);
+  form.append(pubCard);
+
+  // ---- 本机对外 URL ----
+  // 网关监听 0.0.0.0 时,局域网内其它设备也能用这些地址访问。
+  const urls = (status && status.local_urls) || [];
+  const urlCard = el("div", "local-url-card full-row");
+  urlCard.append(el("h3", null, t("local_urls_title")));
+  if (urls.length) {
+    const list = el("div", "local-url-list");
+    urls.forEach((u) => {
+      const row = el("div", "local-url-row");
+      const txt = el("code", "local-url-text", u);
+      row.append(txt);
+      // 复制按钮。
+      const copy = el("button", "btn small ghost", t("btn_copy"));
+      copy.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(u);
+          setStatus(t("copied"), false);
+        } catch (e) {
+          setStatus(String(e), true);
+        }
+      });
+      row.append(copy);
+      list.append(row);
+    });
+    urlCard.append(list);
+  } else {
+    urlCard.append(el("div", "hint", t("local_urls_none")));
+  }
+  urlCard.append(el("div", "hint", t("local_urls_hint")));
+  form.append(urlCard);
+
+  // ---- 本机密钥管理(多条具名密钥) ----
+  const keyCard = el("div", "local-key-card full-row");
+  const keyHead = el("div", "panel-head");
+  keyHead.append(el("h3", null, t("local_keys_title")));
+  const addKey = el("button", "btn small", t("btn_add_key"));
+  addKey.addEventListener("click", () => {
+    s.local_keys = s.local_keys || [];
+    s.local_keys.push({ name: "", key: "", enabled: true });
+    renderSettings();
+  });
+  keyHead.append(addKey);
+  keyCard.append(keyHead);
+  s.local_keys = s.local_keys || [];
+  if (!s.local_keys.length) {
+    keyCard.append(el("div", "hint", t("local_keys_empty")));
+  }
+  s.local_keys.forEach((k, ki) => {
+    const row = el("div", "local-key-row");
+    // 启用开关。
+    const enLab = el("label", "target-model-item");
+    const cb = el("input");
+    cb.type = "checkbox";
+    cb.checked = k.enabled !== false;
+    cb.addEventListener("change", () => (k.enabled = cb.checked));
+    enLab.append(cb, document.createTextNode(t("label_enabled")));
+    row.append(enLab);
+    // 名称。
+    const nameInput = textInput(k.name || "", (v) => (k.name = v));
+    nameInput.classList.add("local-key-name");
+    nameInput.placeholder = t("local_key_name_placeholder");
+    row.append(nameInput);
+    // 密钥值(脱敏显示)。
+    const keyInput = secretInput(k.key || "", (v) => (k.key = v));
+    keyInput.classList.add("local-key-value");
+    row.append(keyInput);
+    // 删除。
+    const del = el("button", "btn small danger icon-btn", "×");
+    del.title = t("btn_delete");
+    del.addEventListener("click", () => {
+      s.local_keys.splice(ki, 1);
+      renderSettings();
+    });
+    row.append(del);
+    keyCard.append(row);
+  });
+  keyCard.append(el("div", "hint", t("local_keys_hint")));
+  form.append(keyCard);
+
+  // 旧版逗号分隔的客户端密钥(兼容保留)。
+  form.append(
+    field(
+      "label_api_keys",
+      textInput((s.api_keys || []).join(","), (v) => {
+        s.api_keys = v
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean);
+      })
+    )
+  );
+  form.append(
+    field(
+      "label_retention_days",
+      textInput(lg.retention_days, (v) => (lg.retention_days = Number(v) || 10))
+    )
+  );
+  // 默认压缩上下文长度(token):模型未配置窗口但勾了压缩时用它,默认 200K。
+  const dcwField = field(
+    "label_default_compact_window",
+    textInput(s.default_compact_window, (v) => (s.default_compact_window = Number(v) || 200000))
+  );
+  dcwField.classList.add("full-row");
+  form.append(dcwField);
+  form.append(el("div", "hint full-row", t("default_compact_window_hint")));
+  // 主流模型上下文长度速查:紧跟默认压缩长度,方便对照填值。
+  form.append(renderModelContextRef());
+  form.append(field("label_log_dir", textInput(lg.dir, (v) => (lg.dir = v || null))));
+  // 记录请求/返回内容:开启后日志条目带 input/output 文本,日志详情可查看。
+  const bodiesLab = el("label", "target-model-item full-row");
+  const bodiesCb = el("input");
+  bodiesCb.type = "checkbox";
+  bodiesCb.checked = !!lg.log_bodies;
+  bodiesCb.addEventListener("change", () => (lg.log_bodies = bodiesCb.checked));
+  bodiesLab.append(bodiesCb, document.createTextNode(t("label_log_bodies")));
+  form.append(bodiesLab);
+  // 主题(皮肤):默认跟随系统。
+  const themeSel = selectInput(
+    [
+      ["system", t("theme_system")],
+      ["light", t("theme_light")],
+      ["dark", t("theme_dark")],
+    ],
+    themeMode,
+    (v) => setTheme(v)
+  );
+  themeSel.id = "themeSelect";
+  const themeField = field("theme", themeSel);
+  themeField.classList.add("full-row");
+  form.append(themeField);
+
+  // 字体大小:小 / 标准 / 大(立即生效,存 localStorage)。
+  const fontSel = selectInput(
+    [
+      ["small", t("font_small")],
+      ["normal", t("font_normal")],
+      ["large", t("font_large")],
+    ],
+    fontSizeMode,
+    (v) => setFontSize(v)
+  );
+  fontSel.id = "fontSizeSelect";
+  const fontField = field("font_size", fontSel);
+  fontField.classList.add("full-row");
+  form.append(fontField);
+
+  // 启动方式:仅托盘 / 显示窗口(默认仅托盘)。
+  const gui = cfg.gui || (cfg.gui = { start_minimized: true });
+  const startSel = selectInput(
+    [
+      ["tray", t("gui_start_tray")],
+      ["window", t("gui_start_window")],
+    ],
+    gui.start_minimized === false ? "window" : "tray",
+    (v) => (gui.start_minimized = v === "tray")
+  );
+  const startField = field("gui_start", startSel);
+  startField.classList.add("full-row");
+  form.append(startField);
+  form.append(el("div", "hint full-row", t("gui_start_hint")));
+
+  // ---- 更新包来源:下载 URL / 扫描目录(「更新」页检查更新用) ----
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null });
+  const updCard = el("div", "full-row");
+  updCard.append(el("h3", null, t("update_url_title")));
+  const updUrlField = field(
+    "update_url",
+    textInput(upd.url, (v) => (upd.url = v || null))
+  );
+  updUrlField.classList.add("full-row");
+  updCard.append(updUrlField);
+  const updDirField = field(
+    "update_local_dir",
+    textInput(upd.local_dir, (v) => (upd.local_dir = v || null), "update_dir_placeholder")
+  );
+  updDirField.classList.add("full-row");
+  updCard.append(updDirField);
+  updCard.append(el("div", "hint", t("update_hint")));
+  form.append(updCard);
+
+  // 安全分类器已改为路由页里的特殊路由(见 renderRoutes),设置页不再单独配置。
+  document.getElementById("configPath").textContent =
+    "配置文件:" + (status && status.config_path ? status.config_path : "");
+}
+
+// ---- 主流模型上下文长度速查 ----
+// 只读参考数据(2026-12 整理,单位:千 token;以厂商官方页为准,仅供参考)。
+// ext 列标注模型家族/来源,过滤时一并匹配。
+// mm = 多模态输入(图像/音频/视频):true 支持 / false 不支持(纯文本)。
+const MODEL_CONTEXT_REFERENCE = [
+  // Anthropic Claude(全系列支持图像输入)
+  { name: "claude-opus-5.5", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-sonnet-5.5", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-haiku-5.5", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-opus-4.5", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-sonnet-4.5", window: 1000, mm: true, ext: "Anthropic (1M beta)" },
+  { name: "claude-haiku-4.5", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-opus-4.1", window: 200, mm: true, ext: "Anthropic" },
+  { name: "claude-sonnet-4", window: 1000, mm: true, ext: "Anthropic (1M beta)" },
+  { name: "claude-3-7-sonnet", window: 200, mm: true, ext: "Anthropic" },
+  // OpenAI(4o 起支持图像输入;o3/o4-mini 支持图像+文档)
+  { name: "gpt-5.2", window: 400, mm: true, ext: "OpenAI" },
+  { name: "gpt-5.1", window: 400, mm: true, ext: "OpenAI" },
+  { name: "gpt-5", window: 400, mm: true, ext: "OpenAI" },
+  { name: "gpt-5-mini", window: 400, mm: true, ext: "OpenAI" },
+  { name: "gpt-4.1", window: 1000, mm: true, ext: "OpenAI" },
+  { name: "gpt-4.1-mini", window: 1000, mm: true, ext: "OpenAI" },
+  { name: "gpt-4o", window: 128, mm: true, ext: "OpenAI" },
+  { name: "o3", window: 200, mm: true, ext: "OpenAI" },
+  { name: "o4-mini", window: 200, mm: true, ext: "OpenAI" },
+  // Google Gemini(原生多模态:图像/音频/视频输入)
+  { name: "gemini-3-pro", window: 1000, mm: true, ext: "Google" },
+  { name: "gemini-3-flash", window: 1000, mm: true, ext: "Google" },
+  { name: "gemini-2.5-pro", window: 1000, mm: true, ext: "Google" },
+  { name: "gemini-2.5-flash", window: 1000, mm: true, ext: "Google" },
+  { name: "gemini-2.0-flash", window: 1000, mm: true, ext: "Google" },
+  // DeepSeek(2026-12 官方定价页:V4 系列,1M 上下文;官方 Vision 指南:
+  // deepseek-flash 接受图像输入,v4-pro 为纯文本)
+  { name: "deepseek-flash (V4.1-Flash)", window: 1000, mm: true, ext: "DeepSeek (思考/非思考双模式,支持图像)" },
+  { name: "deepseek-v4-pro", window: 1000, mm: false, ext: "DeepSeek" },
+  // Qwen(旗舰版支持图像输入;开源 235b 文本版不支持)
+  { name: "qwen3-max", window: 256, mm: true, ext: "Alibaba" },
+  { name: "qwen3-235b-a22b", window: 128, mm: false, ext: "Alibaba (开源版)" },
+  { name: "qwen-plus", window: 128, mm: true, ext: "Alibaba" },
+  { name: "qwen-turbo", window: 1000, mm: true, ext: "Alibaba" },
+  // xAI(Grok 支持图像输入)
+  { name: "grok-4", window: 256, mm: true, ext: "xAI" },
+  { name: "grok-4-fast", window: 2000, mm: true, ext: "xAI" },
+  { name: "grok-3", window: 131, mm: false, ext: "xAI" },
+  // 其他
+  { name: "kimi-k2", window: 256, mm: false, ext: "Moonshot" },
+  { name: "moonshot-v1-128k", window: 128, mm: false, ext: "Moonshot" },
+  // 智谱 GLM(2026-12 官方文档:GLM-5 系列,1M 上下文)
+  { name: "glm-5.4", window: 1000, mm: true, ext: "Zhipu (New,多模态输入)" },
+  { name: "glm-5.3", window: 1000, mm: false, ext: "Zhipu (始终思考)" },
+  { name: "glm-5.3-flash", window: 1000, mm: true, ext: "Zhipu (视觉+稀疏注意力)" },
+  { name: "glm-5.2", window: 1000, mm: false, ext: "Zhipu (长任务旗舰)" },
+  { name: "doubao-1.5-pro", window: 256, mm: true, ext: "ByteDance" },
+  // MiniMax(2026-12 官方:M4 原生多模态 1M 上下文;M3 支持图像+视频输入)
+  { name: "minimax-m4", window: 1000, mm: true, ext: "MiniMax (原生多模态,2.74T 参数)" },
+  { name: "minimax-m3.1-flash", window: 1000, mm: false, ext: "MiniMax ( Flat 定价)" },
+  { name: "minimax-m3", window: 1000, mm: true, ext: "MiniMax (图像+视频输入,稀疏注意力)" },
+  { name: "minimax-m2.7", window: 200, mm: false, ext: "MiniMax" },
+  { name: "llama-4-scout", window: 10000, mm: true, ext: "Meta" },
+  { name: "llama-4-maverick", window: 1000, mm: true, ext: "Meta" },
+  { name: "mistral-large", window: 128, mm: false, ext: "Mistral" },
+];
+
+// 渲染速查卡片:标题 + 过滤输入 + 表格(模型 | 上下文 | 备注)。
+function renderModelContextRef() {
+  const card = el("div", "full-row model-ctx-ref");
+  card.append(el("h3", null, t("model_ctx_ref_title")));
+  card.append(el("div", "hint", t("model_ctx_ref_hint")));
+  const filter = textInput("", () => {});
+  filter.placeholder = t("model_ctx_ref_filter");
+  filter.id = "modelCtxRefFilter";
+  filter.addEventListener("input", () => fillTable());
+  card.append(filter);
+  const tableWrap = el("div", "model-ctx-table-wrap");
+  card.append(tableWrap);
+
+  const fillTable = () => {
+    const kw = filter.value.trim().toLowerCase();
+    const rows = MODEL_CONTEXT_REFERENCE.filter(
+      (m) => !kw || m.name.toLowerCase().includes(kw) || m.ext.toLowerCase().includes(kw)
+    );
+    tableWrap.innerHTML = "";
+    const table = el("table", "model-ctx-table");
+    const thead = document.createElement("thead");
+    thead.innerHTML = `<tr><th>${t("model_ctx_col_name")}</th><th>${t("model_ctx_col_window")}</th><th>${t("model_ctx_col_mm")}</th><th>${t("model_ctx_col_ext")}</th></tr>`;
+    table.append(thead);
+    const tbody = document.createElement("tbody");
+    rows.forEach((m) => {
+      const tr = document.createElement("tr");
+      const fmt = m.window >= 1000 ? `${(m.window / 1000).toFixed(0)}M` : `${m.window}K`;
+      const mm = m.mm ? t("model_ctx_mm_yes") : t("model_ctx_mm_no");
+      tr.innerHTML = `<td><code>${m.name}</code></td><td>${fmt}</td><td class="model-ctx-mm">${mm}</td><td>${m.ext}</td>`;
+      tbody.append(tr);
+    });
+    table.append(tbody);
+    if (!rows.length) {
+      tableWrap.append(el("div", "hint", t("model_ctx_ref_none")));
+    }
+    tableWrap.append(table);
+  };
+  fillTable();
+  return card;
+}
+
+// ---- 数据流转图 ----
+// 画出「端口接入 → 路由 → AI 供应商」的链路。
+// 路由与 AI 供应商阶段**只显示实际调用过的**条目(来自 route_hit 日志事件),
+// 且每条路由 / 每个 AI 供应商(含其被调用的模型)独占一个框。
+// 高亮分两档:
+// - 正在流经(最新一条 route_hit)→ flow-hit(亮色背景);
+// - 历史流经(近期日志里命中过)→ flow-hit-old(浅色描边,保留历史轨迹)。
+function renderFlowDiagram() {
+  const box = document.getElementById("flowDiagram");
+  if (!box) return;
+  box.innerHTML = "";
+
+  // 窗口尺寸变化后重画(连线几何跟随布局);面板隐藏时不重画,
+  // 切回日志页时 refreshLogs 会重新渲染。
+  if (!box.dataset.resizeBound) {
+    box.dataset.resizeBound = "1";
+    window.addEventListener("resize", () => {
+      if (cfg && box.offsetParent) renderFlowDiagram();
+    });
+  }
+
+  // 正在流经 = 最新一条 route_hit;历史流经 = 更早的 route_hit(最多保留 20 条)。
+  // routeHits 列表按时间正序维护,见 refreshLogs。
+  const hits = Array.isArray(routeHits) ? routeHits : [];
+
+  const stage = (cls, title, detail) => {
+    const d = el("div", "flow-stage " + cls);
+    d.append(el("div", "flow-stage-title", title));
+    if (detail) d.append(el("div", "flow-stage-detail", detail));
+    return d;
+  };
+
+  // 端口接入。
+  const s = cfg.server || {};
+  const portStage = stage("flow-port", t("flow_port"), `${s.host || "127.0.0.1"}:${s.port || 8787}`);
+  box.append(portStage);
+
+  // 路由:每条**实际命中过**的路由一个独立框,框内显示路由名、
+  // 匹配条件摘要与目标(供应商/模型);最新一条亮色,更早的浅描边。
+  const routeByName = new Map();
+  (cfg.routes || []).forEach((r) => {
+    if (r.kind !== "classifier" && r.name) routeByName.set(r.name, r);
+  });
+  // 只显示**实际流经**的路由(route_hit 里出现过的),不做引用链展开——
+  // 没经过的路由(哪怕被引用)不画。按首次命中顺序去重,最新的排最前。
+  const entries = [];
+  const seenNames = new Set();
+  for (let i = hits.length - 1; i >= 0; i--) {
+    const h = hits[i];
+    if (!h.route || seenNames.has(h.route)) continue;
+    seenNames.add(h.route);
+    entries.push({ name: h.route, cls: i === hits.length - 1 ? "flow-hit" : "flow-hit-old" });
+  }
+  // 路由阶段:**无外框**(去掉「路由」阶段卡片),只有内部的具体路由小卡片,
+  // 直接排在布局流里与相邻阶段对齐。卡片级连线收集器见 drawFlowConnectors。
+  const routeStage = el("div", "flow-stage flow-route flow-route-bare");
+  // 卡片级连线用的收集器:路由卡片名 + (路由→供应商)连线,见 drawFlowConnectors。
+  const cardLinks = [];
+  entries.forEach(({ name, cls }) => {
+    const r = routeByName.get(name);
+    const card = el("div", "flow-card");
+    card.classList.add(cls);
+    card.dataset.route = name;
+    // 「路由」徽章挂在卡片上(绝对定位右上角);路由名单独一行,
+    // 目标摘要("上游/模型 → ...")另起一行——同行会顶到徽章重叠。
+    card.append(el("span", "flow-badge", t("flow_badge_route")));
+    const head = el("div", "flow-item");
+    head.append(el("span", "flow-item-name", name));
+    card.append(head);
+    // 目标摘要单独一行(与路由名分开;同 "上游/模型 → ..." 会与右上角「路由」徽章重叠)。
+    // 该路由本次(最近一条命中它的请求)实际流经的目标。
+    const hit = hits.findLast((h) => h.route === name);
+    const dests = (hit && Array.isArray(hit.targets) ? hit.targets : [])
+      .map((d) => `${d.upstream}/${d.model}`)
+      .join(" → ");
+    if (dests) {
+      const di = el("div", "flow-item");
+      di.append(el("span", "flow-item-cond", dests));
+      card.append(di);
+    }
+    // 匹配条件摘要(有配置才显示)。
+    if (r) {
+      const mm = r.match || {};
+      const conds = [];
+      if (mm.model) conds.push("=" + mm.model);
+      if ((mm.model_prefix || []).length) conds.push(mm.model_prefix.join("/"));
+      if ((mm.client_ip || []).length) conds.push("IP:" + mm.client_ip.join(","));
+      if ((mm.network || []).length) conds.push("WiFi:" + mm.network.join(","));
+      if (mm.has_image === true) conds.push("IMG");
+      else if (mm.has_image === false) conds.push("NOIMG");
+      if (r.master) conds.push("master:" + r.master);
+      if (conds.length) {
+        const ci = el("div", "flow-item");
+        ci.append(el("span", "flow-item-cond", conds.join(" · ")));
+        card.append(ci);
+      }
+    }
+    routeStage.append(card);
+    // 卡片级连线:该路由(最近一次命中)的目标供应商,一对一线。
+    // (hit 已在上面取过:最近一条命中该路由的 route_hit 事件。)
+    const ups = new Set(
+      (hit && Array.isArray(hit.targets) ? hit.targets : [])
+        .map((d) => d.upstream)
+        .filter(Boolean)
+    );
+    ups.forEach((up) => cardLinks.push({ from: name, to: up, hit: cls === "flow-hit" }));
+  });
+  if (!entries.length) routeStage.append(el("div", "flow-item", "—"));
+  box.append(routeStage);
+
+  // AI 供应商:每个**实际被调用过**的供应商一个独立框,框内列被调用的
+  // 具体模型(带调用标记:最新亮色/历史浅描边);从未调用的不显示。
+  const upStage = el("div", "flow-stage flow-upstream");
+  upStage.append(el("div", "flow-stage-title", t("flow_upstream")));
+  // 按供应商归组所有命中目标里的模型,保持最新优先顺序。
+  const usedModels = new Map(); // upstream -> [model, ...](最新在前,去重)
+  hits.forEach((h, i) => {
+    if (!Array.isArray(h.targets)) return;
+    h.targets.forEach((d) => {
+      if (!d.upstream || !d.model) return;
+      if (!usedModels.has(d.upstream)) usedModels.set(d.upstream, []);
+      const list = usedModels.get(d.upstream);
+      if (!list.includes(d.model)) list.unshift(d.model);
+    });
+  });
+  const pairKey = (up, m) => `${up}\u0000${m}`;
+  const hitPairs = new Set();   // 正在流经(最后一条请求的目标)
+  const oldPairs = new Set();   // 历史流经
+  hits.forEach((h, i) => {
+    if (!Array.isArray(h.targets)) return;
+    const isCur = i === hits.length - 1;
+    h.targets.forEach((d) => {
+      const k = pairKey(d.upstream, d.model);
+      if (isCur) hitPairs.add(k);
+      else oldPairs.add(k);
+    });
+  });
+  const upByName = new Map();
+  (cfg.upstreams || []).forEach((u) => upByName.set(u.name, u));
+  usedModels.forEach((models, upName) => {
+    const u = upByName.get(upName) || {};
+    const card = el("div", "flow-card");
+    if (models.some((m) => hitPairs.has(pairKey(upName, m)))) card.classList.add("flow-hit");
+    else card.classList.add("flow-hit-old");
+    card.dataset.upstream = upName;
+    // 「供应商」徽章挂卡片右上角(与路由卡片一致);供应商名一行,模型列表另起。
+    card.append(el("span", "flow-badge", t("flow_badge_provider")));
+    const head = el("div", "flow-item");
+    head.append(el("span", "flow-item-name", upName));
+    if (u.enabled === false) head.append(el("span", "flow-item-off", "✕"));
+    card.append(head);
+    const mList = el("div", "flow-models");
+    models.forEach((m) => {
+      const mi = el("div", "flow-item flow-model-item");
+      mi.append(el("span", "flow-item-cond", m));
+      const pk = pairKey(upName, m);
+      if (hitPairs.has(pk)) mi.classList.add("flow-hit");
+      else if (oldPairs.has(pk)) mi.classList.add("flow-hit-old");
+      mList.append(mi);
+    });
+    card.append(mList);
+    upStage.append(card);
+  });
+  if (!usedModels.size) upStage.append(el("div", "flow-item", "—"));
+  box.append(upStage);
+
+  // 模型返回。
+  const respStage = stage("flow-response", t("flow_response"), t("tab_logs"));
+  box.append(respStage);
+
+  // 软连接线:阶段间 + 路由卡片→供应商卡片直连(SVG 贝塞尔曲线铺在底层,
+  // 替代原来的硬 "→" 文本箭头)。正在流经(最新命中)的线亮色,其余灰色。
+  drawFlowConnectors(box, cardLinks);
+}
+
+// 在 box 上铺一层 SVG 画连线:两类——
+// 1) 相邻 flow-stage 边缘中点之间的阶段级曲线(布局骨架);
+// 2) cardLinks 里的路由卡片→供应商卡片**一对一曲线**(直连,不经过阶段框中转,
+//    像引用箭头那样从路由框直接拉到供应商框)。
+// 几何按当前布局计算(box 必须可见,面板隐藏时 offsetParent 为 null 跳过)。
+function drawFlowConnectors(box, cardLinks = []) {
+  if (!box.offsetParent) return;
+  const stages = [...box.querySelectorAll(".flow-stage")];
+  const cards = new Map();
+  box.querySelectorAll(".flow-card").forEach((c) => {
+    if (c.dataset.route) cards.set("r:" + c.dataset.route, c);
+    if (c.dataset.upstream) cards.set("u:" + c.dataset.upstream, c);
+  });
+  if (!stages.length) return;
+  const boxRect = box.getBoundingClientRect();
+  const svgNS = "http://www.w3.org/2000/svg";
+  let svg = box.querySelector("svg.flow-links");
+  if (svg) svg.remove();
+  svg = document.createElementNS(svgNS, "svg");
+  svg.setAttribute("class", "flow-links");
+  svg.setAttribute("width", boxRect.width);
+  svg.setAttribute("height", boxRect.height);
+  svg.setAttribute("viewBox", `0 0 ${boxRect.width} ${boxRect.height}`);
+  // 阶段级连线的锚定辅助:路由阶段已无外框(flow-route-bare),从它连出的线
+  // 锚自阶段容器右缘;普通阶段锚阶段框边缘。连入路由阶段的线按**每张卡片**
+  // 各自锚定(见下方 segs),不走这里。返回 {x, y}。
+  const anchorFor = (st, side) => {
+    const r = st.getBoundingClientRect();
+    if (st.classList.contains("flow-route-bare") && side === "right") {
+      return { x: r.right - boxRect.left, y: r.top + r.height / 2 - boxRect.top };
+    }
+    return {
+      x: (side === "left" ? r.left : r.right) - boxRect.left,
+      y: r.top + r.height / 2 - boxRect.top,
+    };
+  };
+  // 最新阶段对(正在流经)亮色:第一个 flow-hit 的阶段与它的前一个。
+  const hitIdx = stages.findIndex((st) => st.querySelector(".flow-card.flow-hit, .flow-item.flow-hit"));
+  stages.forEach((st, i) => {
+    if (i === 0) return;
+    // 路由→供应商段由卡片级直连替代(见下):阶段框之间不再拉阶段级线。
+    if (st.classList.contains("flow-upstream")) return;
+    const prev = stages[i - 1];
+    const p1 = anchorFor(prev, "right");
+    const hit = hitIdx === i;
+    // 路由阶段:为其中**每张**路由卡片各画一条入线(上一阶段右缘 → 卡片左缘
+    // 中点)——只锚第一张会让第二张起的卡片(如用户报告的「图片」路由)没有连线。
+    if (st.classList.contains("flow-route-bare")) {
+      const cardsIn = [...st.querySelectorAll(".flow-card")];
+      if (!cardsIn.length) {
+        cardsIn.push(st); // 无卡片(占位「—」)时退回容器左缘。
+      }
+      cardsIn.forEach((c) => {
+        const cr = c.getBoundingClientRect();
+        const x2 = cr.left - boxRect.left;
+        const y2 = cr.top + cr.height / 2 - boxRect.top;
+        const cardHit = hit && c.classList.contains("flow-hit");
+        const mx = (p1.x + x2) / 2;
+        const path = document.createElementNS(svgNS, "path");
+        path.setAttribute("d", `M ${p1.x} ${p1.y} C ${mx} ${p1.y}, ${mx} ${y2}, ${x2} ${y2}`);
+        path.setAttribute("class", "flow-link" + (cardHit ? " flow-link-hit" : ""));
+        const dot = document.createElementNS(svgNS, "circle");
+        dot.setAttribute("cx", x2);
+        dot.setAttribute("cy", y2);
+        dot.setAttribute("r", 3);
+        dot.setAttribute("class", "flow-link-dot" + (cardHit ? " flow-link-hit" : ""));
+        svg.append(path, dot);
+      });
+      return;
+    }
+    const p2 = anchorFor(st, "left");
+    const x1 = p1.x;
+    const y1 = p1.y;
+    const x2 = p2.x;
+    const y2 = p2.y;
+    // 控制点在两端水平中点:产生横向 S 型平滑曲线。
+    const mx = (x1 + x2) / 2;
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
+    path.setAttribute("class", "flow-link" + (hit ? " flow-link-hit" : ""));
+    // 端点小圆点(终点),像参考图那样的软连线收尾。
+    const dot = document.createElementNS(svgNS, "circle");
+    dot.setAttribute("cx", x2);
+    dot.setAttribute("cy", y2);
+    dot.setAttribute("r", 3);
+    dot.setAttribute("class", "flow-link-dot" + (hit ? " flow-link-hit" : ""));
+    svg.append(path, dot);
+  });
+  // 卡片级直连:路由卡片右缘 → 供应商卡片左缘,一对一曲线(引用箭头样式)。
+  // 起终点锚在卡片垂直中点;命中段亮色。同一对卡片只连一条(去重)。
+  const seenPairs = new Set();
+  cardLinks.forEach(({ from, to, hit }) => {
+    const a = cards.get("r:" + from);
+    const b = cards.get("u:" + to);
+    if (!a || !b) return;
+    const key = from + "\u0000" + to;
+    if (seenPairs.has(key)) return;
+    seenPairs.add(key);
+    const ra = a.getBoundingClientRect();
+    const rb = b.getBoundingClientRect();
+    const x1 = ra.right - boxRect.left;
+    const y1 = ra.top + ra.height / 2 - boxRect.top;
+    const x2 = rb.left - boxRect.left;
+    const y2 = rb.top + rb.height / 2 - boxRect.top;
+    const mx = (x1 + x2) / 2;
+    const path = document.createElementNS(svgNS, "path");
+    path.setAttribute("d", `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`);
+    path.setAttribute("class", "flow-link flow-link-card" + (hit ? " flow-link-hit" : ""));
+    const dot = document.createElementNS(svgNS, "circle");
+    dot.setAttribute("cx", x2);
+    dot.setAttribute("cy", y2);
+    dot.setAttribute("r", 3);
+    dot.setAttribute("class", "flow-link-dot" + (hit ? " flow-link-hit" : ""));
+    svg.append(path, dot);
+  });
+  box.append(svg);
+}
+
+// ---- 日志 ----
+// 近期请求实际命中的路由与目标(route_hit 日志事件),按时间正序,
+// 数据流转图用它区分「正在流经」(最后一条)与「历史流经」的路径。
+// 每条带 key:`route:<路由名>`;targets = [{upstream, model}]。
+let routeHits = [];
+
+// 找到 element 所在链上真正产生滚动的容器(overflowY 为 auto/scroll 且内容超高)。
+// 日志页里 #logsList 自身 overflow:auto 但高度不受限,实际滚动的是 .content。
+function scrollAncestorOf(elm) {
+  for (let n = elm; n && n !== document.body; n = n.parentElement) {
+    const oy = getComputedStyle(n).overflowY;
+    if ((oy === "auto" || oy === "scroll") && n.scrollHeight > n.clientHeight + 1) return n;
+  }
+  return null;
+}
+
+// 日志筛选:命中任一可见字段(协议/模型/供应商/路由/事件/状态/模式)或
+// 详情内容(input/output/body/matched/msg)即保留该行。详情内容让用户能
+// 用「请求里出现过的关键词」反查是哪次请求。
+function logEntryHit(entry, kw) {
+  const fields = [
+    entry.client,
+    entry.model,
+    entry.upstream,
+    entry.route,
+    entry.event,
+    entry.mode,
+    entry.next,
+    entry.status != null ? String(entry.status) : "",
+    entry.input,
+    entry.output,
+    entry.body,
+    entry.matched,
+    entry.msg,
+  ];
+  if (Array.isArray(entry.targets)) {
+    fields.push(entry.targets.map((d) => `${d.upstream}/${d.model}`).join(" → "));
+  }
+  return fields.some((v) => v && String(v).toLowerCase().includes(kw));
+}
+
+// 筛选命中详情内容时,取第一处命中片段(前后各留 40 字符,压平空白)。
+function logMatchSnippet(entry, kw) {
+  for (const key of ["input", "output", "body", "matched", "msg"]) {
+    const s = entry[key] ? String(entry[key]) : "";
+    if (!s) continue;
+    const at = s.toLowerCase().indexOf(kw);
+    if (at >= 0) {
+      const start = Math.max(0, at - 40);
+      const end = Math.min(s.length, at + kw.length + 40);
+      return (start > 0 ? "…" : "") + s.slice(start, end).replace(/\s+/g, " ") + (end < s.length ? "…" : "");
+    }
+  }
+  return "";
+}
+
+async function refreshLogs() {
+  try {
+    const logs = await invoke("get_logs");
+    const list = document.getElementById("logsList");
+    // 列表每 3 秒全量重建:清空瞬间内容高度塌掉,滚动容器(.content)的
+    // scrollTop 被钳到 0,表现为"往下滚动会弹回最上面"。重建前记住视口
+    // 顶部第一行可见行的「距底部序号」(新日志插在列表最前,旧行距底部
+    // 序号不变,滚动锚的是内容而不是行号),重建后把它滚回原视口位置。
+    const scroller = scrollAncestorOf(list);
+    let anchor = null;
+    if (scroller && scroller.scrollTop > 0) {
+      const scRect = scroller.getBoundingClientRect();
+      const prevRows = list.querySelectorAll("tbody tr");
+      for (let i = 0; i < prevRows.length; i++) {
+        if (prevRows[i].getBoundingClientRect().bottom >= scRect.top) {
+          anchor = {
+            // 距底部序号:0 = 最旧一行(表尾)。旧条目只增不减,该序号稳定。
+            fromEnd: prevRows.length - 1 - i,
+            // 行顶相对视口顶(可为负 = 行的上半截滚出视口)。
+            vp: prevRows[i].getBoundingClientRect().top - scRect.top,
+          };
+          break;
+        }
+      }
+    }
+    list.innerHTML = "";
+    // 从日志里收集 route_hit 事件(最多 20 条),供流转图高亮。
+    // 内存日志每次都是全量返回,这里按事件内容去重后重建时间正序列表。
+    const found = [];
+    for (let i = logs.length - 1; i >= 0 && found.length < 20; i--) {
+      const e = logs[i];
+      if (e && e.event === "route_hit" && e.route) {
+        found.unshift({
+          key: `route:${e.route}`,
+          route: e.route,
+          time: e.time,
+          targets: Array.isArray(e.targets) ? e.targets : [],
+        });
+      }
+    }
+    routeHits = found;
+    if (cfg) renderFlowDiagram();
+    // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
+    const filterInput = document.getElementById("logsFilter");
+    const kw = (filterInput ? filterInput.value : "").trim().toLowerCase();
+    const shown = kw ? logs.filter((e) => e && logEntryHit(e, kw)) : logs.filter(Boolean);
+    document.getElementById("logCount").textContent = kw
+      ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(logs.length))
+      : logs.length + " 条";
+    renderHourlyUsage(logs);
+    // 日志列表头(流转图下方)的左侧标题。
+    document.getElementById("logsListTitle").textContent = t("logs_list_title");
+    if (!logs.length) {
+      list.append(el("div", "hint", t("log_empty")));
+      return;
+    }
+    if (!shown.length) {
+      list.append(el("div", "hint", t("log_filter_none")));
+      return;
+    }
+    const table = el("table", "log-table");
+    const thead = el("thead");
+    const htr = el("tr");
+    ["log_col_time", "log_col_client", "log_col_model", "log_col_upstream", "log_col_status", "log_col_mode", "log_col_detail"].forEach(
+      (k) => htr.append(el("th", null, t(k)))
+    );
+    thead.append(htr);
+    table.append(thead);
+    const tbody = el("tbody");
+    shown
+      .slice()
+      .reverse()
+      .forEach((entry) => {
+        const tr = el("tr");
+        tr.append(el("td", null, formatTime(entry.time)));
+        // 事件类日志(route_hit / upstream_failover / classifier_hit 等):
+        // 没有常规的 协议/状态/模式 字段,在协议列显示事件名、供应商列显示路由名,
+        // 状态列显示目标摘要,让日志表能读懂数据流向。
+        if (entry.event) {
+          tr.append(el("td", null, entry.event));
+          tr.append(el("td", null, entry.model || ""));
+          tr.append(el("td", null, entry.route || entry.upstream || entry.next || ""));
+          tr.append(el("td", null, ""));
+          const evText =
+            entry.event === "route_hit" && Array.isArray(entry.targets)
+              ? entry.targets.map((d) => `${d.upstream}/${d.model}`).join(" → ")
+              : entry.mode || "";
+          tr.append(el("td", null, evText));
+        } else {
+          tr.append(el("td", null, entry.client || ""));
+          tr.append(el("td", null, entry.model || ""));
+          tr.append(el("td", null, entry.upstream || ""));
+          const st = el("td", null, String(entry.status ?? ""));
+          st.className = (entry.status >= 200 && entry.status < 300) ? "status-2xx" : "status-err";
+          tr.append(st);
+          tr.append(el("td", null, entry.mode || ""));
+        }
+        // 详情列:有输入/返回文本的条目显示「详情」按钮,弹窗查看;
+        // 筛选命中详情内容时,在详情列上方给出命中片段,方便确认是哪次请求。
+        const tdD = el("td", "log-detail-cell");
+        const snippet = kw ? logMatchSnippet(entry, kw) : "";
+        if (snippet) {
+          const sp = el("pre", "log-match-snippet", snippet);
+          sp.title = snippet;
+          tdD.append(sp);
+        }
+        if (entry.input || entry.output || entry.body) {
+          const btnD = el("button", "btn small ghost", t("log_detail_btn"));
+          btnD.addEventListener("click", () => openLogDetail(entry));
+          tdD.append(btnD);
+        }
+        tr.append(tdD);
+        tbody.append(tr);
+      });
+    table.append(tbody);
+    list.append(table);
+    // 重建完成:把重建前视口顶部的行滚回原视口位置,滚动不跳动。
+    // 行数变少(日志被清)时锚行不存在,自然保持顶部,不强行恢复。
+    if (anchor) {
+      const rows = list.querySelectorAll("tbody tr");
+      const sc2 = scrollAncestorOf(list);
+      const at = rows.length - 1 - anchor.fromEnd;
+      if (at >= 0 && sc2) {
+        sc2.scrollTop = rows[at].getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.vp;
+      }
+    }
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+function formatTime(t) {
+  if (!t) return "";
+  const s = String(t);
+  // 后端给的是 "t<unix秒>"。
+  if (s.startsWith("t")) {
+    const secs = Number(s.slice(1));
+    if (secs) return new Date(secs * 1000).toLocaleTimeString();
+  }
+  return s;
+}
+
+// 日志时间 → unix 秒;解析失败返回 null。
+function logTimeSecs(t) {
+  const s = String(t || "");
+  if (s.startsWith("t")) {
+    const n = Number(s.slice(1));
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  const d = Date.parse(s);
+  return Number.isFinite(d) ? Math.floor(d / 1000) : null;
+}
+
+// 每小时用量柱状图:按日志时间分桶到「小时」,显示当天 00:00 起各小时请求数。
+// 按当前时区从当天 00:00 开始;不足 24 小时的未来时段留空(超出今天的请求按小时
+// 归入对应日期,但图只画今天 00:00 → 当前小时)。纯 DOM/CSS 柱状条(无图表库)。
+function renderHourlyUsage(logs) {
+  const box = document.getElementById("hourlyUsage");
+  if (!box) return;
+  const hint = document.getElementById("hourlyUsageHint");
+  // 只统计「请求类」条目(route_hit = 一次转发;无 event 的常规条目也是一次请求),
+  // 事件流水(upstream_failover / model_output / context_compacted 等)不计,避免重复。
+  const secs = [];
+  for (const e of logs) {
+    if (!e) continue;
+    if (e.event && e.event !== "route_hit") continue;
+    const s = logTimeSecs(e.time);
+    if (s) secs.push(s);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  // 当前小时整点(本地时区)。
+  const hourStart = now - (now % 3600);
+  // 当天 00:00(本地时区):先取本地今天 Y/M/D,再折回 unix 秒——不能直接
+  // now - now % 86400,那是按 UTC 天切分的,时区偏移会让 00:00 错位。
+  const nd = new Date();
+  const dayStart = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate()).getTime() / 1000;
+  const HOURS = Math.max(1, Math.floor((hourStart - dayStart) / 3600) + 1); // 00:00 → 当前小时
+  const buckets = new Array(HOURS).fill(0);
+  let older = 0; // 昨天及更早的请求(不画在图里,但计入提示总数)
+  for (const s of secs) {
+    if (s > now) continue; // 时钟偏差保护
+    if (s < dayStart) { older++; continue; }
+    // 当天第几根柱:0 = 00:00 柱,HOURS-1 = 当前小时柱。
+    // 注意不能按 (hourStart - s) 反着数——那会把当前小时的请求 floor 成 -1 丢掉,
+    // 且整点后 1 秒的请求被错位到下一根柱(旧版滚动窗口的隐性偏移)。
+    const idx = Math.floor((s - dayStart) / 3600);
+    if (idx >= 0 && idx < HOURS) buckets[idx]++;
+  }
+  const max = Math.max(...buckets, 1);
+  box.innerHTML = "";
+  if (!secs.length) {
+    if (hint) hint.textContent = t("hourly_usage_none");
+    return;
+  }
+  if (hint) {
+    hint.textContent = `${secs.length} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}`.trim();
+    if (older) hint.textContent += ` · ${t("hourly_usage_older").replace("{n}", older)}`;
+  }
+  for (let i = 0; i < HOURS; i++) {
+    const v = buckets[i];
+    const hourDate = new Date((dayStart + i * 3600) * 1000);
+    const hh = String(hourDate.getHours()).padStart(2, "0") + ":00";
+    const col = el("div", "hourly-col" + (dayStart + i * 3600 === hourStart ? " now" : ""));
+    const bar = el("div", "hourly-bar");
+    bar.style.height = v ? `${Math.max((v / max) * 100, 4)}%` : "2px";
+    const count = el("div", "hourly-count", v ? String(v) : "");
+    const label = el("div", "hourly-label", hh);
+    col.title = `${hourDate.toLocaleDateString()} ${hh} — ${v}`;
+    col.append(count, bar, label);
+    box.append(col);
+  }
+}
+
+// 日志详情弹窗:查看该次请求的输入(用户消息)与模型返回文本。
+function openLogDetail(entry) {
+  const overlay = el("div", "modal-overlay");
+  const modal = el("div", "modal log-detail-modal");
+  const head = el("div", "modal-head");
+  head.append(el("h3", null, t("log_detail_title")));
+  const closeBtn = el("button", "btn ghost small", "✕");
+  head.append(closeBtn);
+  modal.append(head);
+
+  const body = el("div", "modal-body");
+  // 摘要行:时间 / 协议 / 模型 / 供应商 / 状态。
+  const meta = el("div", "log-detail-meta");
+  const bits = [
+    formatTime(entry.time),
+    entry.client || entry.event || "",
+    entry.model || "",
+    entry.upstream || entry.route || "",
+    entry.status != null ? t("log_col_status") + " " + entry.status : "",
+  ].filter(Boolean);
+  meta.append(el("span", "hint", bits.join("  ·  ")));
+  body.append(meta);
+
+  const section = (label, text) => {
+    const sec = el("div", "log-detail-section");
+    const headRow = el("div", "log-detail-sec-head");
+    headRow.append(el("h4", null, label));
+    // 复制按钮:把该段文本复制到剪贴板(空内容不显示按钮)。
+    if (text) {
+      const copyBtn = el("button", "btn ghost small log-detail-copy", t("btn_copy"));
+      copyBtn.addEventListener("click", async () => {
+        try {
+          await navigator.clipboard.writeText(text);
+        } catch {
+          // WebView 剪贴板不可用时的兜底:选中文本走 execCommand。
+          const ta = el("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.append(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        copyBtn.textContent = t("copied");
+        setTimeout(() => (copyBtn.textContent = t("btn_copy")), 1500);
+      });
+      headRow.append(copyBtn);
+    }
+    sec.append(headRow);
+    const pre = el("pre", "log-detail-text", text || t("log_detail_empty"));
+    sec.append(pre);
+    return sec;
+  };
+  body.append(section(t("log_detail_input"), entry.input));
+  body.append(section(t("log_detail_output"), entry.output));
+  // upstream_error 事件的错误体。
+  if (entry.body) body.append(section(t("log_detail_error"), entry.body));
+  modal.append(body);
+
+  const close = () => overlay.remove();
+  closeBtn.addEventListener("click", close);
+  overlay.addEventListener("click", (e) => {
+    if (e.target === overlay) close();
+  });
+  overlay.append(modal);
+  document.body.append(overlay);
+}
+
+// ---- 加载/保存 ----
+async function loadAll() {
+  try {
+    status = await invoke("get_status");
+    cfg = {
+      server: {
+        ...(status.server || {}),
+        // 本机密钥(脱敏显示):留空/掩码值原样回传,后端保留原值。
+        local_keys: status.local_keys || [],
+      },
+      upstreams: status.upstreams || [],
+      routes: status.routes || [],
+      plugins: status.plugins || [],
+      // 旧版独立分类器配置块:原样透传保存(新配置里分类器是路由页的特殊路由)。
+      classifier: status.classifier || { enabled: false, block_keywords: [], action: "block" },
+      logging: status.logging || {
+        enabled: true,
+        keep_lines: 500,
+        file_enabled: true,
+        retention_days: 10,
+        dir: null,
+        log_bodies: false,
+      },
+      gui: status.gui || { start_minimized: true },
+      update: status.update || { url: null, local_dir: null },
+    };
+    // 密钥脱敏显示:后端掩码格式为 "abcd****wxyz",密码框中以圆点显示。
+    // 含 **** 的掩码值原样保留(保存时后端视为未修改,不写回真实密钥);
+    // 用户填了新值则用新值。
+    renderUpstreams();
+    renderRoutes();
+    renderPlugins();
+    renderSettings();
+    document.getElementById("serverInfo").textContent =
+      `http://${status.server.host}:${status.server.port}`;
+    setStatus(t("status_loaded"), false);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+async function saveAll() {
+  try {
+    await invoke("save_config", { config: cfg });
+    setStatus(t("status_ok"), false);
+    await loadAll();
+  } catch (e) {
+    setStatus(t("status_error") + ": " + String(e), true);
+  }
+}
+
+// 保存整份配置(路由/插件/设置页的「保存」按钮用;AI 供应商有独立的单卡片保存)。
+function saveRoutes() {
+  return saveAll();
+}
+
+// ---- 语言切换后重绘 ----
+function onLangChanged() {
+  if (cfg) {
+    renderUpstreams();
+    renderRoutes();
+    renderPlugins();
+    renderSettings();
+  }
+  applyTheme();
+  if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+}
+
+// ---- 侧边栏显隐 ----
+function setSidebarHidden(hidden) {
+  document.querySelector(".layout").classList.toggle("sidebar-hidden", hidden);
+  try {
+    localStorage.setItem("agent-sidebar-hidden", hidden ? "1" : "0");
+  } catch (e) {
+    /* 隐私模式下 localStorage 不可用,忽略 */
+  }
+}
+
+function initSidebar() {
+  let hidden = false;
+  try {
+    hidden = localStorage.getItem("agent-sidebar-hidden") === "1";
+  } catch (e) {
+    /* ignore */
+  }
+  setSidebarHidden(hidden);
+  const btn = document.getElementById("toggleSidebar");
+  btn.title = t("sidebar_toggle");
+  btn.addEventListener("click", () => {
+    setSidebarHidden(!document.querySelector(".layout").classList.contains("sidebar-hidden"));
+  });
+}
+
+// ---- 启动 ----
+function main() {
+  initLang();
+  initTheme();
+  initFontSize();
+  setupTabs();
+  initSidebar();
+
+  document.getElementById("langSelect").addEventListener("change", (e) => setLang(e.target.value));
+  // 主题下拉在设置面板里,由 renderSettings() 动态创建并绑定 setTheme。
+  // 全局「保存配置」已取消:每个 AI 供应商卡片有自己的保存按钮。
+  document.getElementById("reloadBtn").addEventListener("click", loadAll);
+  // 日志页「清空」按钮:清空内存日志并立即刷新(文件日志保留)。
+  document.getElementById("clearLogsBtn").addEventListener("click", async () => {
+    try {
+      await invoke("clear_logs");
+      await refreshLogs();
+      setStatus(t("log_cleared"), false);
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+    }
+  });
+  // 日志筛选输入:输入即过滤(列表每 3 秒重建,筛选词保留在输入框里持续生效)。
+  let logsFilterTimer = null;
+  document.getElementById("logsFilter").addEventListener("input", () => {
+    if (logsFilterTimer) clearTimeout(logsFilterTimer);
+    // 轻防抖:连续按键只触发一次重建。
+    logsFilterTimer = setTimeout(() => {
+      logsFilterTimer = null;
+      if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+    }, 200);
+  });
+  // Agent 面板:重新读取各客户端配置状态。
+  document.getElementById("reloadAgents").addEventListener("click", loadAgentClients);
+
+  document.getElementById("clearSensitiveBtn").addEventListener("click", async () => {
+    if (!confirm(t("confirm_delete_all_sensitive"))) return;
+    try {
+      await invoke("clear_sensitive_logs");
+      await renderSensitivePanel();
+      setStatus(t("status_ok"), false);
+    } catch (e) {
+      setStatus(String(e), true);
+    }
+  });
+
+  document.getElementById("addBlockedBtn").addEventListener("click", openBlockedSearchModal);
+
+  // 更新页:检查更新 / 更新并重启 / 重启应用 / 复制诊断信息。
+  document.getElementById("checkUpdateBtn").addEventListener("click", checkUpdate);
+  document.getElementById("updateRestartBtn").addEventListener("click", updateAndRestart);
+  document.getElementById("copyBugInfoBtn").addEventListener("click", copyBugInfo);
+  document.getElementById("restartAppBtn").addEventListener("click", async () => {
+    if (!confirm(t("restart_confirm"))) return;
+    try {
+      setStatus(t("restarting"), false);
+      await invoke("restart_app");
+      // invoke 成功后旧进程很快退出,页面随之销毁;若几秒后还在(新进程没起来),
+      // 说明重启失败,提示用户手动重开。
+      setTimeout(() => setStatus(t("restart_failed"), true), 5000);
+    } catch (e) {
+      setStatus(t("restart_failed") + ": " + String(e), true);
+    }
+  });
+
+  document.getElementById("addUpstream").addEventListener("click", () => {
+    // 弹窗新建:填好保存后才进列表,不再先插一条空卡片铺在下面。
+    const u = {
+      name: "new-" + (cfg.upstreams.length + 1),
+      enabled: true,
+      protocol: "",
+      base_url: "",
+      api_key: "",
+      headers: {},
+      query: {},
+      models: [],
+      model_meta: {},
+      default_model: null,
+      timeout_secs: 0,
+      plugin: null,
+      proxy: null,
+      extra_body: {},
+    };
+    cfg.upstreams.push(u);
+    openUpstreamModal(u, true);
+  });
+
+  document.getElementById("addRoute").addEventListener("click", () => {
+    // 弹窗新建:与 AI 供应商一致——填好保存才进列表,取消不留空卡片。
+    const r = {
+      name: null,
+      match: {},
+      upstream: cfg.upstreams[0]?.name || "",
+      model: null,
+      targets: [{ upstream: cfg.upstreams[0]?.name || "", models: [], model: null, route: null }],
+      protocol: null,
+      priority: 0,
+      master: null,
+      kind: null,
+      keywords: [],
+      action: "block",
+      prompt: null,
+    };
+    cfg.routes.push(r);
+    openRouteModal(r, true);
+  });
+
+  // 添加一条安全分类器路由(特殊路由):同样弹窗新建,保存才进列表。
+  document.getElementById("addClassifierRoute").addEventListener("click", () => {
+    const r = {
+      name: t("route_kind_classifier"),
+      match: {},
+      upstream: "",
+      model: null,
+      targets: [{ upstream: cfg.upstreams[0]?.name || "", models: [], model: null, route: null }],
+      protocol: null,
+      priority: 0,
+      master: null,
+      kind: "classifier",
+      keywords: [],
+      action: "block",
+      prompt: null,
+    };
+    cfg.routes.push(r);
+    openRouteModal(r, true);
+  });
+
+  document.getElementById("addPlugin").addEventListener("click", () => {
+    cfg.plugins.push({
+      name: "plugin-" + (cfg.plugins.length + 1),
+      kind: "upstream",
+      command: "",
+      args: [],
+      env: {},
+      cwd: null,
+      protocol: null,
+      timeout_secs: 120,
+    });
+    renderPlugins();
+  });
+
+  loadAll();
+  // 日志页签定时刷新。
+  logTimer = setInterval(() => {
+    if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+  }, 3000);
+}
+
+document.addEventListener("DOMContentLoaded", main);

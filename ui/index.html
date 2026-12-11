@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Linx Agent</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="layout">
+      <!-- 左侧菜单 -->
+      <aside class="sidebar">
+        <div class="brand">
+          <span class="logo">⇄</span>
+          <span data-i18n="app_title">Linx Agent</span>
+        </div>
+        <nav class="side-nav" id="sideNav">
+          <button class="side-item active" data-tab="upstreams" data-i18n="tab_upstreams">AI 供应商</button>
+          <button class="side-item" data-tab="routes" data-i18n="tab_routes">路由</button>
+          <button class="side-item" data-tab="sensitive" data-i18n="tab_sensitive">敏感信息</button>
+          <button class="side-item" data-tab="plugins" data-i18n="tab_plugins">插件</button>
+          <button class="side-item" data-tab="agents" data-i18n="tab_agents">Agent</button>
+          <button class="side-item" data-tab="logs" data-i18n="tab_logs">日志</button>
+          <button class="side-item" data-tab="settings" data-i18n="tab_settings">设置</button>
+          <button class="side-item" data-tab="update" data-i18n="tab_update">更新</button>
+        </nav>
+      </aside>
+
+      <!-- 右侧功能区 -->
+      <div class="main">
+        <header class="topbar">
+          <button id="toggleSidebar" class="btn ghost small icon-btn" title="Sidebar">☰</button>
+          <span class="hint" id="serverInfo"></span>
+          <span class="spacer"></span>
+          <select id="langSelect" class="lang-select"></select>
+          <button id="reloadBtn" class="btn ghost small" data-i18n="btn_reload">重新加载</button>
+        </header>
+
+        <main class="content">
+          <!-- AI 供应商 -->
+          <section class="panel" id="panel-upstreams">
+            <div class="panel-head">
+              <h2 data-i18n="tab_upstreams">AI 供应商</h2>
+              <button class="btn small" id="addUpstream" data-i18n="btn_add">添加</button>
+            </div>
+            <div id="upstreamsList"></div>
+          </section>
+
+          <!-- 路由 -->
+          <section class="panel hidden" id="panel-routes">
+            <div class="panel-head">
+              <h2 data-i18n="tab_routes">路由</h2>
+              <span class="spacer"></span>
+              <button class="btn small" id="addClassifierRoute" data-i18n="btn_add_classifier_route">添加安全分类器</button>
+              <button class="btn small primary" id="addRoute" data-i18n="btn_add_route">添加路由</button>
+            </div>
+            <div class="hint" id="routesPriorityHint" data-i18n="route_priority_hint">卡片顺序 = 匹配顺序:排在上面的优先匹配(↑/↓ 调整)。</div>
+            <div id="routesList"></div>
+          </section>
+
+          <!-- 插件 -->
+          <section class="panel hidden" id="panel-plugins">
+            <div class="panel-head">
+              <h2 data-i18n="tab_plugins">插件</h2>
+              <button class="btn small" id="addPlugin" data-i18n="btn_add">添加</button>
+            </div>
+            <div id="pluginsList"></div>
+          </section>
+
+          <!-- 阻塞内容 -->
+          <section class="panel hidden" id="panel-sensitive">
+            <div class="panel-head">
+              <h2 data-i18n="tab_sensitive">阻塞内容</h2>
+              <span class="spacer"></span>
+              <button class="btn small ghost" id="addBlockedBtn" data-i18n="btn_add_blocked">新增</button>
+              <button class="btn small ghost" id="clearSensitiveBtn" data-i18n="sensitive_delete_all">清空全部</button>
+            </div>
+            <div id="sensitiveList"></div>
+          </section>
+
+          <!-- Agent:客户端配置管理 -->
+          <section class="panel hidden" id="panel-agents">
+            <div class="panel-head">
+              <h2 data-i18n="tab_agents">Agent</h2>
+              <span class="spacer"></span>
+              <button class="btn small" id="reloadAgents" data-i18n="btn_reload">重新加载</button>
+            </div>
+            <div id="agentsList"></div>
+          </section>
+
+          <!-- 日志 -->
+          <section class="panel hidden" id="panel-logs">
+            <div class="panel-head">
+              <h2 data-i18n="tab_logs">日志</h2>
+              <span class="hint" id="logCount"></span>
+            </div>
+            <!-- 数据流转图:端口接入 → 分类器 → 路由 → 供应商;下面显示模型返回的日志。 -->
+            <div class="flow-panel">
+              <div class="panel-head">
+                <h3 data-i18n="flow_title">数据流转</h3>
+              </div>
+              <div id="flowDiagram" class="flow-diagram"></div>
+              <p class="hint" data-i18n="flow_hint"></p>
+            </div>
+            <!-- 每小时用量柱状图:近 24 小时各小时请求数。 -->
+            <div class="panel-head">
+              <h3 data-i18n="hourly_usage_title">每小时用量</h3>
+              <span class="hint" id="hourlyUsageHint"></span>
+            </div>
+            <div id="hourlyUsage" class="hourly-usage"></div>
+            <!-- 日志列表头:筛选输入 + 清空按钮(流转图下方)。 -->
+            <div class="panel-head logs-list-head">
+              <span class="hint" id="logsListTitle"></span>
+              <input id="logsFilter" class="model-filter inline logs-filter" data-i18n-placeholder="log_filter_placeholder" />
+              <button class="btn small danger" id="clearLogsBtn" data-i18n="log_clear_btn">清空</button>
+            </div>
+            <div id="logsList" class="logs"></div>
+          </section>
+
+          <!-- 设置 -->
+          <section class="panel hidden" id="panel-settings">
+            <div class="panel-head">
+              <h2 data-i18n="tab_settings">设置</h2>
+            </div>
+            <div class="form-grid" id="settingsForm"></div>
+            <p class="hint" id="configPath"></p>
+          </section>
+
+          <!-- 更新 -->
+          <section class="panel hidden" id="panel-update">
+            <div class="panel-head">
+              <h2 data-i18n="tab_update">更新</h2>
+            </div>
+            <div class="card update-card">
+              <div class="update-version-row">
+                <span class="hint" data-i18n="update_current_version">当前版本</span>
+                <span class="update-version" id="updateVersion">—</span>
+              </div>
+              <div class="update-version-row">
+                <span class="hint" data-i18n="update_build_time">编译时间</span>
+                <span class="update-version" id="updateBuildTime">—</span>
+              </div>
+              <div class="update-version-row">
+                <span class="hint" data-i18n="update_os">操作系统</span>
+                <span class="update-version" id="updateOs">—</span>
+              </div>
+              <div class="update-version-row">
+                <span class="hint" data-i18n="update_arch">系统架构</span>
+                <span class="update-version" id="updateArch">—</span>
+              </div>
+              <div class="update-version-row">
+                <span class="hint" data-i18n="update_exe">程序文件</span>
+                <span class="update-version" id="updateExe">—</span>
+              </div>
+              <p class="hint" data-i18n="update_hint"></p>
+              <div class="update-version-row">
+                <span class="hint" id="updateCheckResult"></span>
+              </div>
+              <div class="card-actions">
+                <button class="btn" id="checkUpdateBtn" data-i18n="btn_check_update">检查更新</button>
+                <button class="btn primary" id="updateRestartBtn" data-i18n="btn_update_restart">更新并重启</button>
+                <button class="btn" id="restartAppBtn" data-i18n="btn_restart_app">重启应用</button>
+                <button class="btn ghost" id="copyBugInfoBtn" data-i18n="btn_copy_bug_info">复制诊断信息</button>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <footer class="statusbar">
+          <span class="dot" id="statusDot"></span>
+          <span id="statusText" data-i18n="status_loaded">已加载</span>
+          <span class="spacer"></span>
+        </footer>
+      </div>
+    </div>
+
+    <script src="i18n.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,40 @@
+[package]
+name = "linx-agent"
+# 版本占位:真实版本 = 0.0.<编译时间>(build.rs 注入 TAURI_CONFIG 给 Windows 资源 + AGENT_BUILD_TS 给运行时)。
+version = "0.0.0"
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+# build.rs 用 TAURI_CONFIG 注入动态版本(0.0.<编译时间>)到 Windows 资源。
+serde_json = "1"
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-shell = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+axum = "0.8"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json", "stream", "socks", "blocking"] }
+futures-util = "0.3"
+async-stream = "0.3"
+bytes = "1"
+toml_edit = "0.25.21"
+serde_yaml = "0.9.34"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.60", features = [
+  "Win32_System_Console",
+  "Win32_Foundation",
+  "Win32_System_Threading",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# 测试用:与 axum 同款路由器,验证 Gemini 入口 catch-all 路径参数的匹配行为。
+matchit = "0.8"
+
+[profile.release]
+strip = true
+lto = true

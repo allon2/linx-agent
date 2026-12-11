@@ -1,0 +1,20 @@
+{
+  "name": "linx-agent",
+  "private": true,
+  "version": "0.0.0",
+  "scripts": {
+    "tauri": "tauri",
+    "dev": "tauri dev",
+    "build": "tauri build && node scripts/postbuild.mjs",
+    "test:ui": "playwright test --project chromium",
+    "test:ui:headed": "playwright test --project chromium --headed",
+    "test:ui:debug": "playwright test --project chromium --debug",
+    "playwright:install": "playwright install chromium"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2"
+  },
+  "dependencies": {
+    "@playwright/test": "^1.65.2"
+  }
+}

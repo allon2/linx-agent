@@ -1,0 +1,12 @@
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+dist/
+
+# local runtime dumps / logs (not part of the source tree)
+status-current.json
+status-dump.json
+serve-*.log
+jdbc-server.log
+pw-last.log
+test-results/

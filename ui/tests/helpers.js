@@ -1,0 +1,109 @@
+// 前端自动化测试共享工具。
+//
+// 前端 app.js 在脚本顶层执行 `const { invoke } = window.__TAURI__.core;`，
+// 纯浏览器环境下没有 Tauri 运行时，必须在页面加载前注入 __TAURI__ mock，
+// 否则页面加载即报错，所有测试无法进行。
+//
+// 方案：把 mock 数据直接内嵌到 addInitScript 的**字符串脚本**中，使
+// __TAURI_MOCK__ 在页面脚本（app.js / loadAll）执行前就已就绪。invoke
+// 每次调用都实时读取 window.__TAURI_MOCK__，运行中也可通过 setMock 修改。
+
+// 序列化 mock 表：函数值用 __FN__: 前缀 + toString()，在页面内 eval 还原。
+function serializeMock(mock) {
+  const out = {};
+  for (const [k, v] of Object.entries(mock || {})) {
+    if (typeof v === 'function') {
+      out[k] = '__FN__:' + v.toString();
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+// 在每个页面导航前注入：构造 window.__TAURI__ 并预置 __TAURI_MOCK__。
+// 返回一个字符串（Playwright 会原样注入页面），字符串里 serialized 已被
+// JSON.stringify 写死，不依赖任何闭包变量。
+export const tauriInitScript = (mock = {}) => {
+  const serialized = JSON.stringify(serializeMock(mock));
+  return `
+    (() => {
+      const rebuilt = {};
+      const raw = ${JSON.stringify(serialized)};
+      for (const [k, v] of Object.entries(JSON.parse(raw))) {
+        if (typeof v === 'string' && v.startsWith('__FN__:')) {
+          // eslint-disable-next-line no-eval
+          rebuilt[k] = eval('(' + v.slice(7) + ')');
+        } else {
+          rebuilt[k] = v;
+        }
+      }
+      window.__TAURI_MOCK__ = rebuilt;
+      window.__TAURI__ = {
+        core: {
+          invoke: async (cmd, args) => {
+            const handler = (window.__TAURI_MOCK__ || {})[cmd];
+            if (typeof handler === 'function') return handler(args);
+            if (handler !== undefined) return handler;
+            // 默认兜底。
+            if (cmd === 'get_status') {
+              return {
+                server: {
+                  host: '127.0.0.1',
+                  port: 8787,
+                  local_urls: [],
+                  local_keys: [],
+                  proxy: null,
+                  route_prefix: null,
+                  publish_models: { providers: false, routes: true },
+                },
+                upstreams: [],
+                routes: [],
+                plugins: [],
+                local_keys: [],
+                logging: { retention_days: 10, log_bodies: false, dir: null },
+                gui: { start_minimized: true },
+                update: { url: null, local_dir: null },
+              };
+            }
+            if (cmd === 'get_version') {
+              return { version: '0.0.20261205012151', build_ts: 1733355701, os: 'Windows 10', arch: 'x64', app_exe: '' };
+            }
+            if (cmd === 'get_client_configs') return [];
+            if (cmd === 'gateway_effective_models') return [];
+            if (cmd === 'list_wifi_networks') return [];
+            if (cmd === 'current_wifi_ssid') return null;
+            return null;
+          },
+        },
+      };
+    })();
+  `;
+};
+
+// 运行中修改 mock（页面已加载后可用；不跨 reload）。
+export function setMock(page, mock = {}) {
+  const serializable = serializeMock(mock);
+  return page.evaluate((m) => {
+    const rebuilt = {};
+    for (const [k, v] of Object.entries(m || {})) {
+      if (typeof v === 'string' && v.startsWith('__FN__:')) {
+        // eslint-disable-next-line no-eval
+        rebuilt[k] = eval('(' + v.slice(7) + ')');
+      } else {
+        rebuilt[k] = v;
+      }
+    }
+    window.__TAURI_MOCK__ = rebuilt;
+  }, serializable);
+}
+
+// 在页面加载前注入 mock 并打开首页，等待 app.js 渲染完成。
+export async function loadPage(page, mock = {}) {
+  await page.addInitScript(tauriInitScript(mock));
+  await page.goto(INDEX_URL);
+  await page.waitForFunction(() => document.getElementById('serverInfo') !== null);
+}
+
+// 应用首页地址（file://，无需本地服务器）。
+export const INDEX_URL = 'file:///F:/pythonlogs/agent/ui/index.html';

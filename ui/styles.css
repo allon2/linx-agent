@@ -1,0 +1,1707 @@
+:root {
+  --bg: #0f1115;
+  --panel: #171a21;
+  --border: #262b36;
+  --text: #e6e9ef;
+  --muted: #8b93a5;
+  --accent: #d97757;
+  --accent-dark: #b85c3d;
+  --ok: #4ade80;
+  --err: #f87171;
+  --hover: rgba(255, 255, 255, 0.04);
+  --accent-soft: rgba(217, 119, 87, 0.12);
+  --overlay: rgba(0, 0, 0, 0.55);
+  font-size: 14px;
+}
+
+/* 字体大小档位(设置页选择,存 localStorage):
+   页面以 px 为主,整体缩放用 zoom(WebView2/Chromium 支持)最可靠。 */
+html[data-font-size="small"] body {
+  zoom: 0.9;
+}
+
+html[data-font-size="large"] body {
+  zoom: 1.1;
+}
+
+/* 浅色主题 */
+:root[data-theme="light"] {
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --border: #dfe3ea;
+  --text: #1c2128;
+  --muted: #667085;
+  --accent: #c2613f;
+  --accent-dark: #a94e30;
+  --ok: #16a34a;
+  --err: #dc2626;
+  --hover: rgba(0, 0, 0, 0.04);
+  --accent-soft: rgba(194, 97, 63, 0.1);
+  --overlay: rgba(0, 0, 0, 0.35);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: var(--bg);
+  color: var(--text);
+  height: 100vh;
+  overflow: hidden;
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* 左右布局:左侧菜单 + 右侧功能区 */
+.layout {
+  display: flex;
+  height: 100vh;
+}
+
+.sidebar {
+  width: 180px;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  transition: width 0.15s ease, opacity 0.15s ease;
+  overflow: hidden;
+}
+
+/* 侧边栏隐藏:只留一个顶栏按钮 */
+.layout.sidebar-hidden .sidebar {
+  width: 0;
+  opacity: 0;
+  border-right: none;
+}
+
+.sidebar .brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  padding: 14px 14px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.logo {
+  color: var(--accent);
+  font-size: 18px;
+}
+
+.side-nav {
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
+  gap: 2px;
+  flex: 1;
+}
+
+.side-item {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+  padding: 9px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.side-item:hover {
+  color: var(--text);
+  background: var(--hover);
+}
+
+.side-item.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+/* 语言切换:顶栏右上角(重新加载按钮左侧),固定小宽度不挤占空间 */
+.lang-select {
+  width: 96px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 顶栏 */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+/* 侧边栏开关(左上角) */
+.icon-btn {
+  padding: 4px 10px;
+  font-size: 15px;
+  line-height: 1;
+}
+
+/* 按钮 */
+.btn {
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 14px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn:hover {
+  border-color: var(--accent);
+}
+
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.btn.primary:hover {
+  background: var(--accent-dark);
+}
+
+/* 保存进行中:保持原宽度,只做视觉弱化(避免文案切换宽度抖动) */
+.btn.saving {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.btn.ghost {
+  background: transparent;
+}
+
+.btn.small {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.btn.danger {
+  color: var(--err);
+}
+
+/* 内容区 */
+.content {
+  flex: 1;
+  overflow: auto;
+  padding: 16px;
+}
+
+.panel h2 {
+  font-size: 16px;
+  margin: 0 0 12px;
+}
+
+.panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+/* 日志列表头:位于流转图与日志表之间,筛选输入 + 清空按钮靠右 */
+.logs-list-head {
+  margin-top: 16px;
+  margin-bottom: 6px;
+}
+
+/* 日志筛选输入:占中间剩余宽度,窄一点不至于喧宾夺主 */
+.logs-filter {
+  flex: 1;
+  max-width: 320px;
+  margin-bottom: 0;
+}
+
+.panel-head h2 {
+  margin: 0;
+}
+
+/* 卡片列表 */
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 10px;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.card-head input.name-input {
+  font-weight: 600;
+  width: 160px;
+}
+
+/* Agent 面板:配置文件路径 + 底部按钮行 */
+.agent-path {
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 46%;
+}
+
+.card-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 4px;
+}
+
+/* Agent 页:安全分类器模型行已并入 Claude Code 卡片(下拉走 .field 通用样式) */
+
+/* 折叠时的名称:纯文字,单击展开 */
+.name-holder {
+  display: inline-flex;
+  align-items: center;
+  min-width: 160px;
+}
+
+.name-text {
+  font-weight: 600;
+  cursor: pointer;
+  padding: 4px 2px;
+}
+
+.name-text:hover {
+  color: var(--accent);
+}
+
+/* 提供商列表:紧凑单行卡片(点名称/编辑按钮弹窗编辑)。 */
+.upstream-row {
+  padding: 8px 12px;
+}
+
+.upstream-row .card-head {
+  margin-bottom: 0;
+}
+
+.upstream-summary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 40%;
+}
+
+/* 路由卡片头部的种类下拉(普通路由 / 安全分类器) */
+.route-kind-select {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 12px;
+}
+
+.route-kind-select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* 折叠时分类器路由的徽标 */
+.route-badge {
+  color: var(--ok);
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 11px;
+  margin-left: 6px;
+  white-space: nowrap;
+}
+
+/* 分类器路由卡片:绿色边框与提供商/流转图一致 */
+.card.classifier-card {
+  border-color: var(--ok);
+}
+
+.card.classifier-card .hint.full-row {
+  grid-column: 1 / -1;
+}
+
+/* 折叠指示箭头 */
+.collapse-arrow {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 13px;
+  width: 12px;
+  text-align: center;
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.collapse-arrow:hover {
+  color: var(--accent);
+}
+
+/* 展开后的名称输入框 */
+.card-head .grow {
+  flex: 1;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* 整行占满(模型表格、主题等) */
+.field.full-row {
+  grid-column: 1 / -1;
+}
+
+/* 设置页里占满整行的卡片(发布模型/本机对外URL/本机密钥管理) */
+.form-grid > .full-row {
+  grid-column: 1 / -1;
+}
+
+/* 提供商卡片:双击名称折叠/展开 */
+.card .form-grid {
+  transition: opacity 0.12s ease;
+}
+
+.card.collapsed .form-grid,
+.card.collapsed .hint {
+  display: none;
+}
+
+.card.collapsed {
+  opacity: 0.75;
+}
+
+.card.disabled {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+/* 路由目标:一个提供商 + 该提供商下的模型多选 */
+.target-box {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+  margin-bottom: 8px;
+  background: var(--bg);
+  box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+}
+
+/* 失效的目标(生效/失效开关切到「失效」):半透明虚线,配置保留但不参与路由 */
+.target-box.target-disabled {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+.target-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.target-row select {
+  background: var(--panel);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  max-width: 220px;
+}
+
+.target-row select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* 目标行 ↑/↓/× 按钮组:一起靠右排(↑ 用 margin-left:auto 推动整组) */
+.target-row .btn.push-right {
+  margin-left: auto;
+}
+
+/* 滑动开关(目标生效/失效等):滑块 + 状态文字,开=accent 色,关=灰。 */
+.slide-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.slide-switch input {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 34px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--border);
+  position: relative;
+  cursor: pointer;
+  outline: none;
+  transition: background 0.15s ease;
+  margin: 0;
+  flex: none;
+}
+
+.slide-switch input::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 0.15s ease;
+}
+
+.slide-switch input:checked {
+  background: var(--accent);
+}
+
+.slide-switch input:checked::before {
+  transform: translateX(16px);
+}
+
+.slide-switch-text {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* 目标框折叠:折叠时隐藏主体(模型选择区 + 条件区),只留头部行 */
+.target-arrow {
+  font-size: 11px;
+  cursor: pointer;
+  color: var(--muted);
+  user-select: none;
+}
+
+.target-arrow:hover {
+  color: var(--accent);
+}
+
+.target-box.target-collapsed {
+  padding-bottom: 8px;
+}
+
+.target-box.target-collapsed .target-body {
+  display: none;
+}
+
+.target-box.target-collapsed .target-row {
+  margin-bottom: 0;
+}
+
+.target-idx {
+  color: var(--muted);
+  font-size: 12px;
+  min-width: 24px;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+/* 目标里的模型复选区:流式排列 */
+.target-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  padding: 4px 2px 0 30px;
+}
+
+/* 目标级匹配条件(引用路由/提供商都可带条件分流) */
+.target-cond {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border);
+}
+
+.target-cond-head {
+  margin-bottom: 4px;
+}
+
+/* 条件展开时的两列网格 */
+.target-cond-grid {
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+}
+
+.target-model-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.target-model-item input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+/* SSID 多选:触发按钮 + 展开的复选框列表 */
+.ssid-select {
+  position: relative;
+}
+
+.ssid-btn {
+  width: 100%;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ssid-panel {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 4px);
+  left: 0;
+  right: 0;
+  max-height: 220px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px var(--overlay);
+  padding: 6px;
+}
+
+.ssid-panel .model-item {
+  padding: 5px 6px;
+}
+
+/* 目标模型区的全选/全部不选工具行 */
+.target-model-tools {
+  display: flex;
+  gap: 6px;
+  padding: 6px 2px 0 30px;
+}
+
+/* 路由目标模型区:关键字过滤输入(全选/全部不选只作用于过滤后可见行) */
+.target-model-filter {
+  max-width: 280px;
+  margin: 6px 2px 0 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+/* 模型表格工具行(过滤 + 全选) */.model-toolbar {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+
+.model-toolbar .btn.danger:last-child {
+  margin-left: auto;
+}
+
+.model-filter.inline {
+  flex: 1;
+  max-width: 260px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.model-filter.inline:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.cell-center {
+  text-align: center;
+}
+
+.cell-center input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+tr.model-invalid td .cell-input {
+  text-decoration: line-through;
+  opacity: 0.6;
+}
+
+.model-free {
+  color: var(--ok);
+  border: 1px solid var(--ok);
+  border-radius: 999px;
+  padding: 0 8px;
+  font-size: 11px;
+  margin-left: 6px;
+  white-space: nowrap;
+}
+
+/* 模型选择弹窗:上下文长度标注靠右。 */
+.model-ctx {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted, #888);
+  white-space: nowrap;
+}
+
+/* 模型表格:模型名 | 别名 | 上下文长度 */
+.model-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 6px;
+}
+
+.model-table th {
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  padding: 4px 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.model-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.model-table td.hint {
+  color: var(--muted);
+  font-size: 12px;
+  padding: 8px 6px;
+}
+
+.cell-input {
+  width: 100%;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-size: 13px;
+}
+
+.cell-input:hover {
+  border-color: var(--border);
+}
+
+.cell-input:focus {
+  outline: none;
+  background: var(--bg);
+  border-color: var(--accent);
+}
+
+.model-table td:first-child .cell-input {
+  font-family: Consolas, "Courier New", monospace;
+}
+
+/* 列宽:模型列最宽,勾选列窄 */
+.model-table th:nth-child(1) { width: 32%; }
+.model-table th:nth-child(2) { width: 24%; }
+.model-table th:nth-child(3) { width: 18%; }
+.model-table th:nth-child(4),
+.model-table th:nth-child(5),
+.model-table th:nth-child(6) { width: 8%; text-align: center; }
+.model-table th:nth-child(7) { width: 4%; }
+
+/* 路由目标模型表格:固定列宽,第8列选中,第9列独立的↑/↓,避免上箭头和复选框挤在同一列 */
+.target-model-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  border: 1px solid var(--border);
+  margin-bottom: 6px;
+}
+.target-model-table th,
+.target-model-table td {
+  border: 1px solid var(--border);
+  padding: 4px 6px;
+  vertical-align: middle;
+}
+.target-model-table th {
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--bg-secondary);
+  position: relative;
+  overflow: visible;
+}
+.target-model-table th:nth-child(1) { width: 30%; }
+.target-model-table th:nth-child(2) { width: 16%; }
+.target-model-table th:nth-child(3) { width: 12%; }
+.target-model-table th:nth-child(4),
+.target-model-table th:nth-child(5),
+.target-model-table th:nth-child(6),
+.target-model-table th:nth-child(7) { width: 5%; text-align: center; }
+.target-model-table th:nth-child(8) { width: 6%; text-align: center; }
+.target-model-table th:nth-child(9) { width: 12%; text-align: center; }
+.target-model-table td .cell-ops { width: auto; gap: 14px; margin-left: 6px; border-left: 1px solid var(--border); padding-left: 6px; }
+
+/* 列宽拖拽手柄:不被单元格裁剪 */
+.col-resizer {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  bottom: 0;
+  width: 4px;
+  cursor: col-resize;
+  user-select: none;
+  z-index: 10;
+}
+.target-model-table th { position: relative; }
+
+.field input,
+.field select,
+.field textarea {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: inherit;
+}
+
+.field input:focus,
+.field select:focus,
+.field textarea:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.checkbox-field {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 模型拉取按钮 + 别名提示 */
+.models-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+/* 模型选择对话框 */
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+
+.modal {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  width: min(520px, 90vw);
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 提供商编辑弹窗:表单较宽(含模型表格),放宽弹窗。 */
+.modal.upstream-modal {
+  width: min(860px, 92vw);
+  max-height: 88vh;
+}
+
+/* 路由编辑弹窗:含目标列表(每个目标有条件字段),同样放宽。 */
+.modal.route-modal {
+  width: min(860px, 92vw);
+  max-height: 88vh;
+}
+
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.modal-head h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+/* 路由编辑弹窗标题旁的路由名称标签+输入框 */
+.modal-head .route-name-label {
+  margin-left: 12px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.modal-head .route-name-input {
+  flex: 0 1 260px;
+  margin-left: 8px;
+  padding: 5px 9px;
+  font-size: 13px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.modal-head .route-name-input:focus {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.modal-body {
+  padding: 12px 16px;
+  overflow: auto;
+  flex: 1;
+}
+
+.modal-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+}
+
+/* 日志详情弹窗:比模型选择框宽,便于读长文本 */
+.log-detail-modal {
+  width: min(720px, 92vw);
+}
+
+/* 备份历史弹窗:路径列较宽,表格滚动 */
+.agent-backups-modal {
+  width: min(680px, 92vw);
+}
+
+.agent-backups-modal .modal-body {
+  max-height: 60vh;
+  overflow: auto;
+}
+
+.agent-backups-modal table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.agent-backups-modal th,
+.agent-backups-modal td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.agent-backups-modal td code.agent-path {
+  word-break: break-all;
+  font-size: 12px;
+}
+
+.agent-backups-modal td:nth-child(2) {
+  white-space: nowrap;
+  color: var(--muted);
+}
+
+/* 备份内容查看:等宽文本,可滚动 */
+.agent-backup-content {
+  max-height: 48vh;
+  overflow: auto;
+  margin-top: 8px;
+}
+
+.log-detail-meta {
+  margin-bottom: 10px;
+}
+
+.log-detail-section h4 {
+  margin: 10px 0 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* 详情段落标题行:h4 与「复制」按钮同行,两端对齐 */
+.log-detail-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.log-detail-sec-head h4 {
+  margin: 0;
+}
+
+.log-detail-sec-head .log-detail-copy {
+  flex: none;
+}
+
+.log-detail-text {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow: auto;
+  margin: 0;
+}
+
+.model-filter {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+}
+
+.model-filter:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.model-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.model-item:hover {
+  background: var(--hover);
+}
+
+.model-item input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+/* 模型选择弹窗:比提供商/路由编辑弹窗更宽，便于看长模型名。 */
+.modal.model-picker-modal {
+  width: min(720px, 92vw);
+}
+
+/* 模型名称占剩余宽度，上下文长度标注靠右。 */
+.model-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 拉取模型对话框:每行的多模态复选框,靠右、点击不触发行选中。 */
+.model-item-mm {
+  margin-left: auto;
+  accent-color: var(--accent);
+}
+
+/* 拉取模型对话框:筛选行(关键字 + 类型下拉)与手工添加行。 */
+.model-picker-filter-row,
+.model-picker-add-row {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.model-picker-filter-row .model-filter {
+  flex: 1;
+}
+
+.model-picker-filter-row select {
+  flex: 0 0 auto;
+}
+
+/* 日志页:每小时用量柱状图(纯 DOM/CSS,无图表库)。 */
+.hourly-usage {
+  display: flex;
+  align-items: flex-end;
+  gap: 4px;
+  height: 110px;
+  padding: 6px 8px 2px;
+  border: 1px solid var(--border, #e0e0e0);
+  border-radius: 8px;
+  margin-bottom: 12px;
+  background: var(--panel, #f7f7f7);
+}
+
+.hourly-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  min-width: 0;
+}
+
+.hourly-count {
+  font-size: 10px;
+  line-height: 12px;
+  color: var(--muted, #888);
+  white-space: nowrap;
+}
+
+.hourly-bar {
+  width: 70%;
+  min-height: 2px;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent, #4a7dff);
+  opacity: 0.85;
+}
+
+.hourly-col:hover .hourly-bar {
+  opacity: 1;
+}
+
+.hourly-col.now .hourly-bar {
+  background: var(--accent-strong, #2f5fe0);
+  opacity: 1;
+}
+
+.hourly-label {
+  font-size: 9px;
+  line-height: 12px;
+  color: var(--muted, #888);
+  white-space: nowrap;
+  margin-top: 2px;
+}
+
+.model-name {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.model-ctx {
+  margin-left: auto;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* 上游卡片里的模型多选组件 */
+.models-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.model-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 24px;
+}
+
+.model-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--accent-soft);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 4px 2px 10px;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+}
+
+.model-tag-x {
+  cursor: pointer;
+  color: var(--muted);
+  border-radius: 50%;
+  width: 16px;
+  height: 16px;
+  line-height: 16px;
+  text-align: center;
+  user-select: none;
+}
+
+.model-tag-x:hover {
+  color: var(--err);
+  background: var(--hover);
+}
+
+.model-input-row {
+  display: flex;
+  gap: 6px;
+}
+
+.model-input-row input {
+  flex: 1;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+}
+
+.model-input-row input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* 日志 */
+.logs {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  /* 与数据流转图一致的边框卡片 */
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--panel);
+  overflow: auto;
+}
+
+/* 安全分类器设置卡片 */
+.classifier-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  background: var(--bg);
+  margin-bottom: 10px;
+}
+
+.classifier-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.classifier-card .hint {
+  margin: 8px 0 0;
+}
+
+/* 数据流转图 */
+.flow-panel {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+  background: var(--panel);
+}
+
+.flow-panel h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.flow-diagram {
+  display: flex;
+  align-items: stretch;
+  gap: 0;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  position: relative;
+}
+
+.flow-stage {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 130px;
+  background: var(--bg);
+  position: relative;
+  margin-right: 26px;
+  margin-bottom: 6px;
+}
+
+/* 阶段之间的连接线由 SVG 软曲线绘制(见 .flow-link),不再用文本箭头。 */
+
+/* 覆盖在阶段下层的连线画布 */
+svg.flow-links {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.flow-link {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.5;
+  opacity: 0.7;
+}
+
+/* 卡片级直连(路由卡片→供应商卡片):比阶段骨架线更细 */
+.flow-link-card {
+  stroke-width: 1.2;
+  opacity: 0.85;
+}
+
+.flow-link-hit {
+  stroke: var(--ok);
+  opacity: 1;
+}
+
+.flow-link-dot {
+  fill: var(--muted);
+  opacity: 0.7;
+}
+
+.flow-link-dot.flow-link-hit {
+  fill: var(--ok);
+  opacity: 1;
+}
+
+.flow-stage.flow-skip {
+  opacity: 0.5;
+  border-style: dashed;
+}
+
+/* 路由阶段无外框:只有具体路由小卡片直接排在布局流里 */
+.flow-stage.flow-route-bare {
+  border: none;
+  background: transparent;
+  padding: 0;
+  min-width: 0;
+}
+
+.flow-port { border-color: var(--accent); }
+.flow-classifier { border-color: var(--ok); }
+.flow-response { border-color: var(--accent); }
+
+/* 端口接入/模型返回:链路两端点收成小方块(高小于宽),给中间的路由/供应商卡片让版面 */
+.flow-stage.flow-port,
+.flow-stage.flow-response {
+  min-width: 0;
+  width: 76px;
+  min-height: 56px;
+  padding: 8px 4px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 2px;
+}
+
+.flow-stage.flow-port .flow-stage-title,
+.flow-stage.flow-response .flow-stage-title {
+  margin-bottom: 0;
+}
+
+/* 窄块里地址等长文本允许任意断行,撑出高度 */
+.flow-stage.flow-port .flow-stage-detail,
+.flow-stage.flow-response .flow-stage-detail {
+  white-space: normal;
+  word-break: break-all;
+  line-height: 1.3;
+}
+
+.flow-stage-title {
+  font-weight: 600;
+  font-size: 12px;
+  margin-bottom: 4px;
+  color: var(--accent);
+}
+
+.flow-stage-detail {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: Consolas, "Courier New", monospace;
+}
+
+.flow-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 0;
+}
+
+.flow-item-name {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.flow-item-cond {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: Consolas, "Courier New", monospace;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.flow-item-on {
+  color: var(--ok);
+  font-size: 11px;
+}
+
+.flow-item-off {
+  color: var(--err);
+  font-size: 11px;
+}
+
+/* 流转图高亮:正在流经(亮背景)与历史流经(浅描边) */
+.flow-item.flow-hit .flow-item-name,
+.flow-item.flow-hit .flow-item-cond {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.flow-item.flow-hit {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-radius: 4px;
+  padding: 2px 4px;
+  margin: 0 -4px;
+}
+
+/* 历史流经:浅色描边 + 半透明底,保留走过的轨迹 */
+.flow-item.flow-hit-old {
+  border-radius: 4px;
+  padding: 2px 4px;
+  margin: 0 -4px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 45%, transparent);
+  opacity: 0.75;
+}
+
+.flow-item.flow-hit-old .flow-item-name,
+.flow-item.flow-hit-old .flow-item-cond {
+  color: color-mix(in srgb, var(--accent) 70%, var(--muted));
+}
+
+/* 提供商条目下的具体模型缩进列表 */
+.flow-models {
+  margin: 2px 0 2px 14px;
+  border-left: 2px solid var(--border);
+  padding-left: 8px;
+}
+
+/* 路由/提供商阶段内,每条命中过的路由或提供商独占一个框 */
+.flow-card {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 4px 8px;
+  margin-bottom: 6px;
+  background: var(--panel);
+  position: relative;
+}
+
+/* 右上角"路由/供应商"标识 */
+.flow-badge {
+  position: absolute;
+  top: 4px;
+  right: 8px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 3px;
+  background: var(--border);
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+
+.flow-card.flow-hit .flow-badge {
+  background: var(--accent);
+  color: #fff;
+}
+
+.flow-card.flow-hit-old .flow-badge {
+  background: color-mix(in srgb, var(--border) 60%, transparent);
+  color: var(--muted);
+}
+
+.flow-card:last-child {
+  margin-bottom: 0;
+}
+
+/* 正在流经的框(亮色边+底),历史流经的框(浅描边) */
+.flow-card.flow-hit {
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+
+.flow-card.flow-hit .flow-item-name {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.flow-card.flow-hit-old {
+  border-style: dashed;
+  opacity: 0.8;
+}
+
+.log-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.log-table th,
+.log-table td {
+  text-align: left;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+.log-table th {
+  color: var(--muted);
+  font-weight: normal;
+}
+
+.log-table td.status-2xx {
+  color: var(--ok);
+}
+
+.log-table td.status-err {
+  color: var(--err);
+}
+
+/* 筛选命中详情内容时,详情列上方显示的命中片段 */
+.log-detail-cell {
+  white-space: normal;
+  max-width: 320px;
+}
+
+.log-match-snippet {
+  font-size: 12px;
+  color: var(--muted);
+  white-space: normal;
+  word-break: break-all;
+  max-height: 4.2em;
+  overflow: hidden;
+  margin: 0 0 4px;
+}
+
+/* 状态栏 */
+.statusbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  font-size: 12px;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok);
+  display: inline-block;
+}
+
+.dot.err {
+  background: var(--err);
+}
+
+.spacer {
+  flex: 1;
+}
+
+.hint {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* 设置页:本机对外 URL / 本机密钥管理(与发布模型一致,无外框) */
+.local-url-card,
+.local-key-card,
+.model-ctx-ref {
+  margin-bottom: 10px;
+}
+
+.local-url-card h3,
+.local-key-card h3,
+.model-ctx-ref h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+/* 设置页:主流模型上下文长度速查表 */
+.model-ctx-ref input {
+  margin: 8px 0;
+  max-width: 360px;
+}
+
+.model-ctx-table-wrap {
+  max-height: 320px;
+  overflow: auto;
+  margin-top: 4px;
+}
+
+.model-ctx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.model-ctx-table th,
+.model-ctx-table td {
+  text-align: left;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border, #e0e0e0);
+}
+
+.model-ctx-table th {
+  position: sticky;
+  top: 0;
+  background: var(--panel, #f7f7f7);
+  font-weight: 600;
+}
+
+.model-ctx-table td:nth-child(2) {
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+/* 多模态列:居中显示 ✓ / — */
+.model-ctx-table td.model-ctx-mm {
+  text-align: center;
+  white-space: nowrap;
+}
+
+.model-ctx-table code {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+}
+
+.local-url-card h3,
+.local-key-card h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.local-url-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.local-url-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.local-url-text {
+  flex: 1;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 13px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  user-select: all;
+}
+
+/* 设置页:本机密钥管理 */
+.local-key-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.local-key-row .local-key-name {
+  width: 160px;
+  flex-shrink: 0;
+}
+
+.local-key-row .local-key-value {
+  flex: 1;
+}
+
+.local-key-row .btn.danger {
+  flex-shrink: 0;
+}
+
+/* 更新页:版本号卡片 */
+.update-card {
+  max-width: 560px;
+}
+
+.update-version-row {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.update-version-row .hint {
+  min-width: 72px;
+  flex-shrink: 0;
+}
+
+.update-version {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 15px;
+  font-weight: 600;
+  word-break: break-all;
+}
+
+/* 批量测试结果:有效=绿、无效=红(整行着色,悬停提示里有错误信息) */
+tr.model-test-ok td {
+  background: rgba(74, 222, 128, 0.12);
+}
+
+tr.model-test-fail td {
+  background: rgba(248, 113, 113, 0.15);
+}
+
+:root[data-theme="light"] tr.model-test-ok td {
+  background: rgba(22, 163, 74, 0.10);
+}
+
+:root[data-theme="light"] tr.model-test-fail td {
+  background: rgba(220, 38, 38, 0.10);
+}
