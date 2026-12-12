@@ -222,7 +222,13 @@ jobs:
         run: |
           ts=$(date +%Y%m%d%H%M%S)
           if [ -n "$TRIPLE" ]; then
-            npx tauri build --bundles appimage,deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
+            # 交叉打 AppImage 要跑 ARM 版 linuxdeploy;tauri-bundler 已传
+            # APPIMAGE_EXTRACT_AND_RUN=1,但插件/AppRun 链条仍可能依赖 binfmt——
+            # 显式注册一遍(qemu-binfmt-conf.sh),失败不阻断(自解压模式可能已够)。
+            # --verbose 让 bundler 放出 linuxdeploy 的 stderr,失败能看到真因。
+            sudo qemu-binfmt-conf.sh --qemu-suffix "-static" 2>/dev/null || true
+            ls /proc/sys/fs/binfmt_misc/ 2>/dev/null || echo "(binfmt_misc 不可用,依赖自解压模式)"
+            npx tauri build --verbose --bundles appimage,deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
             node scripts/postbuild.mjs "src-tauri/target/$TRIPLE/release/linx-agent"
           else
             npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
