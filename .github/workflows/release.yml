@@ -1,16 +1,16 @@
 # 多平台打版 + 发布 Release
 #
-# 用法:推 build-* 标签,或在 Actions 页面选「Release」→ Run workflow(手动触发)。
-# 5 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物:
+# 用法:推送到 main 即打版;推 build-* 标签或手动触发同样有效。
+# 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物:
 #   - windows-amd64:  linx-agent-0.0.<编译时间>.exe            (规范更新包名,无平台后缀——
 #                      内置自更新器按 `linx-agent-0.0.<纯数字>.exe` 扫描,不能改名)
 #   - windows-arm64:  linx-agent-0.0.<ts>-windows-arm64.exe    (x64 runner 交叉编译,免安装)
 #   - macos-arm64:    linx-agent-0.0.<ts>-macos-arm64.dmg      (Apple Silicon)
 #   - macos-x64:      linx-agent-0.0.<ts>-macos-x64.dmg        (Intel,交叉编译)
 #   - linux-amd64:    linx-agent-0.0.<ts>-linux-amd64.AppImage / .deb
-#   - linux-arm64:    linx-agent-0.0.<ts>-linux-arm64.AppImage / .deb (ubuntu-24.04-arm
-#                      原生 ARM64 runner,非交叉编译;私有仓库需 Team/Enterprise 套餐才有
-#                      ARM runner,免费私有仓库会排队超时——届时改走交叉编译)
+#   - linux-arm64:    linx-agent-0.0.<ts>-linux-arm64.AppImage / .deb (x86 runner 交叉编译:
+#                      multiarch 装 arm64 webkit2gtk 系统库 + qemu-user-static 跑 ARM 版
+#                      linuxdeploy 打 AppImage;私有仓库没有 ARM runner 套餐也能出包)
 #
 # 版本号沿用项目约定 0.0.<编译时间 yyyymmddhhmmss 编译机本地时间>(build.rs 注入)。
 # 注意三点:
@@ -21,7 +21,9 @@
 #    touch build.rs 强制其重跑,保证每次打版版本号都新。
 # 3. 交叉编译:GitHub 无 Windows ARM 机器,windows-arm64 在 x64 runner 上交叉编译
 #    (aarch64-pc-windows-msvc);macos-x64 在 Apple Silicon runner 上交叉编译
-#    (x86_64-apple-darwin)。交叉目标都走 --no-bundle 或 dmg(WiX 不支持 ARM 打 MSI)。
+#    (x86_64-apple-darwin);linux-arm64 在 x86 runner 上交叉编译
+#    (aarch64-unknown-linux-gnu,arm64 系统库走 multiarch,AppImage 打包靠 qemu binfmt)。
+#    Windows 交叉走 --no-bundle(WiX 不支持 ARM 打 MSI);Linux/macOS 交叉可正常出安装包。
 # Release 标签取各平台编译时间戳的最大值: v0.0.<ts>。
 
 name: Release
@@ -70,9 +72,9 @@ jobs:
             platform: linux-amd64
             triple: ''
             suffix: -linux-amd64
-          - os: ubuntu-24.04-arm
+          - os: ubuntu-24.04
             platform: linux-arm64
-            triple: ''
+            triple: aarch64-unknown-linux-gnu
             suffix: -linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -109,6 +111,35 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
             libfuse2
+
+      # linux-arm64 交叉编译:amd64 runner 上补 arm64 侧的系统库与工具链。
+      # - multiarch 加 arm64 源,装 arm64 版 webkit2gtk/gtk 等 -dev 库(链接时用)
+      # - gcc-aarch64-linux-gnu 提供交叉链接器,CC/CXX/AR 指到它
+      # - pkg-config 按 <sysroot>-pkg-config 命名找库(装 pkg-config-aarch64-linux-gnu)
+      # - qemu-user-static + binfmt:让 ARM 版 linuxdeploy AppImage 能在 x86 上跑起来打包
+      - name: 配置 arm64 交叉编译环境(linux-arm64)
+        if: matrix.platform == 'linux-arm64'
+        run: |
+          sudo dpkg --add-architecture arm64
+          sudo sed -i 's/^deb /deb [arch=amd64,i386] /' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true
+          sudo bash -c 'echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble main universe" > /etc/apt/sources.list.d/arm64.sources'
+          sudo bash -c 'echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe" >> /etc/apt/sources.list.d/arm64.sources'
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            pkg-config-aarch64-linux-gnu qemu-user-static \
+            libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 libayatana-appindicator3-dev:arm64 \
+            librsvg2-dev:arm64 libssl-dev:arm64 patchelf
+          mkdir -p src-tauri/.cargo
+          cat > src-tauri/.cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-linux-gnu]
+          linker = "aarch64-linux-gnu-gcc"
+          EOF
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
 
       - name: 强制 build.rs 重跑(时间戳不受 cargo 缓存影响)
         shell: bash
@@ -147,12 +178,17 @@ jobs:
           npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
 
-      - name: 打版(linux-x64,出 AppImage + deb)
+      - name: 打版(linux,出 AppImage + deb;arm64 为交叉编译)
         if: runner.os == 'Linux'
         run: |
           ts=$(date +%Y%m%d%H%M%S)
-          npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
-          node scripts/postbuild.mjs
+          if [ -n "$TRIPLE" ]; then
+            npx tauri build --bundles appimage,deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
+            node scripts/postbuild.mjs "src-tauri/target/$TRIPLE/release/linx-agent"
+          else
+            npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
+            node scripts/postbuild.mjs
+          fi
 
       # ts 取自 postbuild 生成的带版本号副本(源 = exe 里的 agent-build-ts 标记)。
       - name: 收集产物
