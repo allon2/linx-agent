@@ -90,18 +90,23 @@ fn version_prefix() -> String {
     format!("{}.", crate::version_mm())
 }
 
-/// 文件名是否是带版本号的产物名:`linx-agent-<X>.<Y>.<纯数字>.exe`。
+/// 文件名是否是带版本号的产物名:`linx-agent-<X>.<Y>.<纯数字>[.exe]`。
 ///
-/// X.Y = major.minor,读 Cargo.toml 推导;另认两类历史产物(只为按「已消费/
-/// 过期」清理,不作为更新来源——更新来源见 `is_update_candidate_name`):
+/// X.Y = major.minor,读 Cargo.toml 推导;扩展名按平台——Windows 必带 `.exe`,
+/// macOS/Linux 常驻产物无扩展名(postbuild.mjs 同款约定;带 `.exe` 的历史包也认,
+/// 万一被扫到)。另认两类历史产物(只为按「已消费/过期」清理,不作为更新来源
+/// ——更新来源见 `is_update_candidate_name`):
 /// - 旧 bin 名:`agent-<X>.<Y>.<数字>.exe`;
 /// - major.minor 已升级后遗留的旧前缀包:`<bin>-<数字>.<数字>.<数字≥8位>.exe`。
 /// bin 名始终校验(新名/旧名之一),别的可执行文件不误判。
 pub fn is_versioned_exe_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    let Some(stem) = lower.strip_suffix(".exe") else {
+    // Windows 必带 .exe;macOS/Linux 无扩展名(带 .exe 的历史包也认)。
+    let ext_ok = cfg!(windows) && lower.ends_with(".exe") || !cfg!(windows);
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if !ext_ok {
         return false;
-    };
+    }
     let mm = version_prefix();
     for bin in [APP_BIN_NAME, LEGACY_BIN_NAME] {
         let Some(rest) = stem.strip_prefix(&format!("{bin}-")) else {
@@ -120,15 +125,20 @@ pub fn is_versioned_exe_name(name: &str) -> bool {
     false
 }
 
-/// 文件名是否是本应用的更新候选:`linx-agent*.exe`(新名),
-/// 或旧名 `agent-*.exe` 带版本号产物(仅用于清理,不作为更新来源)。
+/// 文件名是否是本应用的更新候选:新名 `linx-agent*` 的可执行文件
+/// (Windows `.exe`;macOS/Linux 产物无扩展名——`linx-agent` / `linx-agent-0.0.<ts>`)。
+/// 旧名 `agent-*.exe` 不算(仅用于清理,不作为更新来源)。
 /// 旧名不带版本号的入口 `agent.exe` 不算(那是旧版 cargo 产物,与新版无关)。
 fn is_update_candidate_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    if lower.starts_with(&format!("{APP_BIN_NAME}")) && lower.ends_with(".exe") {
+    if !lower.starts_with(APP_BIN_NAME) {
+        return false;
+    }
+    if lower.ends_with(".exe") {
         return true;
     }
-    false
+    // 无扩展名可执行文件(macOS/Linux 编译产物):排除 dmg/deb 等安装包后缀。
+    !matches!(lower.rsplit('.').next(), Some("dmg") | Some("deb") | Some("appimage"))
 }
 
 /// 文件名是否是改名遗留的旧产物(墓碑/旧更新包/旧入口):
@@ -389,7 +399,11 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
     let cur_ts = current_build_ts();
     let exe = current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
     // 临时文件放同目录,保证与目标同盘(改名才是原子操作)。
-    let tmp = exe.with_extension("exe.download.tmp");
+    // 直接拼后缀不用 with_extension:Unix 常驻名无扩展名但带点(0.0.<ts>),
+    // with_extension 会把时间戳段当扩展名替换掉。
+    let mut tmp_os = exe.clone().into_os_string();
+    tmp_os.push(if cfg!(windows) { ".exe.download.tmp" } else { ".download.tmp" });
+    let tmp = PathBuf::from(tmp_os);
     let resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
         .build()
@@ -732,9 +746,13 @@ fn refresh_entry_exe(entry: &Path, candidate: &Candidate) -> Result<(), String> 
 }
 
 /// Unix 版:文件可原子替换,直接写临时文件再 rename。
+/// 拼后缀不用 with_extension:入口名可能是 `linx-agent-0.0.<ts>`(带版本号常驻
+/// 被刷新为入口的场景)或无扩展名,with_extension 会误替换最后一段。
 #[cfg(not(windows))]
 fn refresh_entry_exe(entry: &Path, candidate: &Candidate) -> Result<(), String> {
-    let tmp = entry.with_extension("exe.new");
+    let mut tmp_os = entry.as_os_str().to_os_string();
+    tmp_os.push(".new");
+    let tmp = PathBuf::from(tmp_os);
     std::fs::copy(&candidate.path, &tmp).map_err(|e| format!("复制新 exe 失败: {e}"))?;
     std::fs::rename(&tmp, entry).map_err(|e| format!("替换启动入口失败: {e}"))?;
     Ok(())
@@ -813,7 +831,10 @@ fn apply_update_unversioned(
     #[cfg(not(windows))]
     let old_path: Option<PathBuf> = {
         // Unix:运行中的文件可直接原子替换(写临时文件再 rename)。
-        let tmp = exe.with_extension("exe.new");
+        // 拼后缀不用 with_extension(入口名带点会被误替换,同 refresh_entry_exe)。
+        let mut tmp_os = exe.into_os_string();
+        tmp_os.push(".new");
+        let tmp = PathBuf::from(tmp_os);
         std::fs::copy(&candidate.path, &tmp).map_err(|e| format!("复制新 exe 失败: {e}"))?;
         std::fs::rename(&tmp, &exe).map_err(|e| format!("替换 exe 失败: {e}"))?;
         None
@@ -970,15 +991,31 @@ mod tests {
         assert_eq!(read_build_stamp_from_bytes(b"agent-build-ts="), None);
     }
 
-    /// 带版本号文件名判定:`<bin>-<major.minor>.<数字>.exe`(major.minor 读
-    /// Cargo.toml 推导,不写死;旧名 `agent-*` 与历史前缀的旧包也认,用于把
-    /// 改名前/升级前的过期包按已消费清理)。
+    /// 带版本号文件名判定:`<bin>-<major.minor>.<数字>[.exe]`(major.minor 读
+    /// Cargo.toml 推导,不写死;扩展名按平台——Windows 必带 .exe,Unix 无扩展名、
+    /// .exe 的历史包也认;旧名 `agent-*` 与历史前缀的旧包也认,用于把改名前/
+    /// 升级前的过期包按已消费清理)。
     #[test]
     fn versioned_name_detection() {
         let mm = version_prefix(); // 如 "0.0."
-        let cur = format!("linx-agent-{mm}20261204133025.exe");
+        let cur = if cfg!(windows) {
+            format!("linx-agent-{mm}20261204133025.exe")
+        } else {
+            format!("linx-agent-{mm}20261204133025")
+        };
         assert!(is_versioned_exe_name(&cur));
         assert!(is_versioned_exe_name(&cur.to_uppercase()));
+        // 跨平台扩展名兜底:非 Windows 上带 .exe 的同款名也是本应用产物
+        // (Windows 规范包被扫到的场景;Windows 上无扩展名不算——其常驻必有 .exe)。
+        if cfg!(windows) {
+            assert!(!is_versioned_exe_name(&format!(
+                "linx-agent-{mm}20261204133025"
+            )));
+        } else {
+            assert!(is_versioned_exe_name(&format!(
+                "linx-agent-{mm}20261204133025.exe"
+            )));
+        }
         // 旧名兼容:已消费的旧更新包仍要能识别出来清理。
         assert!(is_versioned_exe_name("agent-0.0.20261204133025.exe"));
         // 历史前缀(major.minor 已升级)的旧包:通用格式兜底识别。
@@ -990,6 +1027,10 @@ mod tests {
         assert!(!is_versioned_exe_name("linx-agent.exe.old.123"));
         // 时间戳段不足 8 位不认(避免把随机名当版本包)。
         assert!(!is_versioned_exe_name("linx-agent-1.2.1234567.exe"));
+        // 平台后缀变体不是规范更新包名(那是发布资产,不落本机启动目录)。
+        assert!(!is_versioned_exe_name(&format!(
+            "linx-agent-{mm}20261204133025-macos-arm64.dmg"
+        )));
         assert!(is_versioned_exe_file(&PathBuf::from(format!("C:/x/{cur}"))));
         assert!(!is_versioned_exe_file(Path::new("C:/x/linx-agent.exe")));
         assert!(!is_versioned_exe_file(Path::new("C:/x/agent.exe")));
@@ -1011,7 +1052,8 @@ mod tests {
         );
     }
 
-    /// 更新候选名只认新 bin 名:旧名 agent-0.0.* 不作为更新来源(由
+    /// 更新候选名只认新 bin 名的可执行文件(Windows .exe;Unix 无扩展名产物、
+    /// 排除 dmg/deb/AppImage 安装包):旧名 agent-0.0.* 不作为更新来源(由
     /// cleanup_old_files 按过期包清理),避免旧包覆盖新名版本。
     #[test]
     fn update_candidate_names() {
@@ -1022,6 +1064,18 @@ mod tests {
         assert!(!is_update_candidate_name("agent.exe"));
         assert!(!is_update_candidate_name("agent-0.0.20261204133025.exe"));
         assert!(!is_update_candidate_name("notepad.exe"));
+        // macOS/Linux 产物无扩展名:常驻包/入口都算候选,安装包不算。
+        assert!(is_update_candidate_name(&format!("linx-agent-{mm}20261204133025")));
+        assert!(is_update_candidate_name("linx-agent"));
+        assert!(!is_update_candidate_name(&format!(
+            "linx-agent-{mm}20261204133025-macos-arm64.dmg"
+        )));
+        assert!(!is_update_candidate_name(&format!(
+            "linx-agent-{mm}20261204133025-linux-amd64.deb"
+        )));
+        assert!(!is_update_candidate_name(&format!(
+            "linx-agent-{mm}20261204133025-linux-amd64.AppImage"
+        )));
     }
 
     /// 旧名产物识别:旧入口/旧更新包/墓碑都归入改名遗留,启动时清理。
@@ -1035,8 +1089,8 @@ mod tests {
         assert!(!is_legacy_artifact_name("lint.exe"));
     }
 
-    /// 新约定:常驻运行文件 = 带版本号副本;入口 linx-agent.exe 永不被 spawn
-    /// 锁定(relocate 的目标名必须带版本号,cargo 才能重写 linx-agent.exe)。
+    /// 新约定:常驻运行文件 = 带版本号副本;入口 linx-agent[.exe] 永不被 spawn
+    /// 锁定(relocate 的目标名必须带版本号,cargo 才能重写入口)。
     /// 这里验证搬迁目标名的推导逻辑(纯函数部分)。
     #[test]
     fn relocate_dest_name_is_versioned() {
@@ -1117,10 +1171,22 @@ mod tests {
             assert!(!ok(&pkg(".exe")));
         }
         // 通用反例:非本应用 / 版本号非数字 / 无扩展名。
+        // (不能用固定平台反例如 "-macos-arm64.dmg":测试跑在各平台宿主上,
+        // 它在 macos-arm64 机器上恰好是本平台资产。用确定异于本机的组合。)
         assert!(!ok(&format!("notepad-{}20261212184250.exe", version_prefix())));
         assert!(!ok(&format!("linx-agent-{}abc.exe", version_prefix())));
         assert!(!ok(&format!("linx-agent-{}20261212184250", version_prefix())));
-        assert!(!ok(&pkg("-macos-arm64.dmg")));
+        let other_plat = match std::env::consts::OS {
+            "windows" => "-macos",
+            "macos" => "-linux",
+            _ => "-windows",
+        };
+        let other_ext = match std::env::consts::OS {
+            "windows" => ".dmg",
+            "macos" => ".AppImage",
+            _ => ".exe",
+        };
+        assert!(!ok(&pkg(&format!("{other_plat}-{arch}{other_ext}"))));
     }
 
     /// 带版本号更新包路径按平台命名(Windows 带 .exe,Unix 无扩展名),
