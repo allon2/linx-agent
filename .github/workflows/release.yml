@@ -46,8 +46,24 @@ permissions:
   contents: write
 
 jobs:
+  # 预备:算统一版本时间戳(一次),所有平台共用 → 各平台产物版本号一致。
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ts: ${{ steps.ts.outputs.ts }}
+    steps:
+      - id: ts
+        shell: bash
+        run: |
+          # 北京时间(=build.rs 本地时间语义;build.rs 的 Override 只认北京墙钟)。
+          ts=$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)
+          echo "统一版本时间戳: $ts"
+          echo "ts=$ts" >> "$GITHUB_OUTPUT"
+
   build:
     name: 打版 (${{ matrix.platform }})
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +99,9 @@ jobs:
       TZ: Asia/Shanghai
       TRIPLE: ${{ matrix.triple }}
       SUFFIX: ${{ matrix.suffix }}
+      # 统一版本号:六个 job 共用 prepare 算好的时间戳,build.rs 优先读它,
+      # 各平台产物(exe 内嵌标记/文件名/dmg、deb 内部版本)全部同源同值。
+      AGENT_BUILD_TS_OVERRIDE: ${{ needs.prepare.outputs.ts }}
     steps:
       - uses: actions/checkout@v4
 
@@ -206,14 +225,14 @@ jobs:
       - name: 打版(macos-arm64,出 .app + .dmg)
         if: matrix.platform == 'macos-arm64'
         run: |
-          ts=$(date +%Y%m%d%H%M%S)
+          ts="$AGENT_BUILD_TS_OVERRIDE"
           npx tauri build --bundles app,dmg --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs
 
       - name: 打版(macos-x64,交叉编译出 .app + .dmg)
         if: matrix.platform == 'macos-x64'
         run: |
-          ts=$(date +%Y%m%d%H%M%S)
+          ts="$AGENT_BUILD_TS_OVERRIDE"
           npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
 
@@ -226,7 +245,7 @@ jobs:
       - name: 打版(linux,出 AppImage + deb;arm64 为交叉编译)
         if: runner.os == 'Linux'
         run: |
-          ts=$(date +%Y%m%d%H%M%S)
+          ts="$AGENT_BUILD_TS_OVERRIDE"
           if [ -n "$TRIPLE" ]; then
             npx tauri build --bundles deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
             node scripts/postbuild.mjs "src-tauri/target/$TRIPLE/release/linx-agent"
@@ -263,10 +282,14 @@ jobs:
 
   release:
     name: 发布 Release
-    needs: build
+    needs: [build, prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 全量历史:取「最近修改」的 commit 范围
+
       - uses: actions/download-artifact@v4
         with:
           merge-multiple: true
@@ -278,26 +301,74 @@ jobs:
           ts=$(ls dist | grep -oE '0\.0\.[0-9]{14}' | sed 's/^0\.0\.//' | sort | tail -1)
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
 
+      - name: 生成 Release 说明(功能介绍 + 最近修改)
+        env:
+          TAG: v0.0.${{ steps.ver.outputs.ts }}
+          SHA: ${{ github.sha }}
+        run: |
+          # 「最近修改」:上一个版本 tag(含 build-* 标签)到本次构建之间的提交;
+          # 没有历史 tag 时取全部 commit(前 40 条防刷屏)。
+          prev=$(git tag --list 'v*' 'build-*' --sort=-creatordate | head -1)
+          # 排除当前 tag(重复打版时 prev 可能与当前相同,提交区间取不到就退全量)
+          if [ -n "$prev" ] && [ "$prev" != "$TAG" ]; then
+            range="$prev..$SHA"
+            header="自 $prev 以来的修改"
+          else
+            range="HEAD"
+            header="本版本包含的提交"
+          fi
+          {
+            cat <<'EOF'
+          ## Linx Agent — 大模型代理网关
+
+          单实例本地网关:前端接入 Claude Code、Codex、DeepSeek harness 等编程客户端,后端接多家大模型上游(Anthropic / DeepSeek / Gemini / 任意 OpenAI 兼容端点),按路由规则转发并自动翻译协议(请求/响应/SSE 流式/工具调用)。
+
+          ### 主要功能
+
+          - **代理中转**:内嵌 HTTP 服务器,客户端把 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 指到本机即可用;每上游可独立配出站代理(HTTP/HTTPS/SOCKS5)
+          - **多上游 + 智能路由**:按模型前缀/客户端协议/请求头/客户端 IP/SSID/是否含图匹配;多目标按序容灾,可引用其他路由、可指定主路由兜底
+          - **多协议互通**:Anthropic / OpenAI / OpenAI Responses / Gemini 四协议自动互译,含流式 SSE 与工具调用
+          - **安全分类器**:特殊路由实现;关键词/模型双模式判定,三态裁决(unsafe 拦截 / uncertain 人工确认闭环 / safe 放行)
+          - **模型管理**:自动拉取模型列表、批量测试有效性、别名/上下文/免费标记,无效模型自动避开
+          - **Agent 客户端一键配置**:写 Claude Code / Codex / DeepSeek harness / OpenCode 的配置文件,带备份与一键还原
+          - **插件系统**:外部进程按 JSON Lines 协议接入,可接管转发或前置改写(语言无关)
+          - **自更新**:托盘检查更新、下载校验、重启换版本;版本号 = 编译时间戳
+          - **系统托盘 + 单实例**:关窗驻留托盘,左键唤起;CLI `serve` 模式无窗口热重载配置
+          - **跨平台 GUI**:中文/英文界面,浅色/深色主题,左侧导航布局
+
+          ### 下载
+
+          EOF
+            echo "$header"
+            echo ""
+            echo '```'
+            git log "$range" --oneline --no-decorate | head -40
+            echo '```'
+            cat <<'EOF'
+
+          ### 平台产物
+
+          - windows-amd64: `linx-agent-0.0.*.exe`(免安装,无平台后缀 = 内置自更新器的规范更新包名)
+          - windows-arm64: `*-windows-arm64.exe`(免安装,交叉编译)
+          - macOS (Apple Silicon): `*-macos-arm64.dmg`
+          - macOS (Intel): `*-macos-x64.dmg`
+          - Linux (amd64): `*-linux-amd64.AppImage` / `*-linux-amd64.deb`
+          - Linux (arm64): `*-linux-arm64.AppImage` / `*-linux-arm64.deb`
+
+          macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
+          Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
+          构建自 commit $SHA
+          EOF
+          } > notes.md
+
       - name: 创建 Release 并上传产物
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: v0.0.${{ steps.ver.outputs.ts }}
-          SHA: ${{ github.sha }}
         run: |
-          cat > notes.md <<EOF
-          Linx Agent $TAG(CI 多平台构建)
-
-          - windows-amd64: linx-agent-0.0.*.exe(免安装,无平台后缀 = 内置自更新器的规范更新包名)
-          - windows-arm64: *-windows-arm64.exe(免安装,x64 交叉编译)
-          - macOS (Apple Silicon): *-macos-arm64.dmg
-          - macOS (Intel): *-macos-x64.dmg
-          - Linux (amd64): *-linux-amd64.AppImage / *-linux-amd64.deb
-          - Linux (arm64): *-linux-arm64.AppImage / *-linux-arm64.deb
-
-          macOS 未签名:首次打开右键→「打开」,或执行 xattr -cr 应用路径。
-          构建自 commit $SHA
-          EOF
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Linx Agent $TAG" --notes-file notes.md
           gh release upload "$TAG" dist/* --clobber
+          # 重复打版同 tag 时刷新说明(保留产物)
+          gh release edit "$TAG" --notes-file notes.md
           gh release view "$TAG" --json url -q .url

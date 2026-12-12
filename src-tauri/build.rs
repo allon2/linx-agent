@@ -4,15 +4,36 @@ fn main() {
     // 运行时/资源/文件名直接用这个 14 位数字,不再各自换算。
     // unix 秒另注入 AGENT_BUILD_UNIX(GUI「更新」页显示"编译时间"用)。
     // 旧实现注入 unix 秒、运行时按时区偏移换算;时间格式化收敛到 build.rs 一处。
-    let build_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let tz_offset = local_utc_offset_secs(build_ts);
-    let local = format_local_ts(build_ts, tz_offset);
+    //
+    // AGENT_BUILD_TS_OVERRIDE:CI 多平台打版时由工作流预先算好统一时间戳传入
+    // (六个 job 共用同一个值,产物版本号才一致);未设置(本地打版)用当前时间。
+    // 值为 14 位 yyyymmddhhmmss(已是北京本地时间,不再做时区换算)。
+    let (build_ts, local) = match std::env::var("AGENT_BUILD_TS_OVERRIDE") {
+        Ok(s) if s.len() == 14 && s.chars().all(|c| c.is_ascii_digit()) => {
+            // 把 Override 的北京本地时间换算回 unix 秒(AGENT_BUILD_UNIX 供 GUI 显示):
+            // 北京 = UTC+8,固定偏移,避免再依赖编译机时区。
+            let local_secs = parse_local_ts(&s);
+            let unix = (local_secs - 8 * 3600) as u64;
+            (unix, s)
+        }
+        _ => {
+            let build_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let tz_offset = local_utc_offset_secs(build_ts);
+            let local = format_local_ts(build_ts, tz_offset);
+            (build_ts, local)
+        }
+    };
     println!("cargo:rustc-env=AGENT_BUILD_TS={local}");
     println!("cargo:rustc-env=AGENT_BUILD_UNIX={build_ts}");
     // 时区偏移仍注入:运行时把旧版本 exe 标记里的 10 位 unix 秒换算成本地时间。
+    // Override 路径下固定 +8(北京);本地打版路径用编译机时区。
+    let tz_offset = match std::env::var("AGENT_BUILD_TS_OVERRIDE") {
+        Ok(s) if s.len() == 14 && s.chars().all(|c| c.is_ascii_digit()) => 8 * 3600,
+        _ => local_utc_offset_secs(build_ts),
+    };
     println!("cargo:rustc-env=AGENT_TZ_OFFSET={tz_offset}");
     // 源码有改动就重跑(时间戳才会刷新);不写 rerun-if-changed 时 cargo 默认
     // 盯全包,一旦写了就只盯列出的路径,必须把 src 也列上。
@@ -55,8 +76,26 @@ fn main() {
     tauri_build::build()
 }
 
-/// 把 unix 秒按给定时区偏移格式化成 `yyyymmddhhmmss`(本地墙上时间)。
+/// 把 `yyyymmddhhmmss`(北京本地墙上时间)换算回 unix 秒。
 ///
+/// `format_local_ts` 的逆运算,只服务 AGENT_BUILD_TS_OVERRIDE(CI 统一版本号):
+/// 民用时间换算(Howard Hinnant civil_from_days),含闰年/世纪规则。
+/// 不校验取值范围(工作流里 date 生成,非法值只影响 AGENT_BUILD_UNIX 显示)。
+fn parse_local_ts(s: &str) -> i64 {
+    let num = |a: usize, b: usize| -> i64 { s[a..b].parse().unwrap_or(0) };
+    let (y, mo, d) = (num(0, 4), num(4, 6) as i64, num(6, 8) as i64);
+    let (h, mi, sec) = (num(8, 10) as i64, num(10, 12) as i64, num(12, 14) as i64);
+    // 3 月=1 的历法偏移(与 format_local_ts 同一套算法的逆)
+    let (y2, m2) = if mo <= 2 { (y - 1, mo + 9) } else { (y, mo - 3) };
+    let era = y2.div_euclid(400);
+    let yoe = y2.rem_euclid(400);
+    let doy = (153 * m2 + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    days * 86400 + h * 3600 + mi * 60 + sec
+}
+
+/// 把 unix 秒按给定时区偏移格式化成 `yyyymmddhhmmss`(本地墙上时间)。///
 /// 民用时间换算(Howard Hinnant civil_from_days 算法,负偏移/1970 前同样成立)。
 /// 只在 build.rs(编译机原生目标)用,运行时的版本号直接读注入好的字符串。
 fn format_local_ts(unix_secs: u64, offset_secs: i64) -> String {
