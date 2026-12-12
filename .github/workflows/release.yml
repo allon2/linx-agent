@@ -7,7 +7,10 @@
 #   - windows-arm64:  linx-agent-0.0.<ts>-windows-arm64.exe    (x64 runner 交叉编译,免安装)
 #   - macos-arm64:    linx-agent-0.0.<ts>-macos-arm64.dmg      (Apple Silicon)
 #   - macos-x64:      linx-agent-0.0.<ts>-macos-x64.dmg        (Intel,交叉编译)
-#   - linux-x64:      linx-agent-0.0.<ts>-linux-x64.AppImage / .deb
+#   - linux-amd64:    linx-agent-0.0.<ts>-linux-amd64.AppImage / .deb
+#   - linux-arm64:    linx-agent-0.0.<ts>-linux-arm64.AppImage / .deb (ubuntu-24.04-arm
+#                      原生 ARM64 runner,非交叉编译;私有仓库需 Team/Enterprise 套餐才有
+#                      ARM runner,免费私有仓库会排队超时——届时改走交叉编译)
 #
 # 版本号沿用项目约定 0.0.<编译时间 yyyymmddhhmmss 编译机本地时间>(build.rs 注入)。
 # 注意三点:
@@ -64,9 +67,13 @@ jobs:
             triple: x86_64-apple-darwin
             suffix: -macos-x64
           - os: ubuntu-latest
-            platform: linux-x64
+            platform: linux-amd64
             triple: ''
-            suffix: -linux-x64
+            suffix: -linux-amd64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            triple: ''
+            suffix: -linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
@@ -100,7 +107,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
+            libfuse2
 
       - name: 强制 build.rs 重跑(时间戳不受 cargo 缓存影响)
         shell: bash
@@ -201,7 +209,8 @@ jobs:
           - windows-arm64: *-windows-arm64.exe(免安装,x64 交叉编译)
           - macOS (Apple Silicon): *-macos-arm64.dmg
           - macOS (Intel): *-macos-x64.dmg
-          - Linux: *-linux-x64.AppImage / *-linux-x64.deb
+          - Linux (amd64): *-linux-amd64.AppImage / *-linux-amd64.deb
+          - Linux (arm64): *-linux-arm64.AppImage / *-linux-arm64.deb
 
           macOS 未签名:首次打开右键→「打开」,或执行 xattr -cr 应用路径。
           构建自 commit $SHA
