@@ -31,8 +31,13 @@ name: Release
 on:
   # 代码提交到 main 即打版;build-* 标签与手动触发保留备用。
   # 纯文档改动不打版:paths-ignore 列出不触发打包的路径(md/说明类)。
-  # 注意:paths-ignore 与 tags 过滤并存时,tag 推送同样吃 ignore 规则——
-  # 但 build-* 标签总是伴随代码提交,不受影响。
+  # 注意:
+  # - paths-ignore 里不要写否定(!)模式——.github/workflows/README.md 会同时
+  #   命中 **.md 和 !.github/workflows/**,否定优先导致 md 提交照样打版
+  #   (实测);工作流自己的 .yml 改动不在忽略列表里,仍会触发打版(改
+  #   release.yml 后需要跑一轮验证,固化闭环依赖这一点)。
+  # - 与 tags 过滤并存时,tag 推送同样吃 ignore 规则——但 build-* 标签总是
+  #   伴随代码提交,不受影响。
   push:
     branches:
       - main
@@ -43,7 +48,6 @@ on:
       - 'docs/**'
       - '.gitignore'
       - 'LICENSE'
-      - '!.github/workflows/**'
   workflow_dispatch:
 
 # 新一轮触发时取消上一轮还在跑的(省 runner 分钟数)。
