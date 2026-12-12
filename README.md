@@ -104,7 +104,11 @@ Let an AI review code, fix bugs, and answer questions right in GitHub issues/PRs
 | Variable | `LINX_UPSTREAM_MODEL` (optional) | Upstream model name; when set, every request is rewritten to it |
 | Variable | `LINX_ASSIGNEE` (optional) | Account name for the assignment trigger |
 
-Key safety: the gateway config file contains only `${ENV}` placeholders, expanded from environment variables at load time (supported for `local_keys`/`api_keys` and upstream `api_key`) — plaintext keys never touch disk. The workflow uses the in-repo `.github/actions/start-gateway` composite action to start the gateway (downloads the fixed-name release asset `linx-agent-latest-linux-amd64.AppImage` → FUSE-free extraction → generates config → polls `/health`). The third-party upstream must be reachable from GitHub runners over the public internet; for intranet-only APIs use a self-hosted runner.
+Key safety: the gateway config file contains only `${ENV}` placeholders, expanded from environment variables at load time (supported for `local_keys`/`api_keys` and upstream `api_key`) — plaintext keys never touch disk.
+
+The workflow uses the in-repo `.github/actions/start-gateway` composite action to start the gateway (downloads the fixed-name release asset `linx-agent-latest-linux-amd64.AppImage` → FUSE-free extraction → generates config → polls `/health`).
+
+The third-party upstream must be reachable from GitHub runners over the public internet; for intranet-only APIs use a self-hosted runner.
 
 Full guide (typical usage, behavior details, FAQ, troubleshooting): [.github/workflows/README.md](.github/workflows/README.md).
 

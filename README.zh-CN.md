@@ -104,7 +104,11 @@ issue/PR 里 @linx(或手工触发)
 | Variable | `LINX_UPSTREAM_MODEL`(可选) | 上游模型名;配了则所有请求改写成它 |
 | Variable | `LINX_ASSIGNEE`(可选) | 指派触发的账号名 |
 
-密钥安全:网关配置文件里密钥只写 `${ENV}` 占位符,加载时从环境变量展开(`local_keys`/`api_keys`/上游 `api_key` 均支持),明文不落盘。workflow 引用仓库内 `.github/actions/start-gateway` 复合 action 启动网关(下载 Release 固定名产物 `linx-agent-latest-linux-amd64.AppImage` → 免 FUSE 解压 → 生成配置 → 探活 `/health`)。第三方上游必须能从 GitHub runner 公网访问;内网 API 请改用自托管 runner。
+密钥安全:网关配置文件里密钥只写 `${ENV}` 占位符,加载时从环境变量展开(`local_keys`/`api_keys`/上游 `api_key` 均支持),明文不落盘。
+
+workflow 引用仓库内 `.github/actions/start-gateway` 复合 action 启动网关(下载 Release 固定名产物 `linx-agent-latest-linux-amd64.AppImage` → 免 FUSE 解压 → 生成配置 → 探活 `/health`)。
+
+第三方上游必须能从 GitHub runner 公网访问;内网 API 请改用自托管 runner。
 
 完整使用指南(典型用法、行为细节、常见问题、排错)见 [.github/workflows/README.md](.github/workflows/README.md)。
 
