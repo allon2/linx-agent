@@ -136,11 +136,15 @@ jobs:
               open(f, 'w').write(s)
           print(open('/etc/apt/sources.list.d/ubuntu.sources').read())
           PYEOF
-          # arm64 源:deb822 格式(ports.ubuntu.com,noble main+universe)。
+          # arm64 源:deb822 格式(ports.ubuntu.com)。Suites 必须含 noble-security:
+          # libgcc-s1/libstdc++6/libc6 都是 Multi-Arch: same(各架构版本必须与
+          # runner 预装的 amd64 侧完全一致),amd64 侧已升级到 security 版
+          # (~24.04.2),arm64 源缺 security 就只有 ~24.04.1 → 版本不齐被求解器
+          # 拒装,整棵 arm64 依赖树连锁崩(not going to be installed)。
           sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null <<'EOF'
           Types: deb
           URIs: http://ports.ubuntu.com/ubuntu-ports
-          Suites: noble noble-updates
+          Suites: noble noble-updates noble-security
           Components: main universe
           Architectures: arm64
           Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
