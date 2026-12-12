@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
   push:
     tags:
-      - 'v*'
+      - 'build-*'
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       # Linux/macOS:版本号按北京时间(build.rs 的 localtime_r 遵循 TZ)。
       TZ: Asia/Shanghai
@@ -88,13 +88,15 @@ jobs:
       - name: 打版(macOS,出 .app + .dmg)
         if: runner.os == 'macOS'
         run: |
-          npx tauri build --bundles app,dmg
+          ts=$(date +%Y%m%d%H%M%S)
+          npx tauri build --bundles app,dmg --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs
 
       - name: 打版(Linux,出 AppImage + deb)
         if: runner.os == 'Linux'
         run: |
-          npx tauri build --bundles appimage,deb
+          ts=$(date +%Y%m%d%H%M%S)
+          npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs
 
       - name: 收集产物(取最新带版本号文件重命名为发布名)
