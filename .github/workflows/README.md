@@ -1,4 +1,10 @@
-# GitHub Actions 里使用 Linx Agent 网关(方案 A / 方案 B)
+# Linx Agent 网关 × GitHub Actions(方案 A / 方案 B)| Linx Agent Gateway on GitHub Actions (Plan A / Plan B)
+
+**中文** | [English](#english--linx-agent-gateway-on-github-actions-plan-a--plan-b)
+
+---
+
+## 中文
 
 在 GitHub 的 issue / PR 里让 AI 审代码、修 bug、回答问题——模型请求走
 Linx Agent 网关转发到你配置的第三方上游。网关就在 workflow 的 job 里启动,
@@ -239,6 +245,120 @@ composite action 拉的是 **latest release** 的固定名产物,所以第一次
 提交 e6df71a 之后的打版)。之后每次推 main 自动刷新该资产。
 
 ### 本地复现 CI 配置
+
+```bash
+LINX_GATEWAY_KEY=test LINX_UPSTREAM_API_KEY=sk-xxx \
+LINX_AGENT_CONFIG=$PWD/gw-config.json ./squashfs-root/AppRun serve
+```
+
+---
+
+## English | Linx Agent gateway on GitHub Actions (Plan A / Plan B)
+
+Let an AI review code, fix bugs, and answer questions right in GitHub issues/PRs — model requests go through the Linx Agent gateway to your third-party upstream. The gateway starts inside the workflow job, everything stays on `127.0.0.1`: no public exposure, no self-hosted runner.
+
+```
+@linx in an issue/PR (or manual trigger)
+   → workflow starts → gateway boots inside the job (serve mode)
+      → claude-code-action / in-house script sends requests to 127.0.0.1:8787
+         → gateway translates the protocol (Anthropic ↔ OpenAI etc.)
+            → third-party upstream API
+```
+
+### Which plan to pick
+
+| | Plan A (`linx-review.yml`)<br>claude-code-action | Plan B (`linx-ask.yml`)<br>in-house lightweight Q&A |
+|---|---|---|
+| Capability | **Full Claude Code**: reads/writes files, runs commands, multi-turn, auto-fixes bugs and commits | **Single-turn Q&A**: reads context only, never modifies files |
+| Cost | Config only, maintained by the official action | ~150 lines in-house, fully controllable |
+| Good for | "fix this bug", "refactor this module", "review this PR" | "what causes this error", "summarize this issue" |
+| Dependency | `anthropics/claude-code-action@v1` | None |
+
+Both plans **can be enabled together**; same triggers, no conflicts (separate concurrency groups).
+
+### One-time setup: Secrets (shared by both plans)
+
+Repo **Settings → Secrets and variables → Actions**, on the **Secrets** tab:
+
+| Secret | Required | Description | Example |
+|---|---|---|---|
+| `LINX_UPSTREAM_BASE_URL` | ✅ | Third-party upstream base URL (no `/v1` suffix — the gateway builds paths itself) | `https://api.deepseek.com` |
+| `LINX_UPSTREAM_API_KEY` | ✅ | Third-party upstream API key | `sk-...` |
+| `LINX_GATEWAY_KEY` | Recommended | Gateway auth key (any random string; clients present it to the gateway) | `gw-9f8e7d6c...` |
+
+Optional (on the **Variables** tab, not Secrets):
+
+| Variable | Description | Example |
+|---|---|---|
+| `LINX_UPSTREAM_MODEL` | Upstream model name. **Recommended**: when set, the gateway rewrites whatever model name the client requested (claude-* etc.) to it | `deepseek-chat` |
+| `LINX_ASSIGNEE` | Bot account for the assignment trigger (defaults to `linx-bot`) | `linx-bot` |
+
+> Key safety: the gateway config file only contains `${LINX_GATEWAY_KEY}` / `${LINX_UPSTREAM_API_KEY}` placeholders, expanded from environment variables when the config loads (handled by the composite action) — plaintext keys **never appear in code, config files, or logs**.
+
+### Triggers (same for both plans)
+
+1. **Manual — no keyword needed**: Actions page → pick the workflow → **Run workflow** → fill in the prompt.
+   - Plan A example: `检查 src-tauri/src/config.rs 里的 expand_env,指出潜在问题`
+   - Plan B example: `用一段话概括这个仓库是做什么的`
+2. **Comment — include `@linx`**: in an issue / PR / PR-review comment, e.g. `@linx 这个测试为什么挂了?帮我修一下`. Case-insensitive; ordinary comments without `@linx` never trigger. Plan A reads the full conversation (multi-turn follow-ups work); Plan B takes only the text after `@linx` in that one comment.
+3. **Assignment — no keyword needed**: assign the issue to the bot account (`LINX_ASSIGNEE`, default `linx-bot`). Plan A analyzes and fixes directly; Plan B replies with a suggestion comment.
+
+### Plan A usage (claude-code-action)
+
+**Run a one-off task manually:**
+
+Actions → Linx Review → Run workflow →
+
+```
+把 README.md 翻译成英文并直接提交(单独一个 commit)
+```
+
+**In an issue:**
+
+```
+@linx 复现 issue 里描述的步骤,定位根因后修复,并补一个回归测试
+```
+
+Claude checks out the code, reads the issue, analyzes, edits files, runs tests, and replies with a summary; any commits it makes show up as a PR.
+
+Behavior details: model name = `LINX_UPSTREAM_MODEL` (fallback `claude-sonnet-5-5`); auth chain = claude-code-action presents `LINX_GATEWAY_KEY` to the gateway, gateway presents `LINX_UPSTREAM_API_KEY` to the upstream; job timeout 30 min; consecutive @linx comments on the same issue/PR cancel the older run; to switch upstream protocol edit `upstream_protocol` in the workflow (`openai` / `anthropic` / `responses` / `gemini`).
+
+### Plan B usage (in-house single-turn Q&A)
+
+**Ask in an issue:**
+
+```
+@linx 这个 issue 里描述的现象和 #42 是同一个根因吗?
+```
+
+**Manual repo Q&A:** Actions → Linx Ask → Run workflow → `概括 src-tauri 的模块划分和职责` (answer appears in the job log only).
+
+What context it assembles (single prompt, truncated to stay sane): issue/PR title + body, last 5 comments (≤4000 chars), last 10 commit subjects (≤1000 chars), and your question. **No file contents** — it reads issue/PR/commit metadata only; use Plan A to read or modify files.
+
+Behavior details: requests hit the gateway's `/v1/messages` (Anthropic protocol), translated automatically; all text blocks are joined and posted back as-is; job timeout 10 min; needs `contents: read` + `issues/pull-requests: write`.
+
+### FAQ
+
+**Q: "API key invalid" / gateway 401?**
+The `LINX_GATEWAY_KEY` secret doesn't match what the client presents — check the secret name spelling.
+
+**Q: Gateway healthy but the upstream keeps timing out?**
+Wrong upstream address (did you add a `/v1` suffix?) or invalid key. Reproduce locally with the same config via `linx-agent serve` first. Note the upstream **must be reachable from GitHub runners over the public internet** — intranet-only APIs need a self-hosted runner.
+
+**Q: Plan B posts an empty answer?**
+The upstream returned empty content (some models return only thinking when `max_tokens` is small). Raise `max_tokens` (currently 4096) in `linx-ask.yml`.
+
+### How the composite action works (for troubleshooting)
+
+1. **Download**: `releases/latest/download/linx-agent-latest-linux-amd64.AppImage` (fixed name, overwritten with `--clobber` on every release; GITHUB_TOKEN attached automatically for private repos).
+2. **Extract**: `./gw.AppImage --appimage-extract` → `squashfs-root/AppRun` (runners have no FUSE; the extracted binary runs directly).
+3. **Generate config** `gw-config.json` (placeholders only, with a JSON syntax check): one upstream (`${LINX_UPSTREAM_API_KEY}`), one fallback route "默认转发" (all models → that upstream, rewritten to `upstream_model` when set), gateway key `${LINX_GATEWAY_KEY}` (no auth when empty), file logging off.
+4. **Start**: `nohup squashfs-root/AppRun serve` with `LINX_AGENT_CONFIG` pointing at the generated config.
+5. **Health check**: polls `/health` up to 30 s; fails fast with `gw.log` if the process exits.
+
+The action pulls the **latest release**'s fixed-name asset, so at least one successful release (containing `linx-agent-latest-*`) is required before first use; every push to main refreshes it.
+
+**Reproduce the CI config locally:**
 
 ```bash
 LINX_GATEWAY_KEY=test LINX_UPSTREAM_API_KEY=sk-xxx \
