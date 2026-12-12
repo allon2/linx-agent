@@ -831,8 +831,9 @@ fn apply_update_unversioned(
     #[cfg(not(windows))]
     let old_path: Option<PathBuf> = {
         // Unix:运行中的文件可直接原子替换(写临时文件再 rename)。
-        // 拼后缀不用 with_extension(入口名带点会被误替换,同 refresh_entry_exe)。
-        let mut tmp_os = exe.into_os_string();
+        // 拼后缀不用 with_extension(入口名带点会被误替换,同 refresh_entry_exe);
+        // clone:exe 后面 spawn_successor 还要用。
+        let mut tmp_os = exe.clone().into_os_string();
         tmp_os.push(".new");
         let tmp = PathBuf::from(tmp_os);
         std::fs::copy(&candidate.path, &tmp).map_err(|e| format!("复制新 exe 失败: {e}"))?;

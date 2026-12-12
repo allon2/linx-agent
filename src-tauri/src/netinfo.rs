@@ -15,13 +15,15 @@ use std::process::Command;
 /// Windows 默认会弹出一个 cmd 黑窗口;加 CREATE_NO_WINDOW 抑制。
 /// 非 Windows 平台原样返回。
 pub fn silent_command(program: &str) -> Command {
-    let mut cmd = Command::new(program);
+    let cmd = Command::new(program);
     #[cfg(windows)]
-    {
+    let cmd = {
         // CREATE_NO_WINDOW = 0x08000000(见 Win32PROCESS_CREATION_FLAGS)。
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+        let mut c = cmd;
+        c.creation_flags(0x0800_0000);
+        c
+    };
     cmd
 }
 
