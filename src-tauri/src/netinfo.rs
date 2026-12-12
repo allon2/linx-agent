@@ -605,6 +605,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn parses_netsh_ssid() {
         // 真实 netsh 输出顺序:State 行在 SSID 行之前。
         let text = "    Name                   : WLAN\n    Description            : Intel(R) Dual Band Wireless-AC 8265\n    State                  : connected\n    SSID                   : MyHomeNet\n    BSSID                  : 00:11:22:33:44:55\n";
@@ -612,6 +613,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn netsh_ssid_empty_when_disconnected() {
         // 未连接时 SSID 行值为空(BSSID 行不能误当成 SSID)。
         let text = "    State                  : disconnected\n    SSID                   :\n    BSSID                  :\n";

@@ -37,6 +37,7 @@ pub fn read_update_settings(app: &AppHandle) -> Option<(Option<String>, Option<S
 }
 
 /// Windows 消息框(托盘场景提示用;非 Windows 打日志)。
+#[cfg(windows)]
 pub fn message_box(title: &str, text: &str) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         MessageBoxW, MB_ICONINFORMATION, MB_OK,
