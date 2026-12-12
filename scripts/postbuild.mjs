@@ -14,7 +14,12 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const exe = process.argv[2] || join(here, "..", "src-tauri", "target", "release", "linx-agent.exe");
+// Windows 产物是 linx-agent.exe,macOS/Linux 是无扩展名的 linx-agent;
+// 带版本号的更新包名保持同款扩展名(linux/macos 无后缀)。
+const binExt = process.platform === "win32" ? ".exe" : "";
+const exe =
+  process.argv[2] ||
+  join(here, "..", "src-tauri", "target", "release", `linx-agent${binExt}`);
 
 if (!existsSync(exe)) {
   console.error(`[postbuild] 找不到编译产物: ${exe}`);
@@ -54,6 +59,6 @@ if (!ts) {
   );
   process.exit(1);
 }
-const versioned = join(dirname(exe), `linx-agent-0.0.${ts}.exe`);
+const versioned = join(dirname(exe), `linx-agent-0.0.${ts}${binExt}`);
 copyFileSync(exe, versioned);
 console.log(`[postbuild] 已生成更新包: ${versioned}`);
