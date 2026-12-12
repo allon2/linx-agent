@@ -1,5 +1,7 @@
 fn main() {
-    // 版本号 = 0.0.<编译时间 yyyymmddhhmmss 编译机本地时间>,每次编译自动更新。
+    // 版本号 = <major.minor>.<编译时间 yyyymmddhhmmss 编译机本地时间>,每次编译自动更新。
+    // major.minor 读 Cargo.toml 的 package.version 前两段(**不写死**):改
+    // Cargo.toml 版本号即全局生效(显示/文件名/资源版本/更新比对同源)。
     // build.rs 同时算好本地时间字符串(yyyymmddhhmmss)注入 AGENT_BUILD_TS——
     // 运行时/资源/文件名直接用这个 14 位数字,不再各自换算。
     // unix 秒另注入 AGENT_BUILD_UNIX(GUI「更新」页显示"编译时间"用)。
@@ -44,7 +46,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=../ui");
     // 把时间戳写给打包后处理脚本(scripts/postbuild.mjs):它把编译产物
-    // 复制成带版本号的文件名 agent-0.0.<编译时间>.exe。
+    // 复制成带版本号的文件名 <bin>-<major.minor>.<编译时间>.exe。
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     if !manifest.is_empty() {
         let target_dir = std::path::Path::new(&manifest).join("target");
@@ -52,21 +54,20 @@ fn main() {
         let _ = std::fs::write(target_dir.join(".build-ts"), local.clone());
     }
     // Windows 资源(右键属性 → 详细信息)里的文件版本/产品版本:tauri-build 用
-    // tauri.conf.json 的 version(静态占位 0.0.0),和运行时版本对不上。
+    // tauri.conf.json 的 version(静态占位),和运行时版本对不上。
     // 通过 TAURI_CONFIG 环境变量注入 JSON merge 补丁,把动态版本写进资源——
     // tauri-build 在 build() 里读 TAURI_CONFIG 合并配置,资源脚本用合并后的版本。
-    // 注:注入的是本地时间 14 位(如 0.0.20261205012151),与文件名/`--version` 同源同值。
+    // 版本 = <major.minor 读 Cargo.toml>.<本地时间 14 位>,与文件名/`--version` 同源同值。
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
-        let patch = format!(r#"{{"version":"0.0.{local}"}}"#);
+        let mm = pkg_version_mm();
+        let ver = format!("{mm}.{local}");
+        let patch = format!(r#"{{"version":"{ver}"}}"#);
         // 尊重调用方已设的 TAURI_CONFIG:在其 JSON 上再叠一层版本号。
         let merged = match std::env::var("TAURI_CONFIG") {
             Ok(prev) if !prev.trim().is_empty() => {
                 let mut obj: serde_json::Map<String, serde_json::Value> =
                     serde_json::from_str(&prev).unwrap_or_default();
-                obj.insert(
-                    "version".into(),
-                    serde_json::Value::String(format!("0.0.{local}")),
-                );
+                obj.insert("version".into(), serde_json::Value::String(ver));
                 serde_json::to_string(&obj).unwrap_or(patch)
             }
             _ => patch,
@@ -74,6 +75,20 @@ fn main() {
         std::env::set_var("TAURI_CONFIG", merged);
     }
     tauri_build::build()
+}
+
+/// 包版本的主次段(`major.minor`,读 Cargo.toml 的 package.version 前两段)。
+///
+/// 三段式版本号 = major.minor + 编译时间戳;前两段不写死,Cargo.toml 是
+/// 单一来源(cargo 把它注入 CARGO_PKG_VERSION,build.rs 与运行时都从这里取)。
+fn pkg_version_mm() -> String {
+    let pkg = std::env::var("CARGO_PKG_VERSION").unwrap_or_default();
+    let mut seg = pkg.split('.');
+    format!(
+        "{}.{}",
+        seg.next().filter(|s| !s.is_empty()).unwrap_or("0"),
+        seg.next().filter(|s| !s.is_empty()).unwrap_or("0")
+    )
 }
 
 /// 把 `yyyymmddhhmmss`(北京本地墙上时间)换算回 unix 秒。

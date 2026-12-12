@@ -1,0 +1,110 @@
+# Changelog / 更新日志
+
+All notable changes to Linx Agent are documented here, newest first.
+本文记录 Linx Agent 的所有重要变更,最新在前。
+
+格式基于 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);版本号第三段为编译时间戳(`0.0.<yyyymmddhhmmss>`,每次编译自动变化),按数字比较新旧。
+Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the third version segment is the build timestamp (`0.0.<yyyymmddhhmmss>`, changes on every build) and versions are compared numerically.
+
+---
+
+## [0.0.20261212184250] - 2026-12-12
+
+### EN
+
+#### Added / 新增
+- **GitHub Releases as an update source**: a `https://github.com/<owner>/<repo>/releases` URL (or `.../releases/latest`) in the update-URL setting is resolved via the GitHub API to the latest release; the asset matching the current platform/arch is picked by build-timestamp, previewed before download and re-verified via the binary build stamp afterwards. Leaving the setting empty now falls back to the built-in GitHub Releases URL.
+- **Auto-check interval for updates** (Update page / settings): the tray silently checks for updates on a configurable schedule — default 24 hours, `0` disables periodic checking (a manual "Check Update" and the startup check remain). The interval takes effect without restart.
+- **Bilingual release notes** on GitHub Releases: English first, then Chinese.
+- **Version number fully dynamic**: all three segments are derived — major.minor from `Cargo.toml` (`CARGO_PKG_VERSION`), third segment from the build timestamp. No literal version is left in code, scripts or CI; Windows file/product version and release tags (`v<major.minor>.<ts>`) follow automatically.
+- **CHANGELOG.md**: this bilingual changelog.
+
+#### Changed / 变更
+- Release notes on GitHub Releases are now English-first with a Chinese section below.
+- Tray update behavior: after the startup silent check, checks repeat on the configured interval; local-scan watcher (30 s) still flips the menu item to "Restart to Update" as soon as a new local package appears.
+
+#### Fixed / 修复
+- CI `paths-ignore` no longer uses negated patterns (docs-only commits under `.github/` correctly skip builds).
+
+---
+
+## 中文
+
+### [0.0.20261212184250] - 2026-12-12
+
+#### 新增
+- **GitHub Releases 更新来源**:更新地址填 `https://github.com/<owner>/<repo>/releases`(或 `.../releases/latest`)时,通过 GitHub API 查询最新发布,按本机平台/架构挑选产物、下载前按编译时间戳预筛、下载后用二进制编译标记复核;更新地址留空自动回退内置 GitHub Releases 地址。
+- **自动检查更新周期**(「设置」页更新卡片):托盘按配置周期静默检查更新——默认 24 小时,`0` = 关闭周期检查(启动检查与手动「检查更新」保留);改周期无需重启即生效。
+- **Release 说明双语化**:GitHub Releases 发布说明英语在前、中文在后。
+- **版本号三段全动态**:major.minor 从 `Cargo.toml`(`CARGO_PKG_VERSION`)推导,第三段为编译时间戳;代码、脚本、CI 中不再有字面量版本段,Windows 文件/产品版本与发布标签(`v<major.minor>.<ts>`)自动跟随。
+- **CHANGELOG.md**:本中英双语变更记录。
+
+#### 变更
+- GitHub Releases 发布说明改为英语在前、中文在后。
+- 托盘更新检查:启动静默检查之后按配置周期循环复查;30 秒本地扫描 watcher 保留,本机出现新更新包时菜单项仍会自动变「重启更新版本」。
+
+#### 修复
+- CI `paths-ignore` 去掉否定模式(`.github/` 下纯文档提交正确跳过打版)。
+
+---
+
+## [0.0.20261212155830] - 2026-12-12
+
+### EN
+
+#### Added
+- Six-platform build matrix (windows-amd64 / windows-arm64 / macos-arm64 / macos-x64 / linux-amd64 / linux-arm64) with a single unified version per run and bilingual feature notes on each Release.
+- Push-to-main auto-release workflow (tags and manual dispatch kept as alternates).
+- README: guide for Option A/B (GitHub Actions AI bot, `@linx` mentions).
+
+#### Fixed
+- linux-arm64: cross-compilation from an x86 runner replaces the ARM-runner bundler path (binfmt registration, dpkg `--force-overwrite`, noble-security suite, hand-assembled AppImage — zero ARM execution needed).
+
+---
+
+## 中文
+
+### [0.0.20261212155830] - 2026-12-12
+
+#### 新增
+- 六平台打版矩阵(windows-amd64 / windows-arm64 / macos-arm64 / macos-x64 / linux-amd64 / linux-arm64),每次打版统一版本号,Release 附双语功能介绍。
+- 推送到 main 即自动打版(标签与手动触发保留备用)。
+- README:方案 A/B(GitHub Actions AI 机器人、`@linx` 提及)使用指南。
+
+#### 修复
+- linux-arm64:改用 x86 runner 交叉编译,不再依赖 ARM 机器(binfmt 注册、dpkg `--force-overwrite`、补 noble-security 套件、手工组装 AppImage,全程零 ARM 执行)。
+
+---
+
+## [0.0.0] - 2026-12-11(初版 / Initial)
+
+### EN
+
+#### Added
+- **LLM proxy gateway**: local HTTP server; clients (Codex, Claude Code, DeepSeek harness…) point `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` at it.
+- **Multi-upstream**: Anthropic / DeepSeek / Gemini / any OpenAI-compatible endpoint, routed by model prefix / client protocol / request headers / client IP (CIDR & wildcard) / Wi-Fi SSID / image presence; ordered targets with failover, route references, master-route fallback, per-route enable & priority ordering.
+- **Multi-protocol translation**: Anthropic `/v1/messages`, OpenAI `/v1/chat/completions`, OpenAI Responses `/v1/responses`, Gemini `:generateContent` — bodies, responses, SSE streaming and tool calls translated both ways.
+- **Safety classifier as a special route**: keyword trigger, block or model-verdict actions, three-state verdicts (safe/unsafe/uncertain) with a human-confirmation loop (`【需要人工确认】` + `ok`/`no` reply).
+- **Plugin system**: external processes speaking JSON Lines over stdin/stdout (any language); can take over upstream forwarding or do request pre-transforms.
+- **CLI mode** (`agent serve`): headless gateway, no admin endpoints, minimal-memory mode; config hot-reload via Windows named event + 2 s mtime polling; daily log files kept 10 days.
+- **GUI** (Tauri 2, left menu + workspace): AI providers (per-upstream proxy, masked keys, model fetch & picker, batch model testing, enable/disable, collapsible cards), routes (multi-target failover, conditions, collapse, priority ↑/↓), plugins, Agent client management (Claude Code / Codex / DeepSeek harness / OpenCode apply & restore with backups), request logs, settings (theme, local keys, outbound URL, update sources), system tray (close = hide, left-click = show, update menu), single-instance, self-update with versioned resident binaries.
+- **Client config management**: writes gateway address + live model catalog into `~/.claude/settings.json`, `~/.codex/config.toml` (+ model catalog JSON, daemon restart), `~/.dsh/settings.yaml`, `~/.config/opencode/opencode.json`; backups before every write, one-click restore.
+
+---
+
+## 中文
+
+### [0.0.0] - 2026-12-11(初版 / Initial)
+
+#### 新增
+- **大模型代理网关**:本机 HTTP 服务器,Codex / Claude Code / DeepSeek harness 等客户端把 `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` 指到本机即可使用。
+- **多上游**:Anthropic / DeepSeek / Gemini / 任意 OpenAI 兼容端点;按模型前缀、客户端协议、请求头、客户端 IP(CIDR 与通配)、Wi-Fi SSID、是否含图片路由;目标按顺序容灾,支持路由引用、主路由回退、路由生效开关与优先级排序。
+- **多协议互通**:Anthropic `/v1/messages`、OpenAI `/v1/chat/completions`、OpenAI Responses `/v1/responses`、Gemini `:generateContent`,请求体/响应体/流式 SSE/工具调用自动翻译。
+- **安全分类器 = 特殊路由**:关键词触发、block / model 两种动作、三态判定(safe/unsafe/uncertain),uncertain 走人工确认闭环(`【需要人工确认】` + 回复 `ok`/`no`)。
+- **插件系统**:外部进程,stdin/stdout JSON Lines 通信(语言无关);可接管上游转发或做请求前置变换。
+- **命令行模式**(`agent serve`):无窗口、无管理端点、最小内存模式;配置热重载(Windows 命名事件 + 2 秒 mtime 轮询兜底);日志按天切分、保留 10 天。
+- **GUI**(Tauri 2,左侧菜单 + 右侧功能区):AI 提供商(每上游独立代理、密钥脱敏、一键拉取模型勾选、批量测试、生效开关、卡片折叠)、路由(多目标容灾、匹配条件、折叠、优先级 ↑/↓)、插件、Agent 客户端管理(Claude Code / Codex / DeepSeek harness / OpenCode 应用与还原,写入前自动备份)、请求日志、设置(主题、本机密钥、对外 URL、更新来源)、系统托盘(关闭 = 隐藏、左键 = 显示、更新菜单)、单实例、自更新(带版本号常驻文件)。
+- **客户端配置管理**:把网关地址 + 生效模型清单写入 `~/.claude/settings.json`、`~/.codex/config.toml`(+ 模型目录 JSON、daemon 重启)、`~/.dsh/settings.yaml`、`~/.config/opencode/opencode.json`;每次写入前备份,一键还原。
+
+[0.0.20261212184250]: https://github.com/allon2/linx-agent/releases/tag/v0.0.20261212184250
+[0.0.20261212155830]: https://github.com/allon2/linx-agent/releases/tag/v0.0.20261212155830

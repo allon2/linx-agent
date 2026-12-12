@@ -42,14 +42,14 @@ fn check_update_in_background(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let (has_update, msg) = match crate::tray_update::read_update_settings(&app) {
-            Some((url, local_dir)) => {
+            Some((url, local_dir, _interval)) => {
                 let dirs = crate::updater::scan_dirs(local_dir.as_deref());
                 match crate::updater::check_for_update(url.as_deref(), &dirs) {
                     Ok(Some(c)) => (
                         true,
                         format!(
-                            "发现新版本 0.0.{}\n来源: {}\n\n点托盘菜单「重启更新版本」安装。",
-                            crate::format_build_ts(&c.build_ts.to_string()),
+                            "发现新版本 {}\n来源: {}\n\n点托盘菜单「重启更新版本」安装。",
+                            crate::version_of_ts(c.build_ts),
                             c.source
                         ),
                     ),
@@ -64,17 +64,28 @@ fn check_update_in_background(app: &AppHandle) {
     });
 }
 
-/// 启动时静默检查一次更新(不弹窗):有新版本只改菜单文案为「重启更新版本」。
-/// 放后台线程,不阻塞启动;没有配置 URL 且本地也没有新产物时无感跳过。
+/// 启动时静默检查一次更新,之后按配置的检查周期(默认 24 小时)定时复查。
+/// 不弹窗:有新版本只改菜单文案为「重启更新版本」。
+/// 放后台线程,不阻塞启动;检查周期为 0(关闭自动检查)时只查启动这一次。
 fn silent_update_check(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let Some((url, local_dir)) = crate::tray_update::read_update_settings(&app) else {
-            return;
-        };
-        let dirs = crate::updater::scan_dirs(local_dir.as_deref());
-        if let Ok(Some(_)) = crate::updater::check_for_update(url.as_deref(), &dirs) {
-            set_update_item_text(true);
+        loop {
+            // 每轮现读配置:用户改了检查周期无需重启即生效。
+            let Some((url, local_dir, interval)) = crate::tray_update::read_update_settings(&app)
+            else {
+                return;
+            };
+            let dirs = crate::updater::scan_dirs(local_dir.as_deref());
+            if let Ok(Some(_)) = crate::updater::check_for_update(url.as_deref(), &dirs) {
+                set_update_item_text(true);
+            }
+            // 0 = 关闭自动检查:睡到天荒地老(等价只查启动这一次)。
+            if interval == 0 {
+                std::thread::park();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(interval));
         }
     });
 }
@@ -92,7 +103,7 @@ fn spawn_update_watcher(app: &AppHandle) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             // 网关未就绪(配置还没加载)时跳过本轮,下轮再试。
-            let Some((_url, local_dir)) = crate::tray_update::read_update_settings(&app) else {
+            let Some((_url, local_dir, _interval)) = crate::tray_update::read_update_settings(&app) else {
                 continue;
             };
             let dirs = crate::updater::scan_dirs(local_dir.as_deref());

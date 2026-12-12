@@ -1,7 +1,8 @@
 // 打包后处理:把编译产物复制成带版本号的文件名。
 //
 // `npm run build`(tauri build)完成后,把 target/release/linx-agent.exe 复制为
-// linx-agent-0.0.<编译时间>.exe。编译时间优先从 exe 二进制里读 `agent-build-ts=`
+// <bin>-<major.minor>.<编译时间>.exe。major.minor 从 Cargo.toml 读(**不写死**,
+// 改 Cargo.toml 版本号即全局生效);编译时间优先从 exe 二进制里读 `agent-build-ts=`
 // 标记(main.rs 的 BUILD_STAMP 保证以明文存在,与自更新器 updater.rs 同源),
 // 兜底读 build.rs 写的时间戳文件(target/release/.build-ts 或 target/.build-ts)。
 // 带版本号的文件是「更新包」:网关「更新并重启」扫描到它后替换正在运行的
@@ -59,6 +60,15 @@ if (!ts) {
   );
   process.exit(1);
 }
-const versioned = join(dirname(exe), `linx-agent-0.0.${ts}${binExt}`);
+
+// major.minor 从 Cargo.toml 读(版本三段的前两段不写死,Cargo.toml 是单一来源)。
+function versionMM() {
+  const manifest = join(here, "..", "src-tauri", "Cargo.toml");
+  const m = readFileSync(manifest, "utf8").match(/^\s*version\s*=\s*"([^"]+)"/m);
+  const seg = (m?.[1] ?? "0.0.0").split(".");
+  return `${seg[0] || "0"}.${seg[1] || "0"}`;
+}
+
+const versioned = join(dirname(exe), `linx-agent-${versionMM()}.${ts}${binExt}`);
 copyFileSync(exe, versioned);
 console.log(`[postbuild] 已生成更新包: ${versioned}`);

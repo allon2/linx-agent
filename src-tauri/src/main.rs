@@ -30,7 +30,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 /// 编译时间字符串(`yyyymmddhhmmss`,编译机本地时间,build.rs 注入)。
-/// 版本号 = `0.0.<它>`;与文件名、Windows 资源版本同源同值。
+/// 版本号 = `major.minor.<它>`(前两段读 Cargo.toml);与文件名、Windows 资源版本同源同值。
 const AGENT_BUILD_TS: &str = env!("AGENT_BUILD_TS");
 
 /// 编译时间(unix 秒,build.rs 注入):GUI「更新」页显示"编译时间"用。
@@ -68,19 +68,46 @@ pub fn build_ts() -> u64 {
         .unwrap_or_else(|| AGENT_BUILD_UNIX.parse().unwrap_or(0))
 }
 
-/// 版本号 = `0.0.<编译时间>`(格式 `yyyymmddhhmmss`,**编译机本地时间**)。
+/// 版本号 = `<major>.<minor>.<编译时间>`(格式 `yyyymmddhhmmss`,**编译机本地时间**)。
 ///
+/// **三段全部动态、任何地方不写死**:前两段(major.minor)取自 Cargo.toml 的
+/// `package.version`([`version_mm`]),第三段 = build.rs 注入的 `AGENT_BUILD_TS`。
+/// 改 Cargo.toml 的版本号即全局生效(显示/文件名/资源版本/更新比对)。
 /// build.rs 已把本地时间字符串注入 `AGENT_BUILD_TS`(unix 秒另注入
 /// `AGENT_BUILD_UNIX` 供「更新」页显示),运行时直接拼,不再换算。
 /// 每次编译自动变化,因此 `--version`、serve 横幅、`/health`、GUI「更新」页
-/// 与 exe 文件属性里显示的都是本次编译的本地时间(如 0.0.20261205012151)。
+/// 与 exe 文件属性里显示的都是本次编译的本地时间。
 pub fn version_string() -> String {
-    format!("0.0.{AGENT_BUILD_TS}")
+    format!("{}.{}", version_mm(), AGENT_BUILD_TS)
+}
+
+/// 包版本的主次段(`major.minor`,读自 Cargo.toml 的 `package.version` 前两段)。
+///
+/// 第三段是编译时间戳(见 [`version_string`])。运行期常量(OnceLock 缓存):
+/// `CARGO_PKG_VERSION` 由 cargo 在编译期注入,天然与 Cargo.toml 同源。
+pub fn version_mm() -> &'static str {
+    static MM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MM.get_or_init(|| {
+        let mut seg = env!("CARGO_PKG_VERSION").split('.');
+        format!(
+            "{}.{}",
+            seg.next().unwrap_or("0"),
+            seg.next().unwrap_or("0")
+        )
+    })
+}
+
+/// 给定编译时间戳的版本显示串(`major.minor.<ts>`,三段动态)。
+///
+/// 用于展示候选版本的版本号:14 位本地时间直接用;旧版 10 位 unix 秒
+/// 标记按编译期时区偏移换算(见 [`format_build_ts`])。
+pub fn version_of_ts(ts: u64) -> String {
+    format!("{}.{}", version_mm(), format_build_ts(&ts.to_string()))
 }
 
 /// 解析版本时间字符串:14 位 `yyyymmddhhmmss` 直接用;旧的 10 位 unix 秒
 /// (老版本 exe 的编译标记)按时区偏移换算成本地时间——自更新器显示
-/// 候选版本号时两种都可能遇到。
+/// 候选版本号时两种都可能遇到(前缀 major.minor 由调用方用 [`version_of_ts`] 拼)。
 fn format_build_ts(ts: &str) -> String {
     if ts.len() == 14 && ts.bytes().all(|b| b.is_ascii_digit()) {
         return ts.to_string();
@@ -621,6 +648,7 @@ fn get_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, St
         "update": serde_json::json!({
             "url": cfg.update.url,
             "local_dir": cfg.update.local_dir,
+            "check_interval_hours": cfg.update.check_interval_hours,
         }),
     }))
 }
@@ -1023,7 +1051,7 @@ fn restore_client_config(client: String, stamp: Option<u64>) -> Result<String, S
 
 /// 取应用版本信息(「更新」页显示)。
 ///
-/// version = `0.0.<编译时间 yyyymmddhhmmss 本地时间>`;build_ts 为 unix 秒。
+/// version = `major.minor.<编译时间 yyyymmddhhmmss 本地时间>`;build_ts 为 unix 秒。
 #[tauri::command]
 fn get_version() -> serde_json::Value {
     serde_json::json!({
@@ -1137,7 +1165,7 @@ fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, 
         Ok(Some(c)) => Ok(serde_json::json!({
             "available": true,
             "build_ts": c.build_ts,
-            "version": format!("0.0.{}", format_build_ts(&c.build_ts.to_string())),
+            "version": version_of_ts(c.build_ts),
             "source": c.source,
         })),
         Ok(None) => Ok(serde_json::json!({"available": false})),
@@ -1163,6 +1191,9 @@ fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Res
 }
 
 /// 更新设置:下载 URL。
+///
+/// 留空时用内置默认(GitHub Releases 页面地址,更新器认这种地址:调 API 查
+/// 最新发布、按平台挑资产、按编译时间戳比对后再下载)。
 fn update_url(state: &tauri::State<'_, AppState>) -> Option<String> {
     state
         .gateway
@@ -1170,6 +1201,20 @@ fn update_url(state: &tauri::State<'_, AppState>) -> Option<String> {
         .lock()
         .ok()
         .and_then(|c| c.update.url.clone())
+        .map(|u| {
+            let t = u.trim().to_string();
+            if t.is_empty() {
+                default_update_url().to_string()
+            } else {
+                t
+            }
+        })
+        .or_else(|| Some(default_update_url().to_string()))
+}
+
+/// 内置默认更新来源:GitHub Releases 页面(用户可在配置里覆盖)。
+fn default_update_url() -> &'static str {
+    "https://github.com/allon2/linx-agent/releases"
 }
 
 /// 更新设置:额外扫描目录(配置的 update.local_dir)。

@@ -124,6 +124,22 @@ function textInput(value, onInput, placeholderKey) {
   return i;
 }
 
+// 数字输入框:type=number,带 min/max/step;空值回调传 null。
+function numberInput(value, onChange, opts) {
+  const i = el("input");
+  i.type = "number";
+  i.value = value ?? "";
+  const o = opts || {};
+  if (o.min !== undefined) i.min = o.min;
+  if (o.max !== undefined) i.max = o.max;
+  if (o.step !== undefined) i.step = o.step;
+  i.addEventListener("input", () => {
+    const v = i.value === "" ? null : Number(i.value);
+    onChange(v === null || Number.isFinite(v) ? v : null);
+  });
+  return i;
+}
+
 // 密钥输入框:直接显示脱敏值(如 abcd****wxyz);用户填新值则保存新值,
 // 含 **** 的掩码值保存时后端自动保留原密钥。
 function secretInput(value, onInput) {
@@ -3271,13 +3287,13 @@ function renderSettings() {
   form.append(startField);
   form.append(el("div", "hint full-row", t("gui_start_hint")));
 
-  // ---- 更新包来源:下载 URL / 扫描目录(「更新」页检查更新用) ----
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null });
+  // ---- 更新包来源:下载 URL / 扫描目录 / 检查周期(「更新」页检查更新用) ----
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
   const updCard = el("div", "full-row");
   updCard.append(el("h3", null, t("update_url_title")));
   const updUrlField = field(
     "update_url",
-    textInput(upd.url, (v) => (upd.url = v || null))
+    textInput(upd.url, (v) => (upd.url = v || null), "update_url_placeholder")
   );
   updUrlField.classList.add("full-row");
   updCard.append(updUrlField);
@@ -3287,6 +3303,16 @@ function renderSettings() {
   );
   updDirField.classList.add("full-row");
   updCard.append(updDirField);
+  // 自动检查更新周期(小时):默认 24;0 = 关闭自动检查。
+  const updInterval = numberInput(
+    upd.check_interval_hours === null || upd.check_interval_hours === undefined
+      ? 24
+      : upd.check_interval_hours,
+    (v) => (upd.check_interval_hours = v),
+    { min: 0, max: 720, step: 1 }
+  );
+  updCard.append(field("update_check_interval", updInterval));
+  updCard.append(el("div", "hint", t("update_check_interval_hint")));
   updCard.append(el("div", "hint", t("update_hint")));
   form.append(updCard);
 
@@ -4054,7 +4080,7 @@ async function loadAll() {
         log_bodies: false,
       },
       gui: status.gui || { start_minimized: true },
-      update: status.update || { url: null, local_dir: null },
+      update: status.update || { url: null, local_dir: null, check_interval_hours: null },
     };
     // 密钥脱敏显示:后端掩码格式为 "abcd****wxyz",密码框中以圆点显示。
     // 含 **** 的掩码值原样保留(保存时后端视为未修改,不写回真实密钥);

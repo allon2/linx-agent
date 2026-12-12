@@ -133,16 +133,32 @@ impl Default for GuiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
-    /// 新版本 exe 的下载 URL(留空 = 只检查本机编译产物)。
+    /// 新版本 exe 的下载 URL(留空 = 用内置 GitHub Releases 地址查最新版)。
     pub url: Option<String>,
     /// 额外的更新包扫描目录(如 `F:/pythonlogs/agent/src-tauri/target/release`);
     /// 留空 = 只扫 exe 所在目录与启动来源目录。
     pub local_dir: Option<String>,
+    /// 自动检查更新的周期(小时;默认 24,0 = 关闭自动检查)。
+    /// 驱动托盘的定时检查(启动时查一次,之后每过一个周期再查)。
+    pub check_interval_hours: Option<u32>,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { url: None, local_dir: None }
+        Self { url: None, local_dir: None, check_interval_hours: None }
+    }
+}
+
+impl UpdateConfig {
+    /// 自动检查周期(秒):默认 24 小时;0 = 关闭自动检查;非法值回退默认。
+    pub fn check_interval_secs(&self) -> u64 {
+        const DEFAULT_HOURS: u32 = 24;
+        const MAX_HOURS: u32 = 24 * 30;
+        match self.check_interval_hours {
+            None => DEFAULT_HOURS as u64 * 3600,
+            Some(0) => 0,
+            Some(h) => h.clamp(1, MAX_HOURS) as u64 * 3600,
+        }
     }
 }
 

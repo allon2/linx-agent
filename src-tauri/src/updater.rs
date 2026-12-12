@@ -84,20 +84,40 @@ pub const APP_BIN_NAME: &str = "linx-agent";
 /// 改名前的 bin 名(旧入口/旧更新包仍按墓碑与过期包清理)。
 pub const LEGACY_BIN_NAME: &str = "agent";
 
-/// 文件名是否是带版本号的产物名:`linx-agent-0.0.<纯数字>.exe`
-/// (旧名 `agent-0.0.<数字>.exe` 也认——已消费的旧包按过期清理,不误判成新版本)。
+/// 当前版本的版本前缀(`major.minor.`,读 Cargo.toml 前两段,三段式版本
+/// 的前两段不写死——改 Cargo.toml 即全局生效)。
+fn version_prefix() -> String {
+    format!("{}.", crate::version_mm())
+}
+
+/// 文件名是否是带版本号的产物名:`linx-agent-<X>.<Y>.<纯数字>.exe`。
+///
+/// X.Y = major.minor,读 Cargo.toml 推导;另认两类历史产物(只为按「已消费/
+/// 过期」清理,不作为更新来源——更新来源见 `is_update_candidate_name`):
+/// - 旧 bin 名:`agent-<X>.<Y>.<数字>.exe`;
+/// - major.minor 已升级后遗留的旧前缀包:`<bin>-<数字>.<数字>.<数字≥8位>.exe`。
+/// bin 名始终校验(新名/旧名之一),别的可执行文件不误判。
 pub fn is_versioned_exe_name(name: &str) -> bool {
     let lower = name.to_lowercase();
-    let Some(rest) = lower
-        .strip_prefix(&format!("{APP_BIN_NAME}-0.0."))
-        .or_else(|| lower.strip_prefix(&format!("{LEGACY_BIN_NAME}-0.0.")))
-    else {
+    let Some(stem) = lower.strip_suffix(".exe") else {
         return false;
     };
-    let Some(digits) = rest.strip_suffix(".exe") else {
-        return false;
-    };
-    digits.len() >= 8 && digits.bytes().all(|b| b.is_ascii_digit())
+    let mm = version_prefix();
+    for bin in [APP_BIN_NAME, LEGACY_BIN_NAME] {
+        let Some(rest) = stem.strip_prefix(&format!("{bin}-")) else {
+            continue;
+        };
+        // 当前 major.minor 前缀:剩余必须全是时间戳数字。
+        if let Some(ts) = rest.strip_prefix(&mm) {
+            return ts.len() >= 8 && ts.bytes().all(|b| b.is_ascii_digit());
+        }
+        // 历史前缀兜底(bin 名一致、major.minor 不同):三段数字、第三段 ≥8 位。
+        let segs: Vec<&str> = rest.split('.').collect();
+        return segs.len() == 3
+            && segs.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            && segs[2].len() >= 8;
+    }
+    false
 }
 
 /// 文件名是否是本应用的更新候选:`linx-agent*.exe`(新名),
@@ -238,7 +258,7 @@ pub fn relocate_out_of_target() -> bool {
         }
     };
     let self_ts = current_build_ts();
-    let dest = dest_dir.join(format!("{APP_BIN_NAME}-0.0.{self_ts}.exe"));
+    let dest = dest_dir.join(versioned_package_name(self_ts));
     if std::fs::copy(&exe, &dest).is_err() {
         // Windows 上运行中的 exe 拒绝写打开:目标已存在且被同 ts 实例占用时
         // copy 失败,但该副本正是已在跑的同一版本——容忍,直接 spawn 它
@@ -360,7 +380,7 @@ pub fn find_local_update(dirs: &[PathBuf]) -> Option<Candidate> {
 ///
 /// 下载直连(不走上游代理);失败返回 Err。
 ///
-/// 为什么要落盘成 `agent-0.0.<编译时间>.exe` 而不是用临时文件:临时文件名
+/// 为什么要落盘成 `linx-agent-0.0.<编译时间>.exe` 而不是用临时文件:临时文件名
 /// (`.download.tmp`)被 `find_local_update` 排除、被 `cleanup_old_files` 当
 /// 墓碑清理——「检查更新」从 URL 下载后若只留临时文件,点「重启更新版本」时
 /// 本地扫描不到,只能再从 URL 重新下载一遍;落成规范包后下载一次永久可用,
@@ -399,16 +419,13 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
     // 校验通过:改名为规范的带版本号更新包(与 postbuild.mjs 产物同名格式),
     // 之后它就是普通的本地候选——检查/应用都走 find_local_update 一条路。
     // 同名已存在(上次下载过同一个包)直接覆盖。
-    let final_path = exe
-        .parent()
-        .map(|d| d.join(format!("{APP_BIN_NAME}-0.0.{ts}.exe")))
-        .unwrap_or_else(|| tmp.clone());
+    let final_path = versioned_package_path(exe.parent(), ts);
     if final_path != tmp {
         let _ = std::fs::remove_file(&final_path);
-        std::fs::rename(&tmp, &final_path).map_err(|e| {
+        if let Err(e) = rename_download(&tmp, &final_path) {
             let _ = std::fs::remove_file(&tmp);
-            format!("保存更新包失败: {e}")
-        })?;
+            return Err(format!("保存更新包失败: {e}"));
+        }
     }
     Ok(Candidate {
         path: final_path,
@@ -417,9 +434,217 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
     })
 }
 
+/// 带版本号更新包的规范落盘路径(当前平台格式):
+/// Windows = `<bin>-<mm>.<ts>.exe`;macOS/Linux = `<bin>-<mm>.<ts>`(无扩展名)。
+/// mm = major.minor(读 Cargo.toml);dir 为 None 时返回裸文件名(调用方自行兜底)。
+fn versioned_package_path(dir: Option<&Path>, ts: u64) -> PathBuf {
+    let name = versioned_package_name(ts);
+    dir.map(|d| d.join(&name)).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// 当前平台的带版本号更新包文件名(major.minor 从 Cargo.toml 推导,不写死)。
+fn versioned_package_name(ts: u64) -> String {
+    let mm = version_prefix();
+    if cfg!(windows) {
+        format!("{APP_BIN_NAME}-{mm}{ts}.exe")
+    } else {
+        format!("{APP_BIN_NAME}-{mm}{ts}")
+    }
+}
+
+/// 下载文件落盘改名;非 Windows 上给下载产物补可执行权限(dmg/裸二进制
+/// 从 HTTP 下载后没有 +x,直接 spawn 会 Permission denied)。
+#[cfg(not(windows))]
+fn rename_download(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::rename(from, to).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(to) {
+            let mut perm = meta.permissions();
+            perm.set_mode(perm.mode() | 0o755);
+            let _ = std::fs::set_permissions(to, perm);
+        }
+    }
+    Ok(())
+}
+
+/// Windows 版改名(无需补权限)。
+#[cfg(windows)]
+fn rename_download(from: &Path, to: &Path) -> Result<(), String> {
+    std::fs::rename(from, to).map_err(|e| e.to_string())
+}
+
+/// 当前平台对应的 GitHub Release 资产名平台标识(不含架构):
+/// 资产命名约定见 release.yml——`<bin>-<mm>.<ts>[-platform].<扩展名>`(mm 读 Cargo.toml)。
+/// Windows 的**规范更新包**(内置自更新器扫描名)没有平台后缀,由
+/// `asset_matches_platform` 的 `stem.is_empty()` 分支单独放行。
+fn platform_asset_tag() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "-windows",
+        "macos" => "-macos",
+        "linux" => "-linux",
+        other => other,
+    }
+}
+
+/// 当前机器架构在资产名里的写法。
+fn arch_asset_tag() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    }
+}
+
+/// 判断 URL 是否是 GitHub Releases 页面地址(用户把 releases 页/仓库 releases
+/// 链接填进「下载 URL」的场景):
+/// `https://github.com/<owner>/<repo>/releases` 或 `.../releases/latest`(允许
+/// 尾随斜杠;不认 `.../releases/tag/vXX`——那是具体某个版本,没有"最新"语义)。
+pub fn is_github_releases_url(url: &str) -> bool {
+    let u = url.trim().trim_end_matches('/');
+    let Some(rest) = u.strip_prefix("https://github.com/") else {
+        return false;
+    };
+    // 至少要有 owner/repo 两段,再跟 releases(或 releases/latest)。
+    let mut seg = rest.split('/');
+    let owner = seg.next().unwrap_or("");
+    let repo = seg.next().unwrap_or("");
+    if owner.is_empty() || repo.is_empty() {
+        return false;
+    }
+    match (seg.next(), seg.next()) {
+        (Some("releases"), None) => true,
+        (Some("releases"), Some("latest")) => seg.next().is_none(),
+        _ => false,
+    }
+}
+
+/// 从 GitHub Releases 页面地址推导 API 地址(`.../releases[/latest]` →
+/// `api.github.com/repos/<owner>/<repo>/releases/latest`)。
+fn github_api_url(page_url: &str) -> String {
+    let u = page_url.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://github.com/").unwrap_or(u);
+    let mut seg = rest.split('/');
+    let owner = seg.next().unwrap_or("");
+    let repo = seg.next().unwrap_or("");
+    format!("https://api.github.com/repos/{owner}/{repo}/releases/latest")
+}
+
+/// 从 release 资产名里解析平台后缀是否与当前平台匹配:
+/// `<bin>-<mm>.<ts>[-platform].<ext>`(mm = major.minor,读 Cargo.toml)→
+/// 版本号取**前导数字**,剩下的是平台后缀 + 扩展名。Windows 规范包无后缀;
+/// 其余带 `-macos-arm64` / `-linux-amd64` 等。
+fn asset_matches_platform(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
+    let Some(rest) = lower.strip_prefix(&prefix) else {
+        return false;
+    };
+    // 版本号 = 前导十进制数字(不能找第一个 '.':平台后缀场景里那是扩展名的点)。
+    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return false;
+    }
+    // 剩余部分形如 "-windows-amd64.exe" / ".exe" / "-macos-arm64.dmg"。
+    let tail = &rest[digits_len..];
+    let plat = platform_asset_tag();
+    let arch = arch_asset_tag();
+    // 完整平台后缀 = <plat>-<arch>(如 -windows-amd64 / -macos-arm64)。
+    let full = format!("{plat}-{arch}");
+    let ext = match std::env::consts::OS {
+        "windows" => ".exe",
+        "macos" => ".dmg",
+        "linux" => ".appimage",
+        _ => return false,
+    };
+    if !tail.ends_with(ext) {
+        return false;
+    }
+    let stem = &tail[..tail.len() - ext.len()];
+    stem.is_empty() || stem == full
+}
+
+/// 查 GitHub 最新 Release 并返回当前平台的更新资产(URL + 文件名 + 版本时间戳)。
+///
+/// 资产选取:名字匹配 `<bin>-<mm>.<数字>[平台后缀].<平台扩展名>`(mm 读 Cargo.toml);
+/// 多个匹配(如 Windows 的规范包与 arm64 交叉包在同机不匹配)取编译时间最新的。
+/// 版本时间戳直接从资产名取(下载后还要按二进制标记复核,名字只是预筛——
+/// 免得每个版本都下几十 MB 才发现不比当前新)。
+fn github_latest_asset(api_url: &str) -> Result<(String, String, u64), String> {
+    let cur_ts = current_build_ts();
+    let resp = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(api_url)
+        .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("查询最新版本失败: {e}"))?;
+    let rel: serde_json::Value = resp
+        .json()
+        .map_err(|e| format!("解析版本信息失败: {e}"))?;
+    let assets = rel
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "版本信息里没有资产列表".to_string())?;
+    let mut best: Option<(String, String, u64)> = None;
+    for a in assets {
+        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        let url = a
+            .get("browser_download_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if name.is_empty() || url.is_empty() || !asset_matches_platform(name) {
+            continue;
+        }
+        // 资产名里的版本时间戳 = 前导十进制数字(与 asset_matches_platform 同一解析)。
+        let digits: String = name[format!("{APP_BIN_NAME}-{}", version_prefix()).len()..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(ts) = digits.parse::<u64>() else {
+            continue;
+        };
+        if ts <= cur_ts {
+            continue;
+        }
+        if best.as_ref().map(|b| ts > b.2).unwrap_or(true) {
+            best = Some((url.to_string(), name.to_string(), ts));
+        }
+    }
+    best.ok_or_else(|| {
+        "线上没有比当前版本新的更新包(或没有当前平台的产物)".to_string()
+    })
+}
+
+/// 处理配置的更新地址:GitHub Releases 页面地址 → 查 API 挑当前平台最新资产
+/// 下载;普通 URL → 直接下载。返回候选(无新版返回 Ok(None))。
+///
+/// GitHub 路径允许「暂时查不到(API 限流/断网)」降级为 Ok(None)还是报错?
+/// —— 报错:用户显式点了「检查更新」,静默的 None 会显示「已是最新版本」,
+/// 掩盖网络问题;托盘静默检查那边自己把 Err 当「无更新」处理。
+pub fn resolve_update_from_url(url: &str) -> Result<Option<Candidate>, String> {
+    if is_github_releases_url(url) {
+        let api = github_api_url(url);
+        let (asset_url, asset_name, _ts) = github_latest_asset(&api)?;
+        let mut c = download_update(&asset_url)?;
+        c.source = format!("GitHub Release: {asset_name}");
+        Ok(Some(c))
+    } else {
+        download_update(url).map(Some)
+    }
+}
+
 /// 检查更新:先查本地目录,再试配置的 URL,返回比当前新的候选。
 ///
 /// 本地有更新的编译产物时优先用本地(不依赖网络);否则试 URL。
+/// URL 支持两种形态:
+/// - GitHub Releases 页面地址(如 `https://github.com/allon2/linx-agent/releases`)
+///   —— 调 API 查最新发布、按平台挑资产、按资产名里的编译时间预筛再下载;
+/// - 普通直链 —— 直接下载。
 /// `url` 为空/下载失败不影响本地检测。
 pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Candidate>, String> {
     let mut errors: Vec<String> = Vec::new();
@@ -427,8 +652,8 @@ pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Ca
         return Ok(Some(c));
     }
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-        match download_update(u) {
-            Ok(c) => return Ok(Some(c)),
+        match resolve_update_from_url(u) {
+            Ok(c) => return Ok(c),
             Err(e) => errors.push(e),
         }
     }
@@ -745,33 +970,55 @@ mod tests {
         assert_eq!(read_build_stamp_from_bytes(b"agent-build-ts="), None);
     }
 
-    /// 带版本号文件名判定:`linx-agent-0.0.<数字>.exe`(旧名 `agent-0.0.*` 也认,
-    /// 用于把改名前的过期包按已消费清理)。
+    /// 带版本号文件名判定:`<bin>-<major.minor>.<数字>.exe`(major.minor 读
+    /// Cargo.toml 推导,不写死;旧名 `agent-*` 与历史前缀的旧包也认,用于把
+    /// 改名前/升级前的过期包按已消费清理)。
     #[test]
     fn versioned_name_detection() {
-        assert!(is_versioned_exe_name("linx-agent-0.0.20261204133025.exe"));
-        assert!(is_versioned_exe_name("Linx-Agent-0.0.20261204133025.EXE"));
+        let mm = version_prefix(); // 如 "0.0."
+        let cur = format!("linx-agent-{mm}20261204133025.exe");
+        assert!(is_versioned_exe_name(&cur));
+        assert!(is_versioned_exe_name(&cur.to_uppercase()));
         // 旧名兼容:已消费的旧更新包仍要能识别出来清理。
         assert!(is_versioned_exe_name("agent-0.0.20261204133025.exe"));
+        // 历史前缀(major.minor 已升级)的旧包:通用格式兜底识别。
+        assert!(is_versioned_exe_name("linx-agent-9.9.20261204133025.exe"));
         assert!(!is_versioned_exe_name("linx-agent.exe"));
         assert!(!is_versioned_exe_name("agent.exe"));
-        assert!(!is_versioned_exe_name("linx-agent-0.0.abc.exe"));
-        assert!(!is_versioned_exe_name("linx-agent-0.0.exe"));
+        assert!(!is_versioned_exe_name(&format!("linx-agent-{mm}abc.exe")));
+        assert!(!is_versioned_exe_name(&format!("linx-agent-{mm}")));
         assert!(!is_versioned_exe_name("linx-agent.exe.old.123"));
-        assert!(is_versioned_exe_file(Path::new(
-            "C:/x/linx-agent-0.0.20261204133025.exe"
-        )));
+        // 时间戳段不足 8 位不认(避免把随机名当版本包)。
+        assert!(!is_versioned_exe_name("linx-agent-1.2.1234567.exe"));
+        assert!(is_versioned_exe_file(&PathBuf::from(format!("C:/x/{cur}"))));
         assert!(!is_versioned_exe_file(Path::new("C:/x/linx-agent.exe")));
         assert!(!is_versioned_exe_file(Path::new("C:/x/agent.exe")));
+    }
+
+    /// 版本前缀与 Cargo.toml 同源(三段式版本前两段不写死的契约):
+    /// version_mm 取 CARGO_PKG_VERSION 前两段,version_string 拼 AGENT_BUILD_TS。
+    #[test]
+    fn version_prefix_follows_manifest() {
+        let pkg = env!("CARGO_PKG_VERSION");
+        let mut seg = pkg.split('.');
+        let expect = format!("{}.{}.", seg.next().unwrap(), seg.next().unwrap());
+        assert_eq!(version_prefix(), expect);
+        assert_eq!(crate::version_string(), format!("{}{}", expect, crate::AGENT_BUILD_TS));
+        // version_of_ts:候选版本展示也走同一前缀。
+        assert_eq!(
+            crate::version_of_ts(20_261_212_184_250),
+            format!("{expect}20261212184250")
+        );
     }
 
     /// 更新候选名只认新 bin 名:旧名 agent-0.0.* 不作为更新来源(由
     /// cleanup_old_files 按过期包清理),避免旧包覆盖新名版本。
     #[test]
     fn update_candidate_names() {
+        let mm = version_prefix();
         assert!(is_update_candidate_name("linx-agent.exe"));
-        assert!(is_update_candidate_name("linx-agent-0.0.20261204133025.exe"));
-        assert!(is_update_candidate_name("Linx-Agent-0.0.20261204133025.EXE"));
+        assert!(is_update_candidate_name(&format!("linx-agent-{mm}20261204133025.exe")));
+        assert!(is_update_candidate_name(&format!("Linx-Agent-{mm}20261204133025.EXE")));
         assert!(!is_update_candidate_name("agent.exe"));
         assert!(!is_update_candidate_name("agent-0.0.20261204133025.exe"));
         assert!(!is_update_candidate_name("notepad.exe"));
@@ -793,10 +1040,104 @@ mod tests {
     /// 这里验证搬迁目标名的推导逻辑(纯函数部分)。
     #[test]
     fn relocate_dest_name_is_versioned() {
-        let ts = 20_261_207_000_000_u64;
-        let dest = PathBuf::from(format!("{APP_BIN_NAME}-0.0.{ts}.exe"));
+        let dest = PathBuf::from(versioned_package_name(20_261_207_000_000));
         assert!(is_versioned_exe_file(&dest));
         assert!(!is_versioned_exe_file(Path::new("linx-agent.exe")));
         assert!(!is_versioned_exe_file(Path::new("agent.exe")));
+    }
+
+    /// GitHub Releases 页面地址识别:页面/latest/尾斜杠认,tag 页与
+    /// 非 GitHub 地址不认(releases/tag 是具体版本,没有"最新"语义)。
+    #[test]
+    fn github_releases_url_detection() {
+        assert!(is_github_releases_url(
+            "https://github.com/allon2/linx-agent/releases"
+        ));
+        assert!(is_github_releases_url(
+            "https://github.com/allon2/linx-agent/releases/"
+        ));
+        assert!(is_github_releases_url(
+            "https://github.com/allon2/linx-agent/releases/latest"
+        ));
+        assert!(is_github_releases_url(
+            " https://github.com/allon2/linx-agent/releases "
+        ));
+        assert!(!is_github_releases_url(
+            "https://github.com/allon2/linx-agent/releases/tag/v1.2.3"
+        ));
+        assert!(!is_github_releases_url(
+            "https://github.com/allon2/linx-agent"
+        ));
+        assert!(!is_github_releases_url(
+            "https://api.github.com/repos/allon2/linx-agent/releases/latest"
+        ));
+        assert!(!is_github_releases_url("https://example.com/a/b/releases"));
+        assert!(!is_github_releases_url("https://github.com/only-owner/releases"));
+    }
+
+    /// API 地址推导:页面/latest 都归一成 repos/<owner>/<repo>/releases/latest。
+    #[test]
+    fn github_api_url_derivation() {
+        assert_eq!(
+            github_api_url("https://github.com/allon2/linx-agent/releases"),
+            "https://api.github.com/repos/allon2/linx-agent/releases/latest"
+        );
+        assert_eq!(
+            github_api_url("https://github.com/allon2/linx-agent/releases/latest/"),
+            "https://api.github.com/repos/allon2/linx-agent/releases/latest"
+        );
+    }
+
+    /// 平台资产匹配:本平台规范包与带平台后缀的包都认,其他平台/其他
+    /// 扩展名/旧 bin 名不认(测试跑在本机平台,逐一对照平台常量断言;
+    /// 版本时间戳用占位数字, major.minor 从 version_prefix() 推导,不写死)。
+    #[test]
+    fn platform_asset_matching() {
+        let ok = |name: &str| asset_matches_platform(name);
+        let pkg = |suffix: &str| format!("linx-agent-{}20261212184250{suffix}", version_prefix());
+        let arch = arch_asset_tag();
+        let other_arch = if arch == "amd64" { "arm64" } else { "amd64" };
+        if cfg!(windows) {
+            // 规范更新包(无平台后缀)+ 本机架构包。
+            assert!(ok(&pkg(".exe")));
+            assert!(ok(&pkg(&format!("-windows-{arch}.exe"))));
+            // 其他架构/其他平台/旧名。
+            assert!(!ok(&pkg(&format!("-windows-{other_arch}.exe"))));
+            assert!(!ok(&pkg("-macos-arm64.dmg")));
+            assert!(!ok(&pkg("-linux-amd64.AppImage")));
+            assert!(!ok(&format!("agent-{}20261212184250.exe", version_prefix())));
+        } else if cfg!(target_os = "macos") {
+            assert!(ok(&pkg(&format!("-macos-{arch}.dmg"))));
+            assert!(!ok(&pkg(&format!("-macos-{other_arch}.dmg"))));
+            assert!(!ok(&pkg(".exe")));
+        } else if cfg!(target_os = "linux") {
+            assert!(ok(&pkg(&format!("-linux-{arch}.AppImage"))));
+            assert!(!ok(&pkg(&format!("-linux-{other_arch}.AppImage"))));
+            assert!(!ok(&pkg("-linux-amd64.deb")));
+            assert!(!ok(&pkg(".exe")));
+        }
+        // 通用反例:非本应用 / 版本号非数字 / 无扩展名。
+        assert!(!ok(&format!("notepad-{}20261212184250.exe", version_prefix())));
+        assert!(!ok(&format!("linx-agent-{}abc.exe", version_prefix())));
+        assert!(!ok(&format!("linx-agent-{}20261212184250", version_prefix())));
+        assert!(!ok(&pkg("-macos-arm64.dmg")));
+    }
+
+    /// 带版本号更新包路径按平台命名(Windows 带 .exe,Unix 无扩展名),
+    /// major.minor 段与 Cargo.toml 推导的前缀一致。
+    #[test]
+    fn versioned_package_naming() {
+        let ts = 20_261_212_184_250_u64;
+        let p = versioned_package_path(Some(Path::new("/tmp/x")), ts);
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        let expect = versioned_package_name(ts);
+        assert_eq!(name, expect);
+        if cfg!(windows) {
+            assert!(name.starts_with(&format!("linx-agent-{}", version_prefix())));
+            assert!(name.ends_with(".exe"));
+            assert!(is_versioned_exe_file(&p));
+        } else {
+            assert!(!name.ends_with(".exe"));
+        }
     }
 }

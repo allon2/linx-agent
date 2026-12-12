@@ -10,22 +10,30 @@
 #   3. mksquashfs(x86 原生)压 AppDir,4KiB 对齐后拼在 AppImage runtime 前缀后
 #   4. runtime 取 AppImageKit 官方 aarch64 type2 runtime(github AppImage/AppImageKit)
 #
-# 用法:build-appimage-cross.sh <triple> <ts>
-#   例:build-appimage-cross.sh aarch64-unknown-linux-gnu 20261212150000
-# 产物:src-tauri/target/<triple>/release/bundle/appimage/linx-agent_0.0.<ts>_aarch64.AppImage
+# 用法:build-appimage-cross.sh <triple> <ts> [major.minor]
+#   例:build-appimage-cross.sh aarch64-unknown-linux-gnu 20261212150000 1.0
+#   major.minor 省略时从 src-tauri/Cargo.toml 读(版本前两段不写死)。
+# 产物:src-tauri/target/<triple>/release/bundle/appimage/linx-agent_<mm>.<ts>_aarch64.AppImage
 set -euo pipefail
 
 TRIPLE="$1"
 TS="$2"
 APP_ARCH=aarch64
 
+# 版本前两段:参数给了用参数;否则从 Cargo.toml 的 package.version 读前两段。
+if [ $# -ge 3 ] && [ -n "$3" ]; then
+  MM="$3"
+else
+  MM=$(grep -m1 -E '^\s*version\s*=\s*"' src-tauri/Cargo.toml | sed -E 's/.*"([0-9]+)\.([0-9]+)\..*"/\1.\2/')
+fi
+
 td="src-tauri/target/$TRIPLE/release"
 deb_dir="$td/bundle/deb"
 out_dir="$td/bundle/appimage"
 mkdir -p "$out_dir"
 
-# deb 包名形如 linx-agent_0.0.<ts>_arm64.deb
-deb=$(ls "$deb_dir"/linx-agent_0.0."$TS"_arm64.deb | head -1)
+# deb 包名形如 linx-agent_<mm>.<ts>_arm64.deb
+deb=$(ls "$deb_dir"/linx-agent_"$MM"."$TS"_arm64.deb | head -1)
 echo "[appimage-cross] deb = $deb"
 
 work=$(mktemp -d)
@@ -54,7 +62,7 @@ chmod +x "$runtime"
 sq="$work/squashfs.img"
 mksquashfs "$appdir" "$sq" -comp xz -all-root -noappend -quiet -no-progress
 
-out="$out_dir/linx-agent_0.0.${TS}_${APP_ARCH}.AppImage"
+out="$out_dir/linx-agent_${MM}.${TS}_${APP_ARCH}.AppImage"
 cat "$runtime" "$sq" > "$out"
 chmod +x "$out"
 

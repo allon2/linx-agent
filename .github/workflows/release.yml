@@ -1,18 +1,20 @@
 # 多平台打版 + 发布 Release
 #
 # 用法:推送到 main 即打版;推 build-* 标签或手动触发同样有效。
-# 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物:
-#   - windows-amd64:  linx-agent-0.0.<编译时间>.exe            (规范更新包名,无平台后缀——
-#                      内置自更新器按 `linx-agent-0.0.<纯数字>.exe` 扫描,不能改名)
-#   - windows-arm64:  linx-agent-0.0.<ts>-windows-arm64.exe    (x64 runner 交叉编译,免安装)
-#   - macos-arm64:    linx-agent-0.0.<ts>-macos-arm64.dmg      (Apple Silicon)
-#   - macos-x64:      linx-agent-0.0.<ts>-macos-x64.dmg        (Intel,交叉编译)
-#   - linux-amd64:    linx-agent-0.0.<ts>-linux-amd64.AppImage / .deb
-#   - linux-arm64:    linx-agent-0.0.<ts>-linux-arm64.AppImage / .deb (x86 runner 交叉编译:
+# 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物(产物名里的
+# X.Y = Cargo.toml 的 major.minor,不写死):
+#   - windows-amd64:  linx-agent-X.Y.<编译时间>.exe           (规范更新包名,无平台后缀——
+#                      内置自更新器按 `<bin>-<X.Y>.<纯数字>.exe` 扫描,不能改名)
+#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装)
+#   - macos-arm64:    linx-agent-X.Y.<ts>-macos-arm64.dmg     (Apple Silicon)
+#   - macos-x64:      linx-agent-X.Y.<ts>-macos-x64.dmg       (Intel,交叉编译)
+#   - linux-amd64:    linx-agent-X.Y.<ts>-linux-amd64.AppImage / .deb
+#   - linux-arm64:    linx-agent-X.Y.<ts>-linux-arm64.AppImage / .deb (x86 runner 交叉编译:
 #                      multiarch 装 arm64 webkit2gtk 系统库 + qemu-user-static 跑 ARM 版
 #                      linuxdeploy 打 AppImage;私有仓库没有 ARM runner 套餐也能出包)
 #
-# 版本号沿用项目约定 0.0.<编译时间 yyyymmddhhmmss 编译机本地时间>(build.rs 注入)。
+# 版本号沿用项目约定 <major.minor>.<编译时间 yyyymmddhhmmss 编译机本地时间>
+# (major.minor 读 Cargo.toml,时间戳 build.rs 注入;**两段都不写死**)。
 # 注意三点:
 # 1. 时区:云端 runner 默认 UTC,而 UTC 时间戳比同刻北京时间小 8 小时,自更新器按
 #    数字比新旧会把 CI 包判成旧版。Windows 用 tzutil 设中国时区(GetTimeZoneInformation
@@ -24,7 +26,7 @@
 #    (x86_64-apple-darwin);linux-arm64 在 x86 runner 上交叉编译
 #    (aarch64-unknown-linux-gnu,arm64 系统库走 multiarch,AppImage 打包靠 qemu binfmt)。
 #    Windows 交叉走 --no-bundle(WiX 不支持 ARM 打 MSI);Linux/macOS 交叉可正常出安装包。
-# Release 标签取各平台编译时间戳的最大值: v0.0.<ts>。
+# Release 标签取各平台编译时间戳的最大值: v<major.minor>.<ts>。
 
 name: Release
 
@@ -59,20 +61,26 @@ permissions:
   contents: write
 
 jobs:
-  # 预备:算统一版本时间戳(一次),所有平台共用 → 各平台产物版本号一致。
+  # 预备:算统一版本时间戳(一次),所有平台共用 → 各平台产物版本号一致;
+  # 同时从 Cargo.toml 读 major.minor(版本前两段不写死)。
   prepare:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
       ts: ${{ steps.ts.outputs.ts }}
+      mm: ${{ steps.ts.outputs.mm }}
     steps:
+      - uses: actions/checkout@v4
       - id: ts
         shell: bash
         run: |
           # 北京时间(=build.rs 本地时间语义;build.rs 的 Override 只认北京墙钟)。
           ts=$(TZ=Asia/Shanghai date +%Y%m%d%H%M%S)
-          echo "统一版本时间戳: $ts"
+          # major.minor = Cargo.toml package.version 前两段。
+          mm=$(grep -m1 -E '^\s*version\s*=\s*"' src-tauri/Cargo.toml | sed -E 's/.*"([0-9]+)\.([0-9]+)\..*"/\1.\2/')
+          echo "统一版本时间戳: $ts,版本前缀: $mm"
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
+          echo "mm=$mm" >> "$GITHUB_OUTPUT"
 
   build:
     name: 打版 (${{ matrix.platform }})
@@ -115,6 +123,8 @@ jobs:
       # 统一版本号:六个 job 共用 prepare 算好的时间戳,build.rs 优先读它,
       # 各平台产物(exe 内嵌标记/文件名/dmg、deb 内部版本)全部同源同值。
       AGENT_BUILD_TS_OVERRIDE: ${{ needs.prepare.outputs.ts }}
+      # 版本前两段(major.minor,读 Cargo.toml):Windows 资源/产物文件名用。
+      APP_VERSION_MM: ${{ needs.prepare.outputs.mm }}
     steps:
       - uses: actions/checkout@v4
 
@@ -238,15 +248,13 @@ jobs:
       - name: 打版(macos-arm64,出 .app + .dmg)
         if: matrix.platform == 'macos-arm64'
         run: |
-          ts="$AGENT_BUILD_TS_OVERRIDE"
-          npx tauri build --bundles app,dmg --config "{\"version\":\"0.0.$ts\"}"
+          npx tauri build --bundles app,dmg --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
           node scripts/postbuild.mjs
 
       - name: 打版(macos-x64,交叉编译出 .app + .dmg)
         if: matrix.platform == 'macos-x64'
         run: |
-          ts="$AGENT_BUILD_TS_OVERRIDE"
-          npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"0.0.$ts\"}"
+          npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
           node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
 
       # linux-arm64 不用 bundler 打 AppImage:bundler 要跑 ARM 版 linuxdeploy 及其
@@ -260,30 +268,37 @@ jobs:
         run: |
           ts="$AGENT_BUILD_TS_OVERRIDE"
           if [ -n "$TRIPLE" ]; then
-            npx tauri build --bundles deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
+            npx tauri build --bundles deb --target "$TRIPLE" --config "{\"version\":\"$APP_VERSION_MM.$ts\"}"
             node scripts/postbuild.mjs "src-tauri/target/$TRIPLE/release/linx-agent"
             sudo apt-get install -y squashfs-tools
-            bash scripts/build-appimage-cross.sh "$TRIPLE" "$ts"
+            bash scripts/build-appimage-cross.sh "$TRIPLE" "$ts" "$APP_VERSION_MM"
           else
-            npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
+            npx tauri build --bundles appimage,deb --config "{\"version\":\"$APP_VERSION_MM.$ts\"}"
             node scripts/postbuild.mjs
           fi
 
-      # ts 取自 postbuild 生成的带版本号副本(源 = exe 里的 agent-build-ts 标记)。
+      # ts 取自 postbuild 生成的带版本号副本(源 = exe 里的 agent-build-ts 标记);
+      # 版本前缀(major.minor)不写死:产物名用通配匹配,变体名用 prepare 的 mm 重排。
       - name: 收集产物
         shell: bash
+        env:
+          MM: ${{ needs.prepare.outputs.mm }}
         run: |
           mkdir -p dist
           if [ -n "$TRIPLE" ]; then td="src-tauri/target/$TRIPLE/release"; else td="src-tauri/target/release"; fi
-          ts=$(ls -t "$td" | grep -E '^linx-agent-0\.0\.[0-9]+(\.exe)?$' | head -1 | grep -oE '0\.0\.[0-9]+' | sed 's/^0\.0\.//')
-          echo "平台 $RUNNER_OS / $TRIPLE → ts=$ts"
+          ver=$(ls -t "$td" | grep -E '^linx-agent-[0-9]+\.[0-9]+\.[0-9]+(\.exe)?$' | head -1)
+          ts=$(echo "$ver" | grep -oE '[0-9]{14}' | head -1)
+          echo "平台 $RUNNER_OS / $TRIPLE → $ver (ts=$ts)"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "$td/linx-agent-0.0.$ts.exe" "dist/linx-agent-0.0.$ts$SUFFIX.exe"
+            # 规范更新包(无平台后缀)= 原名;带平台后缀的变体(SUFFIX 非空)按
+            # <bin>-<mm>.<ts><suffix>.exe 约定重排(自更新器按平台后缀挑资产)。
+            cp "$td/$ver" "dist/$ver"
+            if [ -n "$SUFFIX" ]; then cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"; fi
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-0.0.$ts$SUFFIX.dmg"
+            cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-$MM.$ts$SUFFIX.dmg"
           else
-            cp "$td/bundle/appimage/"*.AppImage "dist/linx-agent-0.0.$ts$SUFFIX.AppImage"
-            cp "$td/bundle/deb/"*.deb "dist/linx-agent-0.0.$ts$SUFFIX.deb"
+            cp "$td/bundle/appimage/"*.AppImage "dist/linx-agent-$MM.$ts$SUFFIX.AppImage"
+            cp "$td/bundle/deb/"*.deb "dist/linx-agent-$MM.$ts$SUFFIX.deb"
           fi
           ls -l dist
 
@@ -311,7 +326,7 @@ jobs:
       - name: 计算版本号(取各平台编译时间戳最大值)
         id: ver
         run: |
-          ts=$(ls dist | grep -oE '0\.0\.[0-9]{14}' | sed 's/^0\.0\.//' | sort | tail -1)
+          ts=$(ls dist | grep -oE '[0-9]{14}' | sort | tail -1)
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
 
       # 固定名产物:linx-agent-latest-linux-amd64.AppImage(每次 --clobber 覆盖)。
@@ -319,13 +334,13 @@ jobs:
       # `releases/latest/download/<固定名>` 引用——带版本号的文件名没法写进固定链接。
       - name: 准备固定名产物
         run: |
-          src=$(ls dist/linx-agent-0.0.*-linux-amd64.AppImage | head -1)
+          src=$(ls dist/linx-agent-[0-9]*.[0-9]*.[0-9]*-linux-amd64.AppImage | head -1)
           cp "$src" dist/linx-agent-latest-linux-amd64.AppImage
           ls -l dist/linx-agent-latest*
 
-      - name: 生成 Release 说明(功能介绍 + 最近修改)
+      - name: 生成 Release 说明(英文优先 + 中文对照 + 最近修改)
         env:
-          TAG: v0.0.${{ steps.ver.outputs.ts }}
+          TAG: v${{ needs.prepare.outputs.mm }}.${{ steps.ver.outputs.ts }}
           SHA: ${{ github.sha }}
         run: |
           # 「最近修改」:上一个版本 tag(含 build-* 标签)到本次构建之间的提交;
@@ -334,14 +349,46 @@ jobs:
           # 排除当前 tag(重复打版时 prev 可能与当前相同,提交区间取不到就退全量)
           if [ -n "$prev" ] && [ "$prev" != "$TAG" ]; then
             range="$prev..$SHA"
-            header="自 $prev 以来的修改"
+            header_en="Changes since $prev"
+            header_zh="自 $prev 以来的修改"
           else
             range="HEAD"
-            header="本版本包含的提交"
+            header_en="Commits in this build"
+            header_zh="本版本包含的提交"
           fi
           {
             cat <<'EOF'
-          ## Linx Agent — 大模型代理网关
+          ## Linx Agent — LLM Proxy Gateway
+
+          Single-instance local gateway: coding clients (Claude Code, Codex, DeepSeek harness, …) point at your machine, and requests are routed to multiple LLM upstreams (Anthropic / DeepSeek / Gemini / any OpenAI-compatible endpoint) with automatic protocol translation (request/response, streaming SSE, tool calls).
+
+          ### Features
+
+          - **Proxy relay**: embedded HTTP server — point `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` at it and go; per-upstream outbound proxy (HTTP/HTTPS/SOCKS5)
+          - **Multi-upstream + smart routing**: match by model prefix / client protocol / headers / client IP / Wi-Fi SSID / image presence; ordered failover targets, route references, master-route fallback
+          - **Protocol interop**: Anthropic / OpenAI / OpenAI Responses / Gemini translated both ways, including streaming SSE and tool calls
+          - **Safety classifier**: implemented as a special route; keyword or model-based verdicts, three-way ruling (unsafe = block / uncertain = human-confirm loop / safe = allow)
+          - **Model management**: fetch model lists, batch validity testing, aliases/context/free flags, dead models avoided automatically
+          - **One-click client setup**: writes config for Claude Code / Codex / DeepSeek harness / OpenCode, with backup & restore
+          - **Plugin system**: external processes over JSON Lines (any language) — take over forwarding or rewrite requests
+          - **Self-update**: tray check-for-updates, download & verify, restart into new version; version = build timestamp
+          - **Tray + single instance**: close window to tray, left-click to restore; CLI `serve` mode runs headless with config hot-reload
+          - **Cross-platform GUI**: Chinese/English UI, light/dark theme, sidebar layout
+
+          ### Downloads
+
+          - Windows (x64): `linx-agent-<X.Y>.*.exe` (portable, no platform suffix = the updater's canonical package name)
+          - Windows (ARM64): `*-windows-arm64.exe` (portable, cross-compiled)
+          - macOS (Apple Silicon): `*-macos-arm64.dmg` · macOS (Intel): `*-macos-x64.dmg`
+          - Linux (amd64): `*-linux-amd64.AppImage` / `*.deb` · Linux (arm64): `*-linux-arm64.AppImage` / `*.deb`
+          - Pinned name: `linx-agent-latest-linux-amd64.AppImage` (overwritten each release; referenced as `releases/latest/download/<name>` by other workflows)
+
+          macOS builds are unsigned: right-click → Open on first launch, or run `xattr -cr <app path>`.
+          Linux AppImage (arm64) needs webkit2gtk-4.1 on the target machine (the .deb pulls it in automatically); the amd64 AppImage is self-contained.
+
+          ---
+
+          ## Linx Agent — 大模型代理网关(中文说明)
 
           单实例本地网关:前端接入 Claude Code、Codex、DeepSeek harness 等编程客户端,后端接多家大模型上游(Anthropic / DeepSeek / Gemini / 任意 OpenAI 兼容端点),按路由规则转发并自动翻译协议(请求/响应/SSE 流式/工具调用)。
 
@@ -358,37 +405,34 @@ jobs:
           - **系统托盘 + 单实例**:关窗驻留托盘,左键唤起;CLI `serve` 模式无窗口热重载配置
           - **跨平台 GUI**:中文/英文界面,浅色/深色主题,左侧导航布局
 
-          ### 下载
+          ### 平台产物
+
+          - windows-amd64: `linx-agent-<X.Y>.*.exe`(免安装,无平台后缀 = 内置自更新器的规范更新包名)
+          - windows-arm64: `*-windows-arm64.exe`(免安装,交叉编译)
+          - macOS (Apple Silicon): `*-macos-arm64.dmg`;macOS (Intel): `*-macos-x64.dmg`
+          - Linux (amd64): `*-linux-amd64.AppImage` / `*-linux-amd64.deb`;Linux (arm64): `*-linux-arm64.AppImage` / `*-linux-arm64.deb`
+          - CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用)
+
+          macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
+          Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
+
+          ---
 
           EOF
-            echo "$header"
+            echo "### $header_en / $header_zh"
             echo ""
             echo '```'
             git log "$range" --oneline --no-decorate | head -40
             echo '```'
-            cat <<'EOF'
-
-          ### 平台产物
-
-          - windows-amd64: `linx-agent-0.0.*.exe`(免安装,无平台后缀 = 内置自更新器的规范更新包名)
-          - windows-arm64: `*-windows-arm64.exe`(免安装,交叉编译)
-          - macOS (Apple Silicon): `*-macos-arm64.dmg`
-          - macOS (Intel): `*-macos-x64.dmg`
-          - Linux (amd64): `*-linux-amd64.AppImage` / `*-linux-amd64.deb`
-          - Linux (arm64): `*-linux-arm64.AppImage` / `*-linux-arm64.deb`
-          - CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用,如在 GitHub Actions 里启动网关)
-
-          macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
-          Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
-          构建自 commit $SHA
-          EOF
+            echo ""
+            echo "Built from commit $SHA"
           } > notes.md
 
       - name: 创建 Release 并上传产物
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: v0.0.${{ steps.ver.outputs.ts }}
+          TAG: v${{ needs.prepare.outputs.mm }}.${{ steps.ver.outputs.ts }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Linx Agent $TAG" --notes-file notes.md
           gh release upload "$TAG" dist/* --clobber

@@ -10,7 +10,7 @@ use tauri::AppHandle;
 pub fn download_and_restart(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let Some((url, local_dir)) = read_update_settings(&app) else {
+        let Some((url, local_dir, _interval)) = read_update_settings(&app) else {
             message_box("更新", "网关未就绪,请稍后再试。");
             return;
         };
@@ -28,12 +28,16 @@ pub fn download_and_restart(app: &AppHandle) {
     });
 }
 
-/// 读更新设置(下载 URL / 额外扫描目录);状态未就绪返回 None。
-pub fn read_update_settings(app: &AppHandle) -> Option<(Option<String>, Option<String>)> {
+/// 读更新设置(下载 URL / 额外扫描目录 / 自动检查周期秒数);状态未就绪返回 None。
+pub fn read_update_settings(app: &AppHandle) -> Option<(Option<String>, Option<String>, u64)> {
     use tauri::Manager;
     let state: tauri::State<crate::AppState> = app.state();
     let cfg = state.gateway.config.lock().ok()?;
-    Some((cfg.update.url.clone(), cfg.update.local_dir.clone()))
+    Some((
+        cfg.update.url.clone(),
+        cfg.update.local_dir.clone(),
+        cfg.update.check_interval_secs(),
+    ))
 }
 
 /// Windows 消息框(托盘场景提示用;非 Windows 打日志)。
