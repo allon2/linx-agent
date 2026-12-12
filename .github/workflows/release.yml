@@ -113,22 +113,43 @@ jobs:
             libfuse2
 
       # linux-arm64 交叉编译:amd64 runner 上补 arm64 侧的系统库与工具链。
-      # - multiarch 加 arm64 源,装 arm64 版 webkit2gtk/gtk 等 -dev 库(链接时用)
+      # - multiarch 加 arm64 源(ports.ubuntu.com,deb822 格式,.sources 文件必须用
+      #   Types:/URIs: 字段式,一行式 deb ... 只能放 .list);主源 ubuntu.sources 同为
+      #   deb822,要给它的 stanza 加 Architectures: amd64 i386 限定,否则 dpkg 加了
+      #   arm64 架构后 apt 会去主源抓 arm64 包而 404
       # - gcc-aarch64-linux-gnu 提供交叉链接器,CC/CXX/AR 指到它
-      # - pkg-config 按 <sysroot>-pkg-config 命名找库(装 pkg-config-aarch64-linux-gnu)
+      # - pkg-config:noble 没有 pkg-config-aarch64-linux-gnu(jammy 才有),用通用
+      #   pkg-config + PKG_CONFIG_ALLOW_CROSS=1 + PKG_CONFIG_PATH 指 arm64 库目录
       # - qemu-user-static + binfmt:让 ARM 版 linuxdeploy AppImage 能在 x86 上跑起来打包
       - name: 配置 arm64 交叉编译环境(linux-arm64)
         if: matrix.platform == 'linux-arm64'
+        shell: bash
         run: |
           sudo dpkg --add-architecture arm64
-          sudo sed -i 's/^deb /deb [arch=amd64,i386] /' /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true
-          sudo bash -c 'echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble main universe" > /etc/apt/sources.list.d/arm64.sources'
-          sudo bash -c 'echo "deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports noble-updates main universe" >> /etc/apt/sources.list.d/arm64.sources'
+          # 主源(deb822)限定只出 amd64/i386:默认 stanza 无 Architectures 字段,
+          # 在 Types:/URIs: 之间插入即可(默认紧邻字段的缩进是两个空格)。
+          sudo python3 - <<'PYEOF'
+          import glob, re
+          for f in glob.glob('/etc/apt/sources.list.d/ubuntu.sources'):
+              s = open(f).read()
+              s = s.replace('Types: deb\nURIs:', 'Types: deb\nArchitectures: amd64 i386\nURIs:')
+              open(f, 'w').write(s)
+          print(open('/etc/apt/sources.list.d/ubuntu.sources').read())
+          PYEOF
+          # arm64 源:deb822 格式(ports.ubuntu.com,noble main+universe)。
+          sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null <<'EOF'
+          Types: deb
+          URIs: http://ports.ubuntu.com/ubuntu-ports
+          Suites: noble noble-updates
+          Components: main universe
+          Architectures: arm64
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            pkg-config-aarch64-linux-gnu qemu-user-static \
+            qemu-user-static \
             libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 libayatana-appindicator3-dev:arm64 \
-            librsvg2-dev:arm64 libssl-dev:arm64 patchelf
+            librsvg2-dev:arm64 libssl-dev:arm64
           mkdir -p src-tauri/.cargo
           cat > src-tauri/.cargo/config.toml <<'EOF'
           [target.aarch64-unknown-linux-gnu]
@@ -138,7 +159,8 @@ jobs:
           echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
           echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
           echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=/usr/lib/aarch64-linux-gnu/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_SYSROOT_DIR=/" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
 
       - name: 强制 build.rs 重跑(时间戳不受 cargo 缓存影响)

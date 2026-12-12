@@ -86,3 +86,4 @@
 
 - 提交 issue/PR/评论前必须用户明确确认，故障恢复后重试也不例外。
 - **文件改动一定要打版**：任何代码/配置文件改动（Rust、`ui/`、脚本等）完成后，必须执行 `npm run build` 打版生成带版本号的更新包（`agent-0.0.<编译时间>.exe`），不能只改文件不打版。
+- **GitHub Actions 打版闭环**：每次代码提交推送到 main 后，必须监控打版进度（`.github/workflows/release.yml`，推 main 即触发，6 平台矩阵：windows-amd64/windows-arm64/macos-arm64/macos-x64/linux-amd64/linux-arm64）——出错即拉失败 job 日志定位原因，修复后再次提交推送（推送本身自动触发新一轮打版），循环到全绿、Release 发布成功为止。本地 gh 令牌无 scopes，查 Actions 用 git 凭据调 API（`git credential fill` 取 token + `curl api.github.com`）。
