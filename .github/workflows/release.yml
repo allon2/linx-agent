@@ -24,10 +24,13 @@
 name: Release
 
 on:
-  workflow_dispatch:
+  # 代码提交到 main 即打版;build-* 标签与手动触发保留备用。
   push:
+    branches:
+      - main
     tags:
       - 'build-*'
+  workflow_dispatch:
 
 # 新一轮触发时取消上一轮还在跑的(省 runner 分钟数)。
 concurrency:
