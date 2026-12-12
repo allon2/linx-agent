@@ -181,7 +181,13 @@ jobs:
       - name: 安装前端依赖(tauri CLI)
         run: npm ci
 
+      # 交叉编译 job(linux-arm64)跳过 cargo test:交叉配置(链接器/PKG_CONFIG_LIBDIR
+      # 指向 arm64)会让无 --target 的 host 测试编译分裂——rustc 产出 aarch64 对象文件
+      # 却用 cc -m64 链接(rust-lld: Scrt1.o is incompatible with elf64-littleaarch64)。
+      # 且测试要在 host 架构上运行,ARM 测试二进制在 x86 机器上也跑不了;测试已由
+      # linux-amd64(同代码)全量覆盖,这里只编译打版。
       - name: cargo test(打版前先过测试)
+        if: matrix.platform != 'linux-arm64'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # 产物目录:交叉编译在 target/<triple>/release,原生在 target/release。
