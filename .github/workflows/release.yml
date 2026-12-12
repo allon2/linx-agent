@@ -30,11 +30,20 @@ name: Release
 
 on:
   # 代码提交到 main 即打版;build-* 标签与手动触发保留备用。
+  # 纯文档改动不打版:paths-ignore 列出不触发打包的路径(md/说明类)。
+  # 注意:paths-ignore 与 tags 过滤并存时,tag 推送同样吃 ignore 规则——
+  # 但 build-* 标签总是伴随代码提交,不受影响。
   push:
     branches:
       - main
     tags:
       - 'build-*'
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
+      - 'LICENSE'
+      - '!.github/workflows/**'
   workflow_dispatch:
 
 # 新一轮触发时取消上一轮还在跑的(省 runner 分钟数)。
