@@ -1,0 +1,193 @@
+# 复合动作:在 GitHub Actions job 里启动 Linx Agent 网关(serve 模式,无窗口)。
+#
+# 下载 Release 的 linux-amd64 AppImage → 解压(免 FUSE)→ 生成最小配置
+# (全部用 ${ENV} 占位符,密钥不落盘)→ 后台启动 → 探活 /health。
+#
+# 之后的步骤即可把客户端指向 http://127.0.0.1:8787:
+#   - claude-code-action 的 anthropic_base_url
+#   - 或任何 OpenAI 兼容客户端(OPENAI_BASE_URL=http://127.0.0.1:8787/v1)
+#
+# 输入:
+#   upstream_name     AI 提供商名(路由目标引用它;默认 third-party)
+#   upstream_protocol 上游协议:openai(默认)/ anthropic / gemini / responses
+#   upstream_base_url 上游根地址,如 https://api.deepseek.com(必填,建议走 Secrets)
+#   upstream_api_key  上游密钥(必填,走 Secrets;配置文件里只写 ${LINX_UPSTREAM_API_KEY})
+#   upstream_model    转发用的上游模型名(默认请求模型名原样透传)
+#   gateway_key       网关本机密钥(建议设置;配置文件里只写 ${LINX_GATEWAY_KEY};
+#                     留空 = 网关不校验鉴权,仅监听 127.0.0.1,风险自担)
+#   gateway_port      网关监听端口(默认 8787)
+#   appimage_url      AppImage 下载地址(默认 latest 的 linux-amd64)
+#
+# 输出:
+#   base_url    网关根地址 http://127.0.0.1:<port>
+#   models_url  模型清单地址(便于调试)
+#
+# 私有仓库下载 Release 资产需要 GITHUB_TOKEN:此 action 内部用
+# ${GITHUB_TOKEN:-} 附 Authorization 头(在 workflow 里传 env 即可)。
+
+name: 'Start Linx Agent gateway'
+description: '在 CI job 内启动 Linx Agent 网关(serve 模式),供后续步骤走 127.0.0.1 调用'
+
+inputs:
+  upstream_name:
+    description: 'AI 提供商名(路由目标引用)'
+    required: false
+    default: 'third-party'
+  upstream_protocol:
+    description: '上游协议: openai | anthropic | responses | gemini'
+    required: false
+    default: 'openai'
+  upstream_base_url:
+    description: '上游根地址(必填,建议走 Secrets)'
+    required: true
+  upstream_api_key:
+    description: '上游密钥(必填,走 Secrets)'
+    required: true
+  upstream_model:
+    description: '转发用的上游模型名(留空 = 请求模型名原样透传)'
+    required: false
+    default: ''
+  gateway_key:
+    description: '网关本机密钥(建议走 Secrets;留空 = 不校验)'
+    required: false
+    default: ''
+  gateway_port:
+    description: '网关监听端口'
+    required: false
+    default: '8787'
+  appimage_url:
+    description: 'AppImage 下载地址'
+    required: false
+    default: 'https://github.com/allon2/linx-agent/releases/latest/download/linx-agent-latest-linux-amd64.AppImage'
+
+outputs:
+  base_url:
+    description: '网关根地址'
+    value: ${{ steps.gw.outputs.base_url }}
+  models_url:
+    description: '模型清单地址'
+    value: ${{ steps.gw.outputs.models_url }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: 下载并解压网关(AppImage 免 FUSE 解压)
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        if [ -n "${GITHUB_TOKEN:-}" ]; then
+          curl -sfL --retry 3 -H "Authorization: Bearer $GITHUB_TOKEN" -o gw.AppImage "${{ inputs.appimage_url }}"
+        else
+          curl -sfL --retry 3 -o gw.AppImage "${{ inputs.appimage_url }}"
+        fi
+        chmod +x gw.AppImage
+        ./gw.AppImage --appimage-extract > /dev/null
+        test -x squashfs-root/AppRun
+        echo "网关二进制已就绪: $(du -h gw.AppImage | cut -f1)"
+
+    - name: 生成最小配置(密钥只写 ${ENV} 占位符)
+      shell: bash
+      run: |
+        set -euo pipefail
+        # 目标模型:留空 = 不改写,请求模型名原样透传给上游。
+        target_model="${{ inputs.upstream_model }}"
+        if [ -n "$target_model" ]; then
+          models_json="[\"$target_model\"]"
+        else
+          models_json='[]'
+        fi
+        # 网关密钥:留空 = 不配(serve 端 effective_api_keys 为空 → 不校验)。
+        # 写成 JSON 字符串字面量,配置文件里是 ${LINX_GATEWAY_KEY} 占位符,
+        # 网关加载配置时展开(密钥明文只在环境变量,不落盘)。
+        if [ -n "${{ inputs.gateway_key }}" ]; then
+          key_json='"${LINX_GATEWAY_KEY}"'
+        else
+          key_json='""'
+        fi
+        # 模型名带引号等特殊字符时走 JSON 转义,避免生成坏配置。
+        models_json=$(node -e '
+          const m = process.argv[1] || "";
+          console.log(JSON.stringify(m ? [m] : []));
+        ' "$target_model")
+        # 带引号的 heredoc 不做插值(${ENV} 占位符原样落盘,网关加载配置时
+        # 展开);动态值用 sed 替换占位符注入。
+        cat > gw-config.json <<'EOF'
+        {
+          "server": {
+            "host": "127.0.0.1",
+            "port": __PORT__,
+            "local_keys": [{"name": "ci", "key": __KEY_JSON__, "enabled": true}],
+            "publish_models": {"providers": true, "routes": false}
+          },
+          "logging": {"file_enabled": false},
+          "upstreams": [{
+            "name": "__UPSTREAM__",
+            "enabled": true,
+            "protocol": "__PROTOCOL__",
+            "base_url": "__BASE_URL__",
+            "api_key": "${LINX_UPSTREAM_API_KEY}",
+            "models": __MODELS__
+          }],
+          "routes": [{
+            "name": "默认转发",
+            "match": {},
+            "targets": [{
+              "upstream": "__UPSTREAM__",
+              "models": __MODELS__
+            }]
+          }]
+        }
+        EOF
+        # 带引号的 heredoc 不做插值,用 sed 逐个替换占位符(值都来自
+        # workflow inputs,不来自环境变量,没有 $ 注入风险)。
+        sed -i \
+          -e "s|__PORT__|${{ inputs.gateway_port }}|" \
+          -e "s|__KEY_JSON__|$key_json|" \
+          -e "s|__UPSTREAM__|${{ inputs.upstream_name }}|" \
+          -e "s|__PROTOCOL__|${{ inputs.upstream_protocol }}|" \
+          -e "s|__BASE_URL__|${{ inputs.upstream_base_url }}|" \
+          -e "s|__MODELS__|$models_json|" \
+          gw-config.json
+        node -e "JSON.parse(require('fs').readFileSync('gw-config.json','utf8')); console.log('gw-config.json 语法 OK')"
+        echo "---- 生成的配置(不含密钥) ----"
+        cat gw-config.json
+
+    - name: 后台启动网关并探活
+      id: gw
+      shell: bash
+      env:
+        LINX_GATEWAY_KEY: ${{ inputs.gateway_key }}
+        LINX_UPSTREAM_API_KEY: ${{ inputs.upstream_api_key }}
+        LINX_AGENT_CONFIG: ${{ github.workspace }}/gw-config.json
+      run: |
+        set -euo pipefail
+        nohup squashfs-root/AppRun serve > gw.log 2>&1 &
+        echo "gateway_pid=$!" >> "$GITHUB_OUTPUT"
+        # 探活:最多等 30 秒(进程崩了立即失败,不白等)。
+        ok=0
+        gw_pid=$!
+        for i in $(seq 1 30); do
+          if ! kill -0 "$gw_pid" 2>/dev/null; then
+            echo "网关进程已退出,gw.log:"
+            cat gw.log || true
+            exit 1
+          fi
+          if curl -sf "http://127.0.0.1:${{ inputs.gateway_port }}/health" > gw-health.json; then
+            ok=1
+            break
+          fi
+          sleep 1
+        done
+        if [ "$ok" != "1" ]; then
+          echo "网关 30 秒内未就绪,gw.log:"
+          cat gw.log || true
+          exit 1
+        fi
+        echo "网关已就绪:"
+        cat gw-health.json
+        echo "---- 模型清单 ----"
+        curl -s "http://127.0.0.1:${{ inputs.gateway_port }}/v1/models" || true
+        echo "base_url=http://127.0.0.1:${{ inputs.gateway_port }}" >> "$GITHUB_OUTPUT"
+        echo "models_url=http://127.0.0.1:${{ inputs.gateway_port }}/v1/models" >> "$GITHUB_OUTPUT"

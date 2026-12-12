@@ -1,0 +1,192 @@
+# 方案 B:自研轻量 Action(不依赖 claude-code-action)
+#
+# @linx 评论 → 自己的脚本把仓库上下文(diff / issue / 评论)打包成一条
+# Anthropic 协议请求 → 发给本 job 里启动的 Linx Agent 网关 → 网关翻译协议
+# 发给第三方上游 → 把回答贴回 issue/PR 评论。
+#
+# 与方案 A(linx-review.yml)的差异:
+# - 不用官方 Action,行为完全可控:想怎么拼 prompt、发什么上下文、要不要
+#   允许改文件,都自己写;方案 A 功能全(Claude Code 全套工具),这个轻。
+# - 单轮问答:不带工具调用,只回答/评审,不写仓库(要写文件请用方案 A)。
+# - 同样三种触发:手工 workflow_dispatch(填 prompt)/ @linx 评论 / 指派。
+#
+# 需要的 Secrets 与方案 A 相同:
+#   LINX_UPSTREAM_BASE_URL / LINX_UPSTREAM_API_KEY / LINX_GATEWAY_KEY
+#   LINX_UPSTREAM_MODEL(可选)
+#   LINX_ASSIGNEE(可选,指派触发账号)
+
+name: Linx Ask
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: '问题或指令(单轮问答,不改文件)'
+        required: true
+        default: '用一段话概括这个仓库是做什么的。'
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+  issues:
+    types: [assigned]
+
+concurrency:
+  group: linx-ask-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      prompt: ${{ steps.filter.outputs.prompt }}
+    steps:
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          COMMENT: ${{ github.event.comment.body || '' }}
+          ASSIGNEE: ${{ github.event.assignee.login || '' }}
+          BOT_ASSIGNEE: ${{ vars.LINX_ASSIGNEE || 'linx-bot' }}
+          DISPATCH_PROMPT: ${{ github.event.inputs.prompt || '' }}
+        run: |
+          go=false
+          prompt=""
+          case "$EVENT" in
+            workflow_dispatch)
+              go=true
+              prompt="$DISPATCH_PROMPT"
+              ;;
+            issue_comment|pull_request_review_comment)
+              # 去掉 @linx 触发词,剩下的是真正的问题。
+              if printf '%s' "$COMMENT" | grep -qi '@linx'; then
+                go=true
+                prompt=$(printf '%s' "$COMMENT" | sed 's/@linx//Ig')
+              fi
+              ;;
+            issues)
+              if [ "$ASSIGNEE" = "$BOT_ASSIGNEE" ]; then
+                go=true
+                prompt='请阅读这个 issue,给出分析与建议(单轮回答,不修改文件)。'
+              fi
+              ;;
+          esac
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          { echo "prompt<<EOF"; printf '%s' "$prompt"; echo; echo "EOF"; } >> "$GITHUB_OUTPUT"
+
+  ask:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 启动 Linx Agent 网关
+        id: gw
+        uses: ./.github/actions/start-gateway
+        with:
+          upstream_name: third-party
+          upstream_protocol: openai
+          upstream_base_url: ${{ secrets.LINX_UPSTREAM_BASE_URL }}
+          upstream_api_key: ${{ secrets.LINX_UPSTREAM_API_KEY }}
+          upstream_model: ${{ secrets.LINX_UPSTREAM_MODEL }}
+          gateway_key: ${{ secrets.LINX_GATEWAY_KEY }}
+
+      - name: 组装上下文并请求网关(Anthropic 协议)
+        id: ask
+        env:
+          GW_URL: ${{ steps.gw.outputs.base_url }}
+          GW_KEY: ${{ secrets.LINX_GATEWAY_KEY }}
+          MODEL: ${{ secrets.LINX_UPSTREAM_MODEL || 'claude-sonnet-5-5' }}
+          USER_PROMPT: ${{ needs.gate.outputs.prompt }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_TITLE: ${{ github.event.issue.title || '' }}
+          ISSUE_BODY: ${{ github.event.issue.body || '' }}
+          PR_TITLE: ${{ github.event.pull_request.title || '' }}
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          # 上下文:issue/PR 标题正文 + 最近提交(截断防爆 prompt)。
+          # 多行拼接用 printf,避免 YAML 块里的缩进被带进字符串。
+          context=""
+          if [ -n "$ISSUE_TITLE$ISSUE_BODY" ]; then
+            context=$(printf '## Issue: %s\n\n%s' "$ISSUE_TITLE" "$ISSUE_BODY")
+          elif [ -n "$PR_TITLE$PR_BODY" ]; then
+            context=$(printf '## PR: %s\n\n%s' "$PR_TITLE" "$PR_BODY")
+          fi
+          if [ -n "$ISSUE_NUMBER" ]; then
+            comments=$(gh api "repos/$GH_REPO/issues/$ISSUE_NUMBER/comments" \
+              --jq '.[-5:][] | "**\(.user.login)**: \(.body)"' 2>/dev/null | head -c 4000 || true)
+            [ -n "$comments" ] && context=$(printf '%s\n\n## 评论\n%s' "$context" "$comments")
+          fi
+          recent=$(git log --oneline -10 | head -c 1000)
+          [ -n "$recent" ] && context=$(printf '%s\n\n## 最近提交\n%s' "$context" "$recent")
+
+          # Anthropic 协议请求体(node 拼 JSON,天然转义)。
+          CONTEXT="$context" USER_PROMPT="$USER_PROMPT" node -e '
+            const fs = require("fs");
+            const context = process.env.CONTEXT || "";
+            const userPrompt = process.env.USER_PROMPT || "";
+            const content = context
+              ? `仓库上下文:\n${context}\n\n问题/指令:\n${userPrompt}`
+              : userPrompt;
+            fs.writeFileSync("req.json", JSON.stringify({
+              model: process.env.MODEL,
+              max_tokens: 4096,
+              messages: [{ role: "user", content }],
+            }));
+            console.log("请求体字节数:", fs.statSync("req.json").size);
+          '
+
+          # 发网关(Anthropic 协议端点);鉴权用网关本机密钥。
+          http_code=$(curl -sS -o resp.json -w '%{http_code}' \
+            -X POST "$GW_URL/v1/messages" \
+            -H "content-type: application/json" \
+            -H "x-api-key: $GW_KEY" \
+            -H "anthropic-version: 2023-06-01" \
+            --data-binary @req.json) || {
+            echo "网关请求失败"; cat gw.log 2>/dev/null || true; exit 1; }
+          if [ "$http_code" != "200" ]; then
+            echo "网关返回 $http_code:"; cat resp.json; exit 1
+          fi
+
+          # 提取回答文本块拼成 Markdown。
+          node -e '
+            const fs = require("fs");
+            const resp = JSON.parse(fs.readFileSync("resp.json", "utf8"));
+            const text = (resp.content || [])
+              .filter(b => b.type === "text")
+              .map(b => b.text)
+              .join("\n")
+              .trim() || "(空回答)";
+            fs.writeFileSync("answer.md", text);
+          '
+          echo "---- 回答预览 ----"
+          head -c 800 answer.md
+
+      - name: 回贴到 issue/PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ISSUE_NUMBER" ]; then
+            gh issue comment "$ISSUE_NUMBER" --body-file answer.md
+          else
+            # 手工触发没有 issue 可贴,直接看上一步日志输出。
+            echo "(手工触发,回答见上一步日志)"
+            cat answer.md
+          fi

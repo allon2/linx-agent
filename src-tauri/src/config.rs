@@ -1053,6 +1053,15 @@ impl Config {
     /// 把配置里的 `${VAR}` 展开成环境变量值。
     pub fn expand_env(&mut self) {
         self.server.proxy = self.server.proxy.as_ref().map(|p| expand_env_str(p));
+        // 本机密钥也支持 ${ENV} 插值:CI 场景(GitHub Actions 里跑 serve)把
+        // 网关鉴权密钥放 repo Secrets,配置文件里写 ${LINX_GATEWAY_KEY},
+        // 密钥明文只存在于环境变量,不落配置文件。
+        for lk in &mut self.server.local_keys {
+            lk.key = expand_env_str(&lk.key);
+        }
+        for k in &mut self.server.api_keys {
+            *k = expand_env_str(k);
+        }
         for u in &mut self.upstreams {
             u.api_key = expand_env_str(&u.api_key);
             u.proxy = u.proxy.as_ref().map(|p| expand_env_str(p));
@@ -1472,6 +1481,26 @@ mod tests {
         assert_eq!(expand_env_str("Bearer ${AGENT_TEST_KEY}"), "Bearer secret");
         assert_eq!(expand_env_str("no vars"), "no vars");
         assert_eq!(expand_env_str("${AGENT_TEST_MISSING}"), "");
+    }
+
+    /// server.local_keys / api_keys 里的 ${ENV} 加载时展开(CI 把网关鉴权密钥
+    /// 放环境变量,配置文件只写占位符,明文不落盘)。
+    #[test]
+    fn expands_local_keys_env() {
+        std::env::set_var("AGENT_TEST_GATEWAY_KEY", "gw-secret-123");
+        let raw = r#"{
+            "server": {
+                "local_keys": [{"name": "ci", "key": "${AGENT_TEST_GATEWAY_KEY}", "enabled": true}],
+                "api_keys": ["${AGENT_TEST_GATEWAY_KEY}"]
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(raw).expect("应能解析");
+        let mut cfg = cfg;
+        cfg.expand_env();
+        assert_eq!(cfg.server.local_keys[0].key, "gw-secret-123");
+        assert_eq!(cfg.server.api_keys[0], "gw-secret-123");
+        let keys = cfg.server.effective_api_keys();
+        assert!(keys.contains(&"gw-secret-123".to_string()));
     }
 
     /// 默认启动方式是「仅托盘」(不弹窗口)。

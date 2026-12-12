@@ -1,0 +1,135 @@
+# 方案 A:claude-code-action + 本仓库自己的网关
+#
+# 在 issue/PR 里用 Claude 审代码/修 bug/回答问题,模型请求走 Linx Agent
+# 网关转发到第三方上游(如 DeepSeek / 硅基流动 / OpenRouter 等任意 OpenAI
+# 兼容端点)。网关就在本 job 里启动(composite action),全程 127.0.0.1,
+# 无公网暴露。
+#
+# 三种触发方式(按需用,互不干扰):
+# 1. 手工触发:Actions 页 → Linx Review → Run workflow → 填 prompt(不走关键词)
+# 2. 评论触发:issue/PR 评论里包含 @linx + 指令
+# 3. 指派触发:把 issue 指派给 LINX_ASSIGNEE 配的账号(默认 linx-bot)
+#
+# 需要在仓库 Settings → Secrets and variables → Actions 配置:
+#   LINX_UPSTREAM_BASE_URL  第三方上游根地址(如 https://api.deepseek.com)
+#   LINX_UPSTREAM_API_KEY   第三方上游密钥
+#   LINX_GATEWAY_KEY        网关鉴权密钥(自定一个随机串;claude-code-action
+#                           会把它作为 ANTHROPIC_AUTH_TOKEN 发给网关)
+# 可选 Secrets/变量:
+#   LINX_UPSTREAM_MODEL     第三方模型名(如 deepseek-chat;不配则请求什么模型
+#                           名就透传什么,需要上游认 claude-* 名字时不配)
+#   LINX_ASSIGNEE           指派触发的机器人账号名(不配则关闭指派触发)
+
+name: Linx Review
+
+on:
+  # 1. 手工触发:Actions 页点 Run workflow,填一段指令直接跑(不需要关键词)。
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: '给 Claude 的指令(在本仓库上下文里执行)'
+        required: true
+        default: '检查最近一次提交的代码质量,指出问题,不要改动文件。'
+  # 2. 评论触发:issue / PR 评论里带 @linx。
+  issue_comment:
+    types: [created]
+  # PR 评审评论与 review 正文也支持。
+  pull_request_review_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  # 3. 指派触发:把 issue 指派给机器人账号即触发(不需要关键词)。
+  issues:
+    types: [assigned]
+
+# 同一 issue/PR 并发评论只跑最新一轮。
+concurrency:
+  group: linx-review-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  # 过滤:手工触发直通;评论要含 @linx;指派要指给机器人账号。
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      go: ${{ steps.filter.outputs.go }}
+      prompt: ${{ steps.filter.outputs.prompt }}
+    steps:
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          COMMENT: ${{ github.event.comment.body || github.event.review.body || '' }}
+          ASSIGNEE: ${{ github.event.assignee.login || '' }}
+          BOT_ASSIGNEE: ${{ vars.LINX_ASSIGNEE || 'linx-bot' }}
+          DISPATCH_PROMPT: ${{ github.event.inputs.prompt || '' }}
+        run: |
+          go=false
+          prompt=""
+          case "$EVENT" in
+            workflow_dispatch)
+              go=true
+              prompt="$DISPATCH_PROMPT"
+              ;;
+            issue_comment|pull_request_review_comment|pull_request_review)
+              if printf '%s' "$COMMENT" | grep -qi '@linx'; then
+                go=true
+                prompt="$COMMENT"
+              fi
+              ;;
+            issues)
+              if [ "$ASSIGNEE" = "$BOT_ASSIGNEE" ]; then
+                go=true
+                prompt='请查看这个 issue,分析问题并给出解决方案;若能直接修复,请直接修。'
+              fi
+              ;;
+          esac
+          echo "go=$go" >> "$GITHUB_OUTPUT"
+          { echo "prompt<<EOF"; printf '%s' "$prompt"; echo; echo "EOF"; } >> "$GITHUB_OUTPUT"
+          echo "gate: go=$go, prompt 长度=${#prompt}"
+
+  linx:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # 在本 job 里启动 Linx Agent 网关:上游 = 第三方 API,请求全程 127.0.0.1。
+      - name: 启动 Linx Agent 网关
+        id: gw
+        uses: ./.github/actions/start-gateway
+        with:
+          upstream_name: third-party
+          upstream_protocol: openai
+          upstream_base_url: ${{ secrets.LINX_UPSTREAM_BASE_URL }}
+          upstream_api_key: ${{ secrets.LINX_UPSTREAM_API_KEY }}
+          upstream_model: ${{ secrets.LINX_UPSTREAM_MODEL }}
+          gateway_key: ${{ secrets.LINX_GATEWAY_KEY }}
+
+      - uses: anthropics/claude-code-action@v1
+        env:
+          # workflow_dispatch 手工触发时没有 issue 上下文,允许直接执行 prompt。
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.LINX_GATEWAY_KEY }}
+        with:
+          # 模型请求全部走本 job 里的网关 → 网关翻译后发第三方上游。
+          anthropic_base_url: ${{ steps.gw.outputs.base_url }}
+          anthropic_api_key: ${{ secrets.LINX_GATEWAY_KEY }}
+          # 模型名:配置了 LINX_UPSTREAM_MODEL 用它(网关不改写),否则用
+          # claude-sonnet-5-5(网关路由里的默认转发目标会透传/改写)。
+          anthropic_model: ${{ secrets.LINX_UPSTREAM_MODEL || 'claude-sonnet-5-5' }}
+          anthropic_small_fast_model: ${{ secrets.LINX_UPSTREAM_MODEL || 'claude-sonnet-5-5' }}
+          # 手工触发不走关键词;评论触发由 gate 过滤过了,这里直接放行。
+          trigger_phrase: ''
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # 手工触发的 prompt 优先;评论触发的 prompt 就是评论本身(带 @linx,
+          # claude-code-action 会读完整对话上下文)。
+          direct_prompt: ${{ github.event_name == 'workflow_dispatch' && needs.gate.outputs.prompt || '' }}

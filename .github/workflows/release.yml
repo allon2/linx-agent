@@ -301,6 +301,15 @@ jobs:
           ts=$(ls dist | grep -oE '0\.0\.[0-9]{14}' | sed 's/^0\.0\.//' | sort | tail -1)
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
 
+      # 固定名产物:linx-agent-latest-linux-amd64.AppImage(每次 --clobber 覆盖)。
+      # 供 `.github/actions/start-gateway` composite action 与其他 workflow 用
+      # `releases/latest/download/<固定名>` 引用——带版本号的文件名没法写进固定链接。
+      - name: 准备固定名产物
+        run: |
+          src=$(ls dist/linx-agent-0.0.*-linux-amd64.AppImage | head -1)
+          cp "$src" dist/linx-agent-latest-linux-amd64.AppImage
+          ls -l dist/linx-agent-latest*
+
       - name: 生成 Release 说明(功能介绍 + 最近修改)
         env:
           TAG: v0.0.${{ steps.ver.outputs.ts }}
@@ -354,6 +363,7 @@ jobs:
           - macOS (Intel): `*-macos-x64.dmg`
           - Linux (amd64): `*-linux-amd64.AppImage` / `*-linux-amd64.deb`
           - Linux (arm64): `*-linux-arm64.AppImage` / `*-linux-arm64.deb`
+          - CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用,如在 GitHub Actions 里启动网关)
 
           macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
           Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
