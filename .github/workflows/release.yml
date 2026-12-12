@@ -217,19 +217,21 @@ jobs:
           npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
 
+      # linux-arm64 不用 bundler 打 AppImage:bundler 要跑 ARM 版 linuxdeploy 及其
+      # 插件,qemu-user 模拟下 linuxdeploy-plugin-appimage --plugin-api-version 直接
+      # abort(qemu: uncaught target signal 6),qemu 8.2 无解。改为:--bundles deb
+      # (纯 dpkg-deb,不需要模拟)出 deb 后,手工组装 AppImage——解 deb 成 AppDir、
+      # 放 AppRun-aarch64、系统 x86 的 mksquashfs 压层、拼 ARM runtime,全程零 ARM
+      # 二进制执行。
       - name: 打版(linux,出 AppImage + deb;arm64 为交叉编译)
         if: runner.os == 'Linux'
         run: |
           ts=$(date +%Y%m%d%H%M%S)
           if [ -n "$TRIPLE" ]; then
-            # 交叉打 AppImage 要跑 ARM 版 linuxdeploy;tauri-bundler 已传
-            # APPIMAGE_EXTRACT_AND_RUN=1,但插件/AppRun 链条仍可能依赖 binfmt——
-            # 显式注册一遍(qemu-binfmt-conf.sh),失败不阻断(自解压模式可能已够)。
-            # --verbose 让 bundler 放出 linuxdeploy 的 stderr,失败能看到真因。
-            sudo qemu-binfmt-conf.sh --qemu-suffix "-static" 2>/dev/null || true
-            ls /proc/sys/fs/binfmt_misc/ 2>/dev/null || echo "(binfmt_misc 不可用,依赖自解压模式)"
-            npx tauri build --verbose --bundles appimage,deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
+            npx tauri build --bundles deb --target "$TRIPLE" --config "{\"version\":\"0.0.$ts\"}"
             node scripts/postbuild.mjs "src-tauri/target/$TRIPLE/release/linx-agent"
+            sudo apt-get install -y squashfs-tools
+            bash scripts/build-appimage-cross.sh "$TRIPLE" "$ts"
           else
             npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
             node scripts/postbuild.mjs
