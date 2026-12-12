@@ -1,20 +1,25 @@
 # 多平台打版 + 发布 Release
 #
-# 用法:Actions 页面选「Release」→ Run workflow(手动触发)。
-# 三平台(Windows/macOS/Linux)矩阵编译,构建成功后自动创建 GitHub Release
-# 并上传产物:
-#   - Windows: linx-agent-0.0.<编译时间>.exe   (规范更新包名,内置自更新器可直接扫描)
-#   - macOS:   linx-agent-0.0.<ts>-macos-arm64.dmg (未签名,首次打开右键→打开)
-#   - Linux:   linx-agent-0.0.<ts>-linux-x64.AppImage / .deb
+# 用法:推 build-* 标签,或在 Actions 页面选「Release」→ Run workflow(手动触发)。
+# 5 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物:
+#   - windows-amd64:  linx-agent-0.0.<编译时间>.exe            (规范更新包名,无平台后缀——
+#                      内置自更新器按 `linx-agent-0.0.<纯数字>.exe` 扫描,不能改名)
+#   - windows-arm64:  linx-agent-0.0.<ts>-windows-arm64.exe    (x64 runner 交叉编译,免安装)
+#   - macos-arm64:    linx-agent-0.0.<ts>-macos-arm64.dmg      (Apple Silicon)
+#   - macos-x64:      linx-agent-0.0.<ts>-macos-x64.dmg        (Intel,交叉编译)
+#   - linux-x64:      linx-agent-0.0.<ts>-linux-x64.AppImage / .deb
 #
 # 版本号沿用项目约定 0.0.<编译时间 yyyymmddhhmmss 编译机本地时间>(build.rs 注入)。
-# 注意两点:
+# 注意三点:
 # 1. 时区:云端 runner 默认 UTC,而 UTC 时间戳比同刻北京时间小 8 小时,自更新器按
 #    数字比新旧会把 CI 包判成旧版。Windows 用 tzutil 设中国时区(GetTimeZoneInformation
 #    不认 TZ 环境变量),Linux/macOS 用 TZ=Asia/Shanghai(build.rs 的 localtime_r 认它)。
 # 2. 时间戳新鲜度:rust-cache 命中时 build.rs 可能不重跑 → 时间戳停在旧值。构建前
 #    touch build.rs 强制其重跑,保证每次打版版本号都新。
-# Release 标签取三平台编译时间戳的最大值: v0.0.<ts>。
+# 3. 交叉编译:GitHub 无 Windows ARM 机器,windows-arm64 在 x64 runner 上交叉编译
+#    (aarch64-pc-windows-msvc);macos-x64 在 Apple Silicon runner 上交叉编译
+#    (x86_64-apple-darwin)。交叉目标都走 --no-bundle 或 dmg(WiX 不支持 ARM 打 MSI)。
+# Release 标签取各平台编译时间戳的最大值: v0.0.<ts>。
 
 name: Release
 
@@ -23,6 +28,11 @@ on:
   push:
     tags:
       - 'build-*'
+
+# 新一轮触发时取消上一轮还在跑的(省 runner 分钟数)。
+concurrency:
+  group: release
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -35,16 +45,32 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            platform: windows-x64
+            platform: windows-amd64
+            triple: ''
+            suffix: ''
+          - os: windows-latest
+            platform: windows-arm64
+            triple: aarch64-pc-windows-msvc
+            suffix: -windows-arm64
           - os: macos-latest
             platform: macos-arm64
+            triple: ''
+            suffix: -macos-arm64
+          - os: macos-latest
+            platform: macos-x64
+            triple: x86_64-apple-darwin
+            suffix: -macos-x64
           - os: ubuntu-latest
             platform: linux-x64
+            triple: ''
+            suffix: -linux-x64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:
       # Linux/macOS:版本号按北京时间(build.rs 的 localtime_r 遵循 TZ)。
       TZ: Asia/Shanghai
+      TRIPLE: ${{ matrix.triple }}
+      SUFFIX: ${{ matrix.suffix }}
     steps:
       - uses: actions/checkout@v4
 
@@ -53,10 +79,14 @@ jobs:
           node-version: 20
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.triple }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          # 同 OS 多 job(如 windows-amd64/arm64)默认共用缓存键会互相踩,按平台区分。
+          key: ${{ matrix.platform }}
 
       - name: 时区设为北京时间(Windows)
         if: runner.os == 'Windows'
@@ -79,39 +109,55 @@ jobs:
       - name: cargo test(打版前先过测试)
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: 打版(Windows,免安装 exe,不出安装器)
-        if: runner.os == 'Windows'
+      # 产物目录:交叉编译在 target/<triple>/release,原生在 target/release。
+      - name: 打版(windows-amd64,免安装 exe,不出安装器)
+        if: matrix.platform == 'windows-amd64'
         run: |
           npx tauri build --no-bundle
           node scripts/postbuild.mjs
 
-      - name: 打版(macOS,出 .app + .dmg)
-        if: runner.os == 'macOS'
+      - name: 打版(windows-arm64,x64 交叉编译,免安装 exe)
+        if: matrix.platform == 'windows-arm64'
+        run: |
+          npx tauri build --no-bundle --target aarch64-pc-windows-msvc
+          node scripts/postbuild.mjs src-tauri/target/aarch64-pc-windows-msvc/release/linx-agent.exe
+
+      - name: 打版(macos-arm64,出 .app + .dmg)
+        if: matrix.platform == 'macos-arm64'
         run: |
           ts=$(date +%Y%m%d%H%M%S)
           npx tauri build --bundles app,dmg --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs
 
-      - name: 打版(Linux,出 AppImage + deb)
+      - name: 打版(macos-x64,交叉编译出 .app + .dmg)
+        if: matrix.platform == 'macos-x64'
+        run: |
+          ts=$(date +%Y%m%d%H%M%S)
+          npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"0.0.$ts\"}"
+          node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
+
+      - name: 打版(linux-x64,出 AppImage + deb)
         if: runner.os == 'Linux'
         run: |
           ts=$(date +%Y%m%d%H%M%S)
           npx tauri build --bundles appimage,deb --config "{\"version\":\"0.0.$ts\"}"
           node scripts/postbuild.mjs
 
-      - name: 收集产物(取最新带版本号文件重命名为发布名)
+      # ts 取自 postbuild 生成的带版本号副本(源 = exe 里的 agent-build-ts 标记)。
+      - name: 收集产物
         shell: bash
         run: |
           mkdir -p dist
+          if [ -n "$TRIPLE" ]; then td="src-tauri/target/$TRIPLE/release"; else td="src-tauri/target/release"; fi
+          ts=$(ls -t "$td" | grep -E '^linx-agent-0\.0\.[0-9]+(\.exe)?$' | head -1 | grep -oE '0\.0\.[0-9]+' | sed 's/^0\.0\.//')
+          echo "平台 $RUNNER_OS / $TRIPLE → ts=$ts"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            cp "$(ls -t src-tauri/target/release/linx-agent-0.0.*.exe | head -1)" dist/
+            cp "$td/linx-agent-0.0.$ts.exe" "dist/linx-agent-0.0.$ts$SUFFIX.exe"
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            ts=$(ls -t src-tauri/target/release | grep -E '^linx-agent-0\.0\.[0-9]+$' | head -1 | grep -oE '[0-9]+$')
-            cp src-tauri/target/release/bundle/dmg/*.dmg "dist/linx-agent-0.0.$ts-macos-arm64.dmg"
+            cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-0.0.$ts$SUFFIX.dmg"
           else
-            ts=$(ls -t src-tauri/target/release | grep -E '^linx-agent-0\.0\.[0-9]+$' | head -1 | grep -oE '[0-9]+$')
-            cp src-tauri/target/release/bundle/appimage/*.AppImage "dist/linx-agent-0.0.$ts-linux-x64.AppImage"
-            cp src-tauri/target/release/bundle/deb/*.deb "dist/linx-agent-0.0.$ts-linux-x64.deb"
+            cp "$td/bundle/appimage/"*.AppImage "dist/linx-agent-0.0.$ts$SUFFIX.AppImage"
+            cp "$td/bundle/deb/"*.deb "dist/linx-agent-0.0.$ts$SUFFIX.deb"
           fi
           ls -l dist
 
@@ -148,10 +194,13 @@ jobs:
           cat > notes.md <<EOF
           Linx Agent $TAG(CI 多平台构建)
 
-          - Windows: linx-agent-0.0.*.exe(免安装,内置自更新器可直接扫描使用)
-          - macOS(Apple Silicon): *-macos-arm64.dmg(未签名:首次打开右键→「打开」,或执行 xattr -cr 应用路径)
+          - windows-amd64: linx-agent-0.0.*.exe(免安装,无平台后缀 = 内置自更新器的规范更新包名)
+          - windows-arm64: *-windows-arm64.exe(免安装,x64 交叉编译)
+          - macOS (Apple Silicon): *-macos-arm64.dmg
+          - macOS (Intel): *-macos-x64.dmg
           - Linux: *-linux-x64.AppImage / *-linux-x64.deb
 
+          macOS 未签名:首次打开右键→「打开」,或执行 xattr -cr 应用路径。
           构建自 commit $SHA
           EOF
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "Linx Agent $TAG" --notes-file notes.md
