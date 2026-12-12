@@ -152,7 +152,7 @@ fn local_utc_offset_secs(_unix_secs: u64) -> i64 {
             tm_gmtoff: 0,
             tm_zone: std::ptr::null(),
         };
-        let t = unix_secs as i64;
+        let t = _unix_secs as i64;
         unsafe {
             if !localtime_r(&t, &mut tm).is_null() {
                 tm.tm_gmtoff
