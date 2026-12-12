@@ -71,6 +71,43 @@ Besides setting environment variables by hand, you can use `linx-agent client ap
 
 Client authentication: if local keys are configured, send any single valid key in `Authorization: Bearer` or `x-api-key`.
 
+## AI bot on GitHub Actions (Plan A / Plan B)
+
+Let an AI review code, fix bugs, and answer questions right in GitHub issues/PRs — the gateway itself runs inside the workflow job (`linx-agent serve` headless), and model requests stay on `127.0.0.1` throughout: **no public exposure, no self-hosted runner needed**:
+
+```
+@linx in an issue/PR (or manual trigger)
+   → gateway starts inside the workflow job (serve mode)
+      → requests to 127.0.0.1:8787
+         → gateway translates the protocol → third-party upstream API
+```
+
+| | Plan A (`linx-review.yml`) | Plan B (`linx-ask.yml`) |
+|---|---|---|
+| Implementation | Official **claude-code-action** + gateway | Lightweight in-house script + gateway |
+| Capability | **Full Claude Code**: reads/writes files, runs commands, auto-fixes bugs and commits | **Single-turn Q&A**: reads issue/PR/commit context only, never modifies files |
+| Good for | "fix this bug", "review this PR", "refactor this module" | "what causes this error", "summarize this issue" |
+
+**Triggers** (identical for both plans, no conflicts):
+
+1. **Manual**: Actions page → pick the workflow → Run workflow → fill in the prompt — **no keyword needed**;
+2. **Comment**: include `@linx` in an issue/PR comment (e.g. "`@linx why is this test failing`");
+3. **Assignment**: assign the issue to the bot account (`LINX_ASSIGNEE`, default `linx-bot`) — no keyword needed either.
+
+**Setup** (repo Settings → Secrets and variables → Actions):
+
+| Type | Name | Description |
+|---|---|---|
+| Secret | `LINX_UPSTREAM_BASE_URL` | Third-party upstream base URL (e.g. `https://api.deepseek.com`) |
+| Secret | `LINX_UPSTREAM_API_KEY` | Third-party upstream API key |
+| Secret | `LINX_GATEWAY_KEY` | Gateway auth key (any random string) |
+| Variable | `LINX_UPSTREAM_MODEL` (optional) | Upstream model name; when set, every request is rewritten to it |
+| Variable | `LINX_ASSIGNEE` (optional) | Account name for the assignment trigger |
+
+Key safety: the gateway config file contains only `${ENV}` placeholders, expanded from environment variables at load time (supported for `local_keys`/`api_keys` and upstream `api_key`) — plaintext keys never touch disk. The workflow uses the in-repo `.github/actions/start-gateway` composite action to start the gateway (downloads the fixed-name release asset `linx-agent-latest-linux-amd64.AppImage` → FUSE-free extraction → generates config → polls `/health`). The third-party upstream must be reachable from GitHub runners over the public internet; for intranet-only APIs use a self-hosted runner.
+
+Full guide (typical usage, behavior details, FAQ, troubleshooting): [.github/workflows/README.md](.github/workflows/README.md).
+
 ## Configuration file
 
 ```jsonc

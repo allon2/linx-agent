@@ -71,6 +71,43 @@ linx-agent --help / --version
 
 客户端鉴权:配置了本机密钥时,在 `Authorization: Bearer` 或 `x-api-key` 里带上任意一条有效密钥。
 
+## GitHub Actions 里当 AI 机器人(方案 A / 方案 B)
+
+在 GitHub 的 issue / PR 里让 AI 审代码、修 bug、回答问题——网关直接跑在 workflow 的 job 里(`linx-agent serve` 无头模式),模型请求全程 `127.0.0.1`,**无需公网暴露、无需自托管 runner**:
+
+```
+issue/PR 里 @linx(或手工触发)
+   → workflow job 内启动网关(serve 模式)
+      → 发请求到 127.0.0.1:8787
+         → 网关翻译协议 → 第三方上游 API
+```
+
+| | 方案 A(`linx-review.yml`) | 方案 B(`linx-ask.yml`) |
+|---|---|---|
+| 实现 | 官方 **claude-code-action** + 网关 | 自研轻量脚本 + 网关 |
+| 能力 | **完整 Claude Code**:读写文件、跑命令、自动修 bug 并提交 | **单轮问答**:只读 issue/PR/提交上下文,不改文件 |
+| 适合 | 「修一下这个 bug」「审这个 PR」「重构这个模块」 | 「这个报错什么原因」「概括这个 issue」 |
+
+**共同触发方式**(两方案一致,互不冲突):
+
+1. **手工触发**:Actions 页 → 选 workflow → Run workflow → 填 prompt——**不需要任何关键词**;
+2. **评论触发**:issue/PR 评论里包含 `@linx`(如「`@linx 这个测试为什么挂了`」);
+3. **指派触发**:把 issue 指派给机器人账号(`LINX_ASSIGNEE`,默认 `linx-bot`)——也不需要关键词。
+
+**配置**(仓库 Settings → Secrets and variables → Actions):
+
+| 类型 | 名 | 说明 |
+|---|---|---|
+| Secret | `LINX_UPSTREAM_BASE_URL` | 第三方上游根地址(如 `https://api.deepseek.com`) |
+| Secret | `LINX_UPSTREAM_API_KEY` | 第三方上游密钥 |
+| Secret | `LINX_GATEWAY_KEY` | 网关鉴权密钥(自定随机串) |
+| Variable | `LINX_UPSTREAM_MODEL`(可选) | 上游模型名;配了则所有请求改写成它 |
+| Variable | `LINX_ASSIGNEE`(可选) | 指派触发的账号名 |
+
+密钥安全:网关配置文件里密钥只写 `${ENV}` 占位符,加载时从环境变量展开(`local_keys`/`api_keys`/上游 `api_key` 均支持),明文不落盘。workflow 引用仓库内 `.github/actions/start-gateway` 复合 action 启动网关(下载 Release 固定名产物 `linx-agent-latest-linux-amd64.AppImage` → 免 FUSE 解压 → 生成配置 → 探活 `/health`)。第三方上游必须能从 GitHub runner 公网访问;内网 API 请改用自托管 runner。
+
+完整使用指南(典型用法、行为细节、常见问题、排错)见 [.github/workflows/README.md](.github/workflows/README.md)。
+
 ## 配置文件
 
 ```jsonc
