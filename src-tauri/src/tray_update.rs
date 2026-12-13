@@ -29,15 +29,28 @@ pub fn download_and_restart(app: &AppHandle) {
 }
 
 /// 读更新设置(下载 URL / 额外扫描目录 / 自动检查周期秒数);状态未就绪返回 None。
+///
+/// URL 回退与 GUI 命令(update_url)一致:配置为空/空白时用内置默认 GitHub
+/// Releases 地址——托盘「检查更新」报「已是最新」却放过线上新版,就是这里
+/// 原样返回 None、check_for_update 只扫了本地目录造成的。
 pub fn read_update_settings(app: &AppHandle) -> Option<(Option<String>, Option<String>, u64)> {
     use tauri::Manager;
     let state: tauri::State<crate::AppState> = app.state();
     let cfg = state.gateway.config.lock().ok()?;
-    Some((
-        cfg.update.url.clone(),
-        cfg.update.local_dir.clone(),
-        cfg.update.check_interval_secs(),
-    ))
+    let url = cfg
+        .update
+        .url
+        .clone()
+        .map(|u| {
+            let t = u.trim().to_string();
+            if t.is_empty() {
+                crate::default_update_url().to_string()
+            } else {
+                t
+            }
+        })
+        .or_else(|| Some(crate::default_update_url().to_string()));
+    Some((url, cfg.update.local_dir.clone(), cfg.update.check_interval_secs()))
 }
 
 /// Windows 消息框(托盘场景提示用;非 Windows 打日志)。

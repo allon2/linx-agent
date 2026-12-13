@@ -1213,7 +1213,8 @@ fn update_url(state: &tauri::State<'_, AppState>) -> Option<String> {
 }
 
 /// 内置默认更新来源:GitHub Releases 页面(用户可在配置里覆盖)。
-fn default_update_url() -> &'static str {
+/// 托盘路径(tray_update::read_update_settings)与 GUI 命令共用同一回退。
+pub(crate) fn default_update_url() -> &'static str {
     "https://github.com/allon2/linx-agent/releases"
 }
 

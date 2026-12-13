@@ -8,6 +8,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [0.0.20261213114745] - 2026-12-13
+
+### EN
+
+#### Fixed
+- **Tray "Check Update" now honors the built-in GitHub URL**: the tray's update-settings reader returned the raw config value, so with an empty update URL (the default) it only scanned local directories and reported "already the latest" even when a newer release existed online. It now falls back to the built-in GitHub Releases URL exactly like the GUI commands, so all tray paths (manual check, silent periodic check, restart-to-update) query GitHub.
+
+---
+
+## 中文
+
+### [0.0.20261213114745] - 2026-12-13
+
+#### 修复
+- **托盘「检查更新」补上内置 GitHub 地址回退**：托盘的更新设置读取原样返回配置值——更新 URL 留空（默认）时只扫了本地目录，线上有新版本也报「已是最新版本」。现在与 GUI 命令一致回退内置 GitHub Releases 地址，托盘三条路径（手动检查/静默周期检查/重启更新版本）都会查线上。
+
+---
+
 ## [0.0.20261213112957] - 2026-12-13
 
 ### EN
