@@ -80,7 +80,7 @@ test('全选仅勾选过滤后可见行：过滤掉的行不被勾选', async ({
   await modal.locator('.model-toolbar button:has-text("全选")').click();
   for (const row of await visibleRows.all()) {
     await expect(row.locator('td').nth(3).locator('input')).toBeChecked(); // valid 列
-    await expect(row.locator('td').nth(8).locator('input')).toBeChecked(); // selected 列
+    await expect(row.locator('td').nth(10).locator('input')).toBeChecked(); // selected 列
   }
   // 清空过滤后，hidden-c 仍未被勾选（全选只碰可见行）。
   await filter.fill('');
@@ -97,7 +97,7 @@ test('有效与选中双列同源：勾选有效则选中也勾，取消则两�
   const modal = await openUpstreamEdit(page, { models: ['m1'] });
   const row = modal.locator('.model-table tbody tr.model-row').first();
   const validCb = row.locator('td').nth(3).locator('input');
-  const selCb = row.locator('td').nth(8).locator('input');
+  const selCb = row.locator('td').nth(10).locator('input');
   // 默认都选中。
   await expect(validCb).toBeChecked();
   await expect(selCb).toBeChecked();

@@ -23,6 +23,7 @@ mod tray;
 mod tray_update;
 mod translate;
 mod updater;
+mod usage;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -532,7 +533,8 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             get_version, restart_app,
             check_update, apply_update, check_downloaded, apply_downloaded,
             test_models, test_models_image,
-            get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs
+            get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
+            get_usage_stats
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -801,6 +803,12 @@ fn get_sensitive_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_jso
         Some(list) => Ok(list.clone()),
         None => Ok(Vec::new()),
     }
+}
+
+/// 获取用量统计(按天/密钥/模型聚合,含成本)。
+#[tauri::command]
+fn get_usage_stats(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    Ok(state.gateway.usage.stats())
 }
 
 /// 删除指定索引的敏感信息记录。

@@ -73,6 +73,9 @@ export const tauriInitScript = (mock = {}) => {
             if (cmd === 'gateway_effective_models') return [];
             if (cmd === 'list_wifi_networks') return [];
             if (cmd === 'current_wifi_ssid') return null;
+            if (cmd === 'get_usage_stats') {
+              return { total: { name: '', requests: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, body_bytes: 0, duration_ms: 0, cost_usd: 0, priced: 0 }, by_day: [], by_key: [], by_model: [] };
+            }
             return null;
           },
         },

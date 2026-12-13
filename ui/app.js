@@ -764,7 +764,7 @@ function buildModelsPicker(u) {
   const wrap = el("div", "models-picker");
   const metaOf = (m) => {
     const map = u.model_meta || (u.model_meta = {});
-    return map[m] || (map[m] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false });
+    return map[m] || (map[m] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false, input_price: null, output_price: null });
   };
 
   // 表头排序状态。
@@ -774,14 +774,16 @@ function buildModelsPicker(u) {
   const table = el("table", "model-table");
   const thead = el("thead");
   const htr = el("tr");
-  const cols = ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_image", "label_model_multimodal", "label_model_compact"];
-  const colFields = ["name", "alias", "ctx", "valid", "free", "image", "multimodal", "compact"];
+  const cols = ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_in_price", "label_model_out_price", "label_model_image", "label_model_multimodal", "label_model_compact"];
+  const colFields = ["name", "alias", "ctx", "valid", "free", "in_price", "out_price", "image", "multimodal", "compact"];
   const colLabels = {
     name: t("label_model_name"),
     alias: t("label_model_alias"),
     ctx: t("label_model_ctx"),
     valid: t("label_model_valid"),
     free: t("label_model_free"),
+    in_price: t("label_model_in_price"),
+    out_price: t("label_model_out_price"),
     image: t("label_model_image"),
     multimodal: t("label_model_multimodal"),
     compact: t("label_model_compact"),
@@ -832,7 +834,7 @@ function buildModelsPicker(u) {
     if (!list.length) {
       const tr = el("tr");
       const td = el("td", "hint", t("models_none_selected"));
-      td.colSpan = 10;
+      td.colSpan = 12;
       tr.append(td);
       tbody.append(tr);
       return;
@@ -850,6 +852,8 @@ function buildModelsPicker(u) {
           case "ctx": va = ma.context_window || 0; vb = mb.context_window || 0; break;
           case "valid": va = ma.valid === false ? 0 : 1; vb = mb.valid === false ? 0 : 1; break;
           case "free": va = ma.free ? 1 : 0; vb = mb.free ? 1 : 0; break;
+          case "in_price": va = ma.input_price || 0; vb = mb.input_price || 0; break;
+          case "out_price": va = ma.output_price || 0; vb = mb.output_price || 0; break;
           case "image": va = ma.image ? 1 : 0; vb = mb.image ? 1 : 0; break;
           case "multimodal": va = ma.multimodal ? 1 : 0; vb = mb.multimodal ? 1 : 0; break;
           case "compact": va = ma.compact ? 1 : 0; vb = mb.compact ? 1 : 0; break;
@@ -920,6 +924,25 @@ function buildModelsPicker(u) {
       });
       freeTd.append(freeCb);
       tr.append(freeTd);
+      // 输入/输出单价(每百万 token,美元)。留空 = 未自定义,走内置价表或未计价。
+      const mkPriceCell = (field, hintKey) => {
+        const td = el("td");
+        const inp = el("input", "cell-input");
+        inp.type = "number";
+        inp.step = "any";
+        inp.min = "0";
+        inp.value = meta[field] ?? "";
+        inp.placeholder = t(hintKey);
+        inp.title = t("models_price_hint");
+        inp.addEventListener("change", () => {
+          const v = Number(inp.value);
+          meta[field] = v > 0 ? v : null;
+        });
+        td.append(inp);
+        tr.append(td);
+      };
+      mkPriceCell("input_price", "models_in_price_placeholder");
+      mkPriceCell("output_price", "models_out_price_placeholder");
       // 是否支持图片(多模态视觉输入)。
       const imgTd = el("td", "cell-center");
       const imgCb = el("input");
@@ -3902,6 +3925,10 @@ async function refreshLogs() {
     renderHourlyUsage(logs);
     // 日志列表头(流转图下方)的左侧标题。
     document.getElementById("logsListTitle").textContent = t("logs_list_title");
+    // 用量统计面板(独立数据源:后端聚合,不走请求日志)。放在 early return
+    // 之前:空日志/全被过滤时下面直接 return,不走到列表渲染,统计面板就
+    // 永远不更新。它异步渲染改变列表上方高度,但此时锚定恢复已执行完,不影响。
+    loadUsageStats();
     if (!logs.length) {
       list.append(el("div", "hint", t("log_empty")));
       return;
@@ -3973,7 +4000,13 @@ async function refreshLogs() {
       const sc2 = scrollAncestorOf(list);
       const at = rows.length - 1 - anchor.fromEnd;
       if (at >= 0 && sc2) {
-        sc2.scrollTop = rows[at].getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.vp;
+        // 相对调整:当前 scrollTop +(锚行现在的视口偏移 − 期望偏移)。
+        // 恒等于恢复到锚定时刻的位置(行当前偏移里的 scrollTop 与外层
+        // 相加时抵消),清空塌陷把 scrollTop 钳小过也一样成立。绝对赋值
+        // 只在 scrollTop 恰好被钳到 0 时碰巧正确——上方内容变高后(如
+        // 用量统计面板)清空不再钳到 0,绝对赋值会把位置写成 0,表现
+        // 为"刷新弹回顶部"。
+        sc2.scrollTop += rows[at].getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.vp;
       }
     }
   } catch (e) {
@@ -4001,6 +4034,97 @@ function logTimeSecs(t) {
   }
   const d = Date.parse(s);
   return Number.isFinite(d) ? Math.floor(d / 1000) : null;
+}
+
+// ---- 用量统计(按天 / 密钥 / 模型聚合,含成本)----
+// 数据来自后端 UsageStore(内存环 + 落盘),与请求日志相互独立。
+
+// token 数格式化:大数用 k/M 缩写,避免表格列爆宽。
+function fmtTokens(n) {
+  const v = Number(n) || 0;
+  if (v >= 1e9) return (v / 1e9).toFixed(2) + "G";
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + "M";
+  if (v >= 1e4) return (v / 1e3).toFixed(1) + "k";
+  return String(v);
+}
+
+// 耗时格式化:ms → 830ms / 1.2s / 2m05s。
+function fmtDuration(ms) {
+  const v = Number(ms) || 0;
+  if (v >= 60000) {
+    const m = Math.floor(v / 60000);
+    const s = Math.round((v % 60000) / 1000);
+    return `${m}m${String(s).padStart(2, "0")}s`;
+  }
+  if (v >= 1000) return (v / 1000).toFixed(1) + "s";
+  return v + "ms";
+}
+
+// 成本格式化:精确到 4 位小数(小成本请求 0.00003 也看得到),$0 显示 $0。
+function fmtCost(v) {
+  const n = Number(v) || 0;
+  if (n === 0) return "$0";
+  return "$" + (n >= 1 ? n.toFixed(2) : n.toFixed(n >= 0.01 ? 4 : 6));
+}
+
+// 一张聚合表:名称 + 请求/错误/输入/输出/缓存读/缓存写/耗时/成本。
+function renderUsageTable(tableId, rows, nameHeader) {
+  const table = document.getElementById(tableId);
+  if (!table) return;
+  table.innerHTML = "";
+  if (!rows.length) {
+    const tr = el("tr");
+    const td = el("td", "hint", t("usage_none"));
+    td.colSpan = 9;
+    tr.append(td);
+    table.append(tr);
+    return;
+  }
+  const thead = el("thead");
+  const htr = el("tr");
+  [nameHeader, "usage_col_requests", "usage_col_errors", "usage_col_input", "usage_col_output", "usage_col_cache_read", "usage_col_cache_write", "usage_col_duration", "usage_col_cost"].forEach((k) =>
+    htr.append(el("th", null, t(k)))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const tr = el("tr");
+    tr.append(el("td", null, r.name || "-"));
+    tr.append(el("td", null, String(r.requests ?? 0)));
+    const errTd = el("td", null, String(r.errors ?? 0));
+    if ((r.errors ?? 0) > 0) errTd.className = "status-err";
+    tr.append(errTd);
+    tr.append(el("td", null, fmtTokens(r.input_tokens)));
+    tr.append(el("td", null, fmtTokens(r.output_tokens)));
+    tr.append(el("td", null, fmtTokens(r.cache_read_tokens)));
+    tr.append(el("td", null, fmtTokens(r.cache_write_tokens)));
+    tr.append(el("td", null, fmtDuration(r.duration_ms)));
+    // 成本列:有计价才显示金额;存在无计价请求时提示部分未计价。
+    const costTd = el("td", null, r.priced === r.requests ? fmtCost(r.cost_usd) : `${fmtCost(r.cost_usd)} *`);
+    if (r.priced !== r.requests) costTd.title = t("usage_uncosted");
+    tr.append(costTd);
+    tbody.append(tr);
+  }
+  table.append(tbody);
+}
+
+async function loadUsageStats() {
+  try {
+    const stats = await invoke("get_usage_stats");
+    const hint = document.getElementById("usageHint");
+    const total = (stats && stats.total) || {};
+    if (hint) {
+      hint.textContent = `${total.requests ?? 0} ${t("usage_requests_suffix")}`;
+    }
+    renderUsageTable("usageByDay", (stats && stats.by_day) || [], "usage_col_day");
+    renderUsageTable("usageByKey", (stats && stats.by_key) || [], "usage_col_key");
+    renderUsageTable("usageByModel", (stats && stats.by_model) || [], "usage_col_model");
+  } catch (e) {
+    // 统计拉取失败不打扰主流程,只在提示行显示。
+    const hint = document.getElementById("usageHint");
+    if (hint) hint.textContent = String(e);
+  }
 }
 
 // 每小时用量柱状图:按日志时间分桶到「小时」,显示当天 00:00 起各小时请求数。
@@ -4197,7 +4321,10 @@ function onLangChanged() {
     renderSettings();
   }
   applyTheme();
-  if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+  if (document.querySelector(".side-item.active")?.dataset.tab === "logs") {
+    refreshLogs();
+    loadUsageStats();
+  }
 }
 
 // ---- 侧边栏显隐 ----
@@ -4368,7 +4495,7 @@ function main() {
   });
 
   loadAll();
-  // 日志页签定时刷新。
+  // 日志页签定时刷新(含用量统计)。
   logTimer = setInterval(() => {
     if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
   }, 3000);

@@ -21,6 +21,7 @@ use crate::stream::{
     normal_to_responses_response, translate_stream_frames, Renderer,
 };
 use crate::translate;
+use crate::usage::{UsageRecord, UsageStore};
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
@@ -51,6 +52,8 @@ pub struct GatewayState {
     pub logs_cleared: std::sync::atomic::AtomicBool,
     /// 被安全分类器拦截的敏感信息记录(GUI 展示用)。
     pub sensitive_logs: Mutex<Option<Vec<Value>>>,
+    /// 用量记账(路线图 1.3):内存环形 + JSON Lines 落盘。CLI 也记。
+    pub usage: UsageStore,
     /// 上游 HTTP 客户端缓存,按 (proxy, timeout) 复用。
     ///
     /// reqwest::Client 自带连接池——每次请求重建 client 会把 TLS 会话一起丢掉,
@@ -71,6 +74,7 @@ impl GatewayState {
     /// `minimal = true` 时为 CLI 最小内存模式。
     pub fn new_with_mode(config: Config, config_path: std::path::PathBuf, minimal: bool) -> Arc<Self> {
         let cap = if minimal { 0 } else { config.logging.keep_lines };
+        let usage_days = usage_retention_days(config.logging.retention_days);
         // 文件日志:CLI 与 GUI 都写,按天切分,默认保留 10 天。
         let file_logger = if config.logging.file_enabled {
             let dir = config
@@ -94,6 +98,7 @@ impl GatewayState {
             last_reload: Mutex::new(None),
             logs_cleared: std::sync::atomic::AtomicBool::new(false),
             sensitive_logs: Mutex::new(if minimal { None } else { Some(Vec::new()) }),
+            usage: UsageStore::new(Some(crate::usage::default_usage_dir()), usage_days),
             http_clients: Mutex::new(HashMap::new()),
         })
     }
@@ -204,6 +209,34 @@ impl GatewayState {
             }
         }
     }
+
+    /// 记一条用量(路线图 1.3):算好成本再入库;记账失败不影响转发。
+    fn record_usage(&self, mut rec: UsageRecord) {
+        // 成本按上游真实模型的单价算(元数据键 = 上游模型名);
+        // 显式配置优先,free → 0,否则内置默认价表,查不到 → None(未计价)。
+        let meta_price = {
+            let cfg = self.config.lock().ok();
+            cfg.and_then(|c| {
+                c.upstream(&rec.upstream)
+                    .and_then(|u| u.model_meta.get(&rec.upstream_model))
+                    .and_then(|m| m.resolve_price(&rec.upstream_model))
+            })
+        };
+        rec.cost_usd = UsageRecord::compute_cost(
+            &rec.upstream_model,
+            meta_price,
+            rec.input_tokens,
+            rec.output_tokens,
+            rec.cache_read_tokens,
+            rec.cache_write_tokens,
+        );
+        self.usage.record(rec);
+    }
+}
+
+/// 用量文件保留天数:跟随日志保留期(同源配置,最小 1 天)。
+fn usage_retention_days(log_retention: u32) -> u32 {
+    log_retention.max(1)
 }
 
 /// 记录一条请求日志。
@@ -235,10 +268,11 @@ pub async fn handle_entry(
         );
     };
 
-    // 鉴权。
-    if let Err(resp) = check_auth(&state, &headers) {
-        return resp;
-    }
+    // 鉴权(命中的本机密钥名带下去,用量记账归因)。
+    let key_name = match check_auth(&state, &headers) {
+        Ok(name) => name.unwrap_or_default(),
+        Err(resp) => return resp,
+    };
 
     let body_str = String::from_utf8_lossy(&body).to_string();
     let body_json: Value = match serde_json::from_str(&body_str) {
@@ -323,6 +357,7 @@ pub async fn handle_entry(
 
     // 依次尝试各目标:当前目标失败(5xx/429/网络错误)时自动切到下一个。
     let total = targets.len();
+    let started = std::time::Instant::now();
     for (idx, (upstream, upstream_model, _route_name)) in targets.iter().enumerate() {
         let last = idx + 1 == total;
 
@@ -339,8 +374,8 @@ pub async fn handle_entry(
             }
         }
 
-        // 协议相同 → 透传;不同 → 翻译。
-        let resp = if upstream.protocol == client_protocol {
+        // 协议相同 → 透传;不同 → 翻译。返回 (响应, 上游用量)。
+        let (resp, upstream_usage) = if upstream.protocol == client_protocol {
             passthrough(
                 &state, upstream, upstream_model, client_protocol, &body_json, &headers,
             )
@@ -368,6 +403,24 @@ pub async fn handle_entry(
             );
             continue;
         }
+        // 用量记账(路线图 1.3):只记最终返回的目标;上游 4xx/5xx 也记
+        // (status 带上,tokens 为 0)——失败请求同样有配额记录价值。
+        state.record_usage(UsageRecord {
+            time: now_unix(),
+            key_name: key_name.clone(),
+            client: client_protocol.as_str().to_string(),
+            model: model.clone(),
+            upstream: upstream.name.clone(),
+            upstream_model: upstream_model.clone(),
+            status: resp.status().as_u16(),
+            input_tokens: upstream_usage.input_tokens,
+            output_tokens: upstream_usage.output_tokens,
+            cache_read_tokens: upstream_usage.cache_read_input_tokens,
+            cache_write_tokens: upstream_usage.cache_write_input_tokens,
+            body_bytes: body.len() as u64,
+            duration_ms: started.elapsed().as_millis() as u64,
+            cost_usd: None,
+        });
         return resp;
     }
     // 理论上不会走到这里(最后一个目标一定返回)。
@@ -983,8 +1036,9 @@ fn human_confirm_response(client: Protocol, risk: &str, stream: bool) -> Respons
     }
 }
 
-/// 校验客户端密钥。
-fn check_auth(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
+/// 校验客户端密钥。`Ok(Some(名))` = 命中的本机密钥名(用量记账归因用;
+/// 旧 `api_keys` 数组里的记 "api"),`Ok(None)` = 未启用鉴权(密钥全空)。
+fn check_auth(state: &GatewayState, headers: &HeaderMap) -> Result<Option<String>, Response> {
     let keys = {
         let cfg = state.config.lock().ok();
         match cfg {
@@ -993,7 +1047,7 @@ fn check_auth(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response>
         }
     };
     if keys.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let provided = headers
         .get("authorization")
@@ -1001,7 +1055,7 @@ fn check_auth(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response>
         .and_then(|s| s.strip_prefix("Bearer "))
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
     match provided {
-        Some(k) if keys.iter().any(|valid| valid == k) => Ok(()),
+        Some(k) if keys.iter().any(|valid| valid == k) => Ok(Some(local_key_name(state, k))),
         _ => Err(json_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -1010,11 +1064,25 @@ fn check_auth(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response>
     }
 }
 
+/// 命中的密钥对应的本机密钥名(记账归因):local_keys 里按 key 查 name;
+/// 命中的是旧 `api_keys` 数组里的裸密钥(不在 local_keys 里)记 "api"。
+fn local_key_name(state: &GatewayState, hit: &str) -> String {
+    let cfg = state.config.lock().ok();
+    cfg.and_then(|c| {
+        c.server
+            .local_keys
+            .iter()
+            .find(|lk| lk.enabled && lk.key == hit)
+            .map(|lk| lk.name.clone())
+    })
+    .unwrap_or_else(|| "api".to_string())
+}
+
 /// Gemini 入口鉴权:与 `check_auth` 相同的密钥集,额外认可
 /// `x-goog-api-key` 头(handle_gemini 已把 query `key=` 归一成该头)——
 /// agy 等 Gemini 客户端把 API key 放在 Gemini 风格的凭据位上,不该被要求
 /// 改用 Bearer;同时 Bearer/x-api-key 依旧有效,同一把本机密钥四协议通用。
-fn check_auth_gemini(state: &GatewayState, headers: &HeaderMap) -> Result<(), Response> {
+fn check_auth_gemini(state: &GatewayState, headers: &HeaderMap) -> Result<Option<String>, Response> {
     let keys = {
         let cfg = state.config.lock().ok();
         match cfg {
@@ -1023,7 +1091,7 @@ fn check_auth_gemini(state: &GatewayState, headers: &HeaderMap) -> Result<(), Re
         }
     };
     if keys.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let provided = headers
         .get("authorization")
@@ -1032,7 +1100,7 @@ fn check_auth_gemini(state: &GatewayState, headers: &HeaderMap) -> Result<(), Re
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .or_else(|| headers.get("x-goog-api-key").and_then(|v| v.to_str().ok()));
     match provided {
-        Some(k) if keys.iter().any(|valid| valid == k) => Ok(()),
+        Some(k) if keys.iter().any(|valid| valid == k) => Ok(Some(local_key_name(state, k))),
         _ => Err(json_error(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -1131,7 +1199,7 @@ async fn passthrough(
     protocol: Protocol,
     body: &Value,
     client_headers: &HeaderMap,
-) -> Response {
+) -> (Response, crate::protocol::Usage) {
     let mut body = body.clone();
     if !model.is_empty() {
         body["model"] = json!(model);
@@ -1158,7 +1226,7 @@ async fn passthrough(
     let (status, resp_headers, resp_bytes) =
         match state_http_request(state, upstream, protocol, &body, &url).await {
             Ok(x) => x,
-            Err(resp) => return resp,
+            Err(resp) => return (resp, Default::default()),
         };
 
     // 记日志(log_bodies 开启时附上输入/返回文本,供日志详情查看)。
@@ -1189,6 +1257,22 @@ async fn passthrough(
     }
     let _ = client_headers;
 
+    // usage 提取(记账):非流式解析 JSON;流式从 SSE 文本末尾的 usage 帧提。
+    let usage = if (200..300).contains(&status) {
+        if resp_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v.contains("text/event-stream"))
+        {
+            crate::usage::usage_from_sse(protocol, &String::from_utf8_lossy(&resp_bytes))
+        } else {
+            serde_json::from_slice::<Value>(&resp_bytes)
+                .map(|v| crate::usage::usage_from_response_json(protocol, &v))
+                .unwrap_or_default()
+        }
+    } else {
+        Default::default()
+    };
+
     let mut resp = Response::builder().status(StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY));
     if let Some(ct) = resp_headers
         .iter()
@@ -1196,9 +1280,10 @@ async fn passthrough(
     {
         resp = resp.header("content-type", ct.1.clone());
     }
-    resp.body(Body::from(resp_bytes)).unwrap_or_else(|_| {
+    let response = resp.body(Body::from(resp_bytes)).unwrap_or_else(|_| {
         json_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "构造响应失败")
-    })
+    });
+    (response, usage)
 }
 
 /// 该模型的「压缩」是否启用(元数据勾选)。
@@ -1288,14 +1373,14 @@ fn compact_nreq(
     compacted
 }
 
-/// 翻译:客户端协议 → 上游协议 → 客户端协议。
+/// 翻译:客户端协议 → 上游协议 → 客户端协议。返回 (响应, 上游用量)。
 async fn translate_and_forward(
     state: &GatewayState,
     upstream: &crate::config::Upstream,
     model: &str,
     client_protocol: Protocol,
     body: &Value,
-) -> Response {
+) -> (Response, crate::protocol::Usage) {
     // 1. 入站归一化。
     let parsed = match client_protocol {
         Protocol::Anthropic => translate::anthropic_to_normal(body),
@@ -1306,7 +1391,10 @@ async fn translate_and_forward(
     let mut nreq = match parsed {
         Ok(r) => r,
         Err(e) => {
-            return json_error(StatusCode::BAD_REQUEST, "invalid_request_error", &e);
+            return (
+                json_error(StatusCode::BAD_REQUEST, "invalid_request_error", &e),
+                Default::default(),
+            );
         }
     };
     nreq.model = model.to_string();
@@ -1362,7 +1450,7 @@ async fn translate_and_forward(
         state_http_request(state, upstream, upstream.protocol, &upstream_body, &url).await;
     let (status, resp_headers, resp_bytes) = match result {
         Ok(x) => x,
-        Err(resp) => return resp,
+        Err(resp) => return (resp, Default::default()),
     };
 
     {
@@ -1433,15 +1521,24 @@ async fn translate_and_forward(
         }
         let error_type = upstream.error_type.clone();
         return (
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            [("content-type", "application/json")],
-            wrap_upstream_error(client_protocol, error_type.as_deref(), &text),
-        )
-            .into_response();
+            (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                [("content-type", "application/json")],
+                wrap_upstream_error(client_protocol, error_type.as_deref(), &text),
+            )
+                .into_response(),
+            Default::default(),
+        );
     }
 
     // 3. 流式。
     if want_stream {
+        // usage 提取(记账):1.1 起 OpenAI 兼容上游流末尾必带 usage chunk;
+        // Anthropic/Responses/Gemini 流事件自带 usage。
+        let usage = crate::usage::usage_from_sse(
+            upstream.protocol,
+            &String::from_utf8_lossy(&resp_bytes),
+        );
         // log_bodies 开启时,从 SSE 文本里解析模型返回文本补一条日志。
         if log_bodies_enabled(state) {
             let output = sse_output_text(upstream.protocol, &String::from_utf8_lossy(&resp_bytes));
@@ -1459,7 +1556,7 @@ async fn translate_and_forward(
                 );
             }
         }
-        return stream_translation_response(
+        let resp = stream_translation_response(
             upstream.protocol,
             client_protocol,
             model,
@@ -1467,19 +1564,32 @@ async fn translate_and_forward(
             resp_headers,
             nreq.tools.clone(),
         );
+        return (resp, usage);
     }
 
     // 4. 非流式翻译。
     let upstream_json: Value = match serde_json::from_slice(&resp_bytes) {
         Ok(v) => v,
         Err(e) => {
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                "api_error",
-                &format!("上游响应不是 JSON: {e}"),
-            )
+            return (
+                json_error(
+                    StatusCode::BAD_GATEWAY,
+                    "api_error",
+                    &format!("上游响应不是 JSON: {e}"),
+                ),
+                Default::default(),
+            );
         }
     };
+    // usage 提取(记账):翻译路径直接用归一化后的 usage(各协议提取器已覆盖
+    // 缓存读写四字段)。
+    let normalized = match upstream.protocol {
+        Protocol::Anthropic => translate::anthropic_response_to_normal(&upstream_json),
+        Protocol::Openai => translate::openai_response_to_normal(&upstream_json),
+        Protocol::Responses => translate::responses_response_to_normal(&upstream_json),
+        Protocol::Gemini => translate::gemini_response_to_normal(&upstream_json, model),
+    };
+    let usage = normalized.usage.clone();
     // log_bodies 开启时把模型返回文本补一条日志(详情里与请求对上)。
     if log_bodies_enabled(state) {
         let output = response_output_text(upstream.protocol, &upstream_json);
@@ -1497,12 +1607,6 @@ async fn translate_and_forward(
             );
         }
     }
-    let normalized = match upstream.protocol {
-        Protocol::Anthropic => translate::anthropic_response_to_normal(&upstream_json),
-        Protocol::Openai => translate::openai_response_to_normal(&upstream_json),
-        Protocol::Responses => translate::responses_response_to_normal(&upstream_json),
-        Protocol::Gemini => translate::gemini_response_to_normal(&upstream_json, model),
-    };
     // 出站工具参数类型修复:弱模型把整型参数发成字符串(got string, want integer),
     // 在渲染回客户端协议前按工具 schema 修回正确类型。
     let mut normalized = normalized;
@@ -1513,7 +1617,7 @@ async fn translate_and_forward(
         Protocol::Responses => normal_to_responses_response(&normalized),
         Protocol::Gemini => normal_to_gemini_response(&normalized),
     };
-    axum::Json(out).into_response()
+    (axum::Json(out).into_response(), usage)
 }
 
 /// 流式翻译:上游 SSE → 归一化事件 → 客户端 SSE。
@@ -2867,9 +2971,11 @@ async fn handle_gemini(
     // 鉴权与其它协议入口一致(密钥全空 = 不校验);
     // Gemini 风格的 x-goog-api-key(query key= 或该头)与
     // x-api-key / Authorization: Bearer 都认可,本机密钥任一匹配即可。
-    if let Err(resp) = check_auth_gemini(&state, &headers) {
-        return resp;
-    }
+    let key_name = match check_auth_gemini(&state, &headers) {
+        Ok(name) => name.unwrap_or_default(),
+        Err(resp) => return resp,
+    };
+    let started = std::time::Instant::now();
 
     let body_str = String::from_utf8_lossy(&body).to_string();
     let mut body_json: Value = match serde_json::from_str(&body_str) {
@@ -2957,6 +3063,43 @@ async fn handle_gemini(
                         }
                         log_request(&state, entry);
                     }
+                    // 用量记账(成功响应才提取 tokens;流式响应体是 SSE 文本)。
+                    let usage = if (200..300).contains(&status) {
+                        let text = String::from_utf8_lossy(&bytes);
+                        let resp_usage = if resp_headers.iter().any(|(k, v)| {
+                            k.eq_ignore_ascii_case("content-type") && v.contains("text/event-stream")
+                        }) {
+                            crate::usage::usage_from_sse(Protocol::Gemini, &text)
+                        } else {
+                            serde_json::from_str::<Value>(&text)
+                                .map(|v| crate::usage::usage_from_response_json(Protocol::Gemini, &v))
+                                .unwrap_or_default()
+                        };
+                        crate::protocol::Usage {
+                            input_tokens: resp_usage.input_tokens,
+                            output_tokens: resp_usage.output_tokens,
+                            cache_read_input_tokens: resp_usage.cache_read_input_tokens,
+                            cache_write_input_tokens: resp_usage.cache_write_input_tokens,
+                        }
+                    } else {
+                        Default::default()
+                    };
+                    state.record_usage(UsageRecord {
+                        time: now_unix(),
+                        key_name: key_name.clone(),
+                        client: "gemini".into(),
+                        model: model.clone(),
+                        upstream: upstream.name.clone(),
+                        upstream_model: upstream_model.clone(),
+                        status,
+                        input_tokens: usage.input_tokens,
+                        output_tokens: usage.output_tokens,
+                        cache_read_tokens: usage.cache_read_input_tokens,
+                        cache_write_tokens: usage.cache_write_input_tokens,
+                        body_bytes: bytes.len() as u64,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        cost_usd: None,
+                    });
                     let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
                     // 失败且还有备选 → 切下一个目标。
                     if !last && retryable_status(code) {
@@ -2973,6 +3116,23 @@ async fn handle_gemini(
                     return b.body(Body::from(bytes)).unwrap();
                 }
                 Err(resp) => {
+                    // 上游连接失败也记账(tokens 0,status 0 = 无响应)。
+                    state.record_usage(UsageRecord {
+                        time: now_unix(),
+                        key_name: key_name.clone(),
+                        client: "gemini".into(),
+                        model: model.clone(),
+                        upstream: upstream.name.clone(),
+                        upstream_model: upstream_model.clone(),
+                        status: 0,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        cache_read_tokens: 0,
+                        cache_write_tokens: 0,
+                        body_bytes: 0,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                        cost_usd: None,
+                    });
                     if !last {
                         continue;
                     }
@@ -2980,10 +3140,26 @@ async fn handle_gemini(
                 }
             }
         } else {
-            let resp = translate_and_forward(
+            let (resp, upstream_usage) = translate_and_forward(
                 &state, upstream, upstream_model, Protocol::Gemini, &body_json,
             )
             .await;
+            state.record_usage(UsageRecord {
+                time: now_unix(),
+                key_name: key_name.clone(),
+                client: "gemini".into(),
+                model: model.clone(),
+                upstream: upstream.name.clone(),
+                upstream_model: upstream_model.clone(),
+                status: resp.status().as_u16(),
+                input_tokens: upstream_usage.input_tokens,
+                output_tokens: upstream_usage.output_tokens,
+                cache_read_tokens: upstream_usage.cache_read_input_tokens,
+                cache_write_tokens: upstream_usage.cache_write_input_tokens,
+                body_bytes: 0,
+                duration_ms: started.elapsed().as_millis() as u64,
+                cost_usd: None,
+            });
             if !last && retryable_status(resp.status()) {
                 continue;
             }

@@ -108,6 +108,25 @@
               <span class="hint" id="hourlyUsageHint"></span>
             </div>
             <div id="hourlyUsage" class="hourly-usage"></div>
+            <!-- 用量统计:按天 / 密钥 / 模型聚合(请求数、tokens、成本)。 -->
+            <div class="panel-head">
+              <h3 data-i18n="usage_title">用量统计</h3>
+              <span class="hint" id="usageHint"></span>
+            </div>
+            <div id="usageStats" class="usage-stats">
+              <div class="usage-group">
+                <h4 data-i18n="usage_by_day">按天</h4>
+                <table class="model-table usage-table" id="usageByDay"></table>
+              </div>
+              <div class="usage-group">
+                <h4 data-i18n="usage_by_key">按密钥</h4>
+                <table class="model-table usage-table" id="usageByKey"></table>
+              </div>
+              <div class="usage-group">
+                <h4 data-i18n="usage_by_model">按模型</h4>
+                <table class="model-table usage-table" id="usageByModel"></table>
+              </div>
+            </div>
             <!-- 日志列表头:筛选输入 + 清空按钮(流转图下方)。 -->
             <div class="panel-head logs-list-head">
               <span class="hint" id="logsListTitle"></span>

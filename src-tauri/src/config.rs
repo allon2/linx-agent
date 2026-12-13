@@ -314,6 +314,131 @@ pub struct ModelMeta {
     /// 是否启用上下文压缩:请求超过阈值时网关自动截断旧消息,
     /// 把早期对话摘要化,防止超出该模型的上下文窗口被上游 400。
     pub compact: bool,
+    /// 输入单价(每百万 token,美元)。留空用内置默认价表。
+    pub input_price: Option<f64>,
+    /// 输出单价(每百万 token,美元)。留空用内置默认价表。
+    pub output_price: Option<f64>,
+}
+
+impl ModelMeta {
+    /// 该模型的有效单价(每百万 token,美元):显式配置优先;免费模型记 (0, 0);
+    /// 都没有则回退内置默认价表([`builtin_price`])。`None` = 查不到价,
+    /// 记账时该条请求按「未计价」统计。
+    pub fn resolve_price(&self, model: &str) -> Option<(f64, f64)> {
+        if self.free {
+            return Some((0.0, 0.0));
+        }
+        if self.input_price.is_some() || self.output_price.is_some() {
+            return Some((
+                self.input_price.unwrap_or(0.0),
+                self.output_price.unwrap_or(0.0),
+            ));
+        }
+        builtin_price(model)
+    }
+}
+
+/// 内置模型单价表(每百万 token,美元):`(输入价, 输出价)`。
+///
+/// 按模型名包含匹配,**先专后泛**(`claude-opus-5-5` 必须排在 `claude-opus-5`
+/// 前面,否则被泛条目抢走);价格是各厂商官方第一方 API 公开价,会过时——
+/// 模型元数据里显式配置的价格永远优先,厂商调价后在这里改或直接在 GUI 填。
+pub fn builtin_price(model: &str) -> Option<(f64, f64)> {
+    let m = model.to_ascii_lowercase();
+    let has = |k: &str| m.contains(k);
+    // --- Anthropic ---
+    if has("claude-fable-5-2") || has("claude-mythos-5-2") {
+        return Some((8.0, 40.0));
+    }
+    if has("claude-fable-5-1") || has("claude-fable-5") {
+        return Some((10.0, 50.0));
+    }
+    if has("claude-opus-5-5") {
+        return Some((4.0, 20.0));
+    }
+    if has("claude-opus-5") || has("claude-opus-4-8") || has("claude-opus-4-7") || has("claude-opus-4-6") {
+        return Some((5.0, 25.0));
+    }
+    if has("claude-opus-4-1") || has("claude-opus-4") || has("claude-3-opus") {
+        return Some((15.0, 75.0));
+    }
+    if has("claude-sonnet-5-5") || has("claude-sonnet-5") {
+        return Some((2.0, 10.0));
+    }
+    if has("claude-sonnet-4-6")
+        || has("claude-sonnet-4-5")
+        || has("claude-3-7-sonnet")
+        || has("claude-3-5-sonnet")
+    {
+        return Some((3.0, 15.0));
+    }
+    if has("claude-haiku-5-5") {
+        return Some((0.10, 0.50));
+    }
+    if has("claude-haiku-4-5") {
+        return Some((1.0, 5.0));
+    }
+    if has("claude-3-5-haiku") {
+        return Some((0.80, 4.0));
+    }
+    if has("claude-3-haiku") {
+        return Some((0.25, 1.25));
+    }
+    // --- OpenAI ---
+    if has("gpt-5-nano") {
+        return Some((0.05, 0.40));
+    }
+    if has("gpt-5-mini") {
+        return Some((0.25, 2.0));
+    }
+    if has("gpt-5") {
+        return Some((1.25, 10.0));
+    }
+    if has("gpt-4.1-nano") {
+        return Some((0.10, 0.40));
+    }
+    if has("gpt-4.1-mini") {
+        return Some((0.40, 1.60));
+    }
+    if has("gpt-4.1") {
+        return Some((2.0, 8.0));
+    }
+    if has("gpt-4o-mini") {
+        return Some((0.15, 0.60));
+    }
+    if has("gpt-4o") {
+        return Some((2.5, 10.0));
+    }
+    if has("o4-mini") || has("o3-mini") {
+        return Some((1.10, 4.40));
+    }
+    if has("o3") || has("o1") {
+        return Some((2.0, 8.0));
+    }
+    if has("gpt-4-turbo") {
+        return Some((10.0, 30.0));
+    }
+    if has("gpt-4-") || has("gpt-4") {
+        return Some((30.0, 60.0));
+    }
+    if has("gpt-3.5") {
+        return Some((0.50, 1.50));
+    }
+    // --- Google Gemini ---
+    if has("gemini-2.5-flash-lite") || has("gemini-2.0-flash-lite") {
+        return Some((0.10, 0.40));
+    }
+    if has("gemini-2.5-flash") || has("gemini-2.0-flash") || has("gemini-1.5-flash") {
+        return Some((0.30, 2.50));
+    }
+    if has("gemini-2.5-pro") || has("gemini-2.0-pro") || has("gemini-1.5-pro") {
+        return Some((1.25, 10.0));
+    }
+    // --- DeepSeek ---
+    if has("deepseek") {
+        return Some((0.27, 1.10));
+    }
+    None
 }
 
 impl Default for ModelMeta {
@@ -326,6 +451,8 @@ impl Default for ModelMeta {
             image: false,
             multimodal: false,
             compact: false,
+            input_price: None,
+            output_price: None,
         }
     }
 }
@@ -1497,6 +1624,48 @@ mod tests {
         assert_eq!(expand_env_str("Bearer ${AGENT_TEST_KEY}"), "Bearer secret");
         assert_eq!(expand_env_str("no vars"), "no vars");
         assert_eq!(expand_env_str("${AGENT_TEST_MISSING}"), "");
+    }
+
+    /// 内置价表:专条目必须压过泛条目(claude-opus-5-5 排在 claude-opus-5 前),
+    /// 查不到价返回 None。
+    #[test]
+    fn builtin_price_specific_before_generic() {
+        assert_eq!(builtin_price("claude-opus-5-5"), Some((4.0, 20.0)));
+        assert_eq!(builtin_price("claude-opus-5"), Some((5.0, 25.0)));
+        assert_eq!(builtin_price("claude-sonnet-5-5"), Some((2.0, 10.0)));
+        assert_eq!(builtin_price("claude-haiku-5-5"), Some((0.10, 0.50)));
+        assert_eq!(builtin_price("gemini-2.5-flash"), Some((0.30, 2.50)));
+        assert_eq!(builtin_price("deepseek-chat"), Some((0.27, 1.10)));
+        assert_eq!(builtin_price("unknown-model-xyz"), None);
+        // 名字带日期后缀同样命中(网关转发的是上游真实模型名)。
+        assert_eq!(
+            builtin_price("claude-sonnet-5-5-20261201"),
+            Some((2.0, 10.0))
+        );
+    }
+
+    /// 单价解析:显式配置优先,免费模型记 (0, 0),无配置回退默认价表。
+    #[test]
+    fn meta_resolve_price_precedence() {
+        // 显式价格优先于内置表。
+        let m = ModelMeta {
+            input_price: Some(9.9),
+            ..Default::default()
+        };
+        assert_eq!(m.resolve_price("claude-opus-5-5"), Some((9.9, 0.0)));
+        // 免费模型:显式价格与内置表都不看。
+        let free = ModelMeta {
+            free: true,
+            input_price: Some(1.0),
+            output_price: Some(2.0),
+            ..Default::default()
+        };
+        assert_eq!(free.resolve_price("whatever"), Some((0.0, 0.0)));
+        // 未配置任何价格:回退内置表。
+        let bare = ModelMeta::default();
+        assert_eq!(bare.resolve_price("gpt-4o"), Some((2.5, 10.0)));
+        // 内置表也查不到:None(记账时按未计价统计)。
+        assert_eq!(bare.resolve_price("csii_network"), None);
     }
 
     /// server.local_keys / api_keys 里的 ${ENV} 加载时展开(CI 把网关鉴权密钥

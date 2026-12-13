@@ -1092,6 +1092,31 @@ tr.model-invalid td .cell-input {
   background: var(--panel, #f7f7f7);
 }
 
+/* 用量统计(按天/密钥/模型三张聚合表)。 */
+.usage-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.usage-group h4 {
+  margin: 2px 0 4px;
+  font-size: 13px;
+  color: var(--muted, #666);
+}
+
+.usage-table {
+  width: 100%;
+  font-size: 12px;
+}
+
+.usage-table td,
+.usage-table th {
+  padding: 3px 8px;
+  white-space: nowrap;
+}
+
 .hourly-col {
   flex: 1;
   display: flex;
