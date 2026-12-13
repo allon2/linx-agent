@@ -290,9 +290,13 @@ jobs:
           ts=$(echo "$ver" | grep -oE '[0-9]{14}' | head -1)
           echo "平台 $RUNNER_OS / $TRIPLE → $ver (ts=$ts)"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # 规范更新包(无平台后缀)= 原名;带平台后缀的变体(SUFFIX 非空)按
-            # <bin>-<mm>.<ts><suffix>.exe 约定重排(自更新器按平台后缀挑资产)。
-            cp "$td/$ver" "dist/$ver"
+            # 规范更新包(无平台后缀)只能由 windows-amd64 出:两个 Windows job
+            # 都发同名文件时 merge-multiple 合并互相覆盖(ARM64 曾覆盖 x64,
+            # x64 机器装上 spawn 报 os error 216)。带后缀的变体(SUFFIX 非空)
+            # 按 <bin>-<mm>.<ts><suffix>.exe 约定重排,自更新器按平台后缀挑资产。
+            if [ -z "$SUFFIX" ]; then
+              cp "$td/$ver" "dist/$ver"
+            fi
             if [ -n "$SUFFIX" ]; then cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"; fi
           elif [ "$RUNNER_OS" = "macOS" ]; then
             cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-$MM.$ts$SUFFIX.dmg"

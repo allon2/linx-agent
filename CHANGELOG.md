@@ -8,6 +8,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [0.0.20261213112957] - 2026-12-13
+
+### EN
+
+#### Fixed
+- **Wrong-architecture update packages are rejected** (os error 216 on "Update and Restart"): the CI release workflow let both Windows jobs publish an unsuffixed canonical package `linx-agent-<mm>.<ts>.exe`; `download-artifact` merge-multiple silently overwrote the x64 one with the ARM64 build, so an x64 machine downloaded it, replaced the entry exe and failed to spawn (`ERROR_EXE_MACHINE_TYPE_MISMATCH`). Now: only `windows-amd64` publishes the canonical package (the arm64 job publishes only its `-windows-arm64` variant); the updater validates the image header (PE / ELF / Mach-O) of candidate packages — local scans skip foreign-arch files, downloads are refused, and installation aborts as a last resort before any file is touched; GitHub asset picking prefers the explicit `-<platform>-<arch>` variant over the unsuffixed canonical package at the same timestamp; the entry exe is refreshed only after the new process has been spawned successfully, so a failed update can no longer leave a broken entry exe behind.
+
+---
+
+## 中文
+
+### [0.0.20261213112957] - 2026-12-13
+
+#### 修复
+- **拒收错误架构的更新包**（「更新并重启」报 os error 216）：CI 打版工作流允许两个 Windows job 都发布无后缀规范包 `linx-agent-<mm>.<ts>.exe`，`download-artifact` merge-multiple 合并时同名互相覆盖——ARM64 覆盖了 x64，x64 机器检查更新把它下载下来、刷掉入口 exe 后 spawn 失败（`ERROR_EXE_MACHINE_TYPE_MISMATCH`）。现在：只有 `windows-amd64` 发布规范包（arm64 job 只发带 `-windows-arm64` 后缀的变体）；更新器校验候选包映像头（PE / ELF / Mach-O）——本地扫描跳过异构文件、下载拒收、安装前兜底取消（任何文件被改动之前）；GitHub 资产挑选在相同编译时间下优先带 `-<平台>-<架构>` 后缀的显式变体；入口 exe 改为在新进程 spawn 成功后才刷新——更新失败不再留下坏掉的入口。
+
+---
+
 ## [0.0.20261212184250] - 2026-12-12
 
 ### EN

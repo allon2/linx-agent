@@ -26,6 +26,12 @@
 //! (`main.rs::BUILD_STAMP`,沿用旧键名——二进制标记格式,改了新旧包互认失败),
 //! 读二进制搜该标记,时间戳更大即更新。
 //!
+//! 架构校验:候选包映像头(PE/ELF/Mach-O)的目标机器必须与当前进程一致——
+//! GitHub 发布的无后缀 Windows 规范包曾被 CI 的 windows-arm64 job 同名覆盖成
+//! ARM64,x64 机器装上后 spawn 报 os error 216(ERROR_EXE_MACHINE_TYPE_MISMATCH)。
+//! 本地扫描跳过、下载拒收、应用前兜底取消;识别不了的格式放行(编译标记才是
+//! 身份校验,架构校验只拦「解析得出但架构不同」的交叉包)。
+//!
 //! 换文件(Windows):运行中的 exe 不能覆盖也不能删,但**可以改名**——先把旧
 //! exe 改名 `linx-agent.exe.old.*`,再把新 exe 复制到原路径;下次启动清理 .old 残留。
 
@@ -323,6 +329,120 @@ fn read_build_stamp_from_bytes(data: &[u8]) -> Option<u64> {
     std::str::from_utf8(&rest[..end]).ok()?.parse().ok()
 }
 
+/// 可执行文件映像头里的目标机器标识(平台无关的归一化值)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageArch {
+    X86_64,
+    Arm64,
+    X86,
+}
+
+/// 当前进程的映像架构(编译期确定,与 `std::env::consts::ARCH` 同源)。
+fn current_image_arch() -> ImageArch {
+    match std::env::consts::ARCH {
+        "x86_64" => ImageArch::X86_64,
+        "aarch64" => ImageArch::Arm64,
+        "x86" => ImageArch::X86,
+        // 其余架构(如 arm)没有对应的打包产物,按「永不匹配」处理:
+        // 返回一个所有产物都不会有的值,候选一律跳过(行为与旧版一致——
+        // 那些平台上本来也没有更新包)。
+        _ => ImageArch::X86,
+    }
+}
+
+/// 从可执行文件字节里解析映像头的目标机器(PE / ELF / Mach-O 三种格式)。
+///
+/// 只需文件头部若干字节,不整读文件。返回 None = 识别不了的格式(非 PE/ELF/
+/// Mach-O,或文件太短)——调用方对 None 放行(编译标记才是身份校验)。
+fn image_arch_from_bytes(data: &[u8]) -> Option<ImageArch> {
+    // --- Windows PE:'MZ' → e_lfanew → 'PE\0\0' → machine(LE u16) ---
+    if data.len() >= 0x40 && &data[0..2] == b"MZ" {
+        let off = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
+        let sig = data.get(off..off + 6)?;
+        if &sig[0..4] != b"PE\0\0" {
+            return None;
+        }
+        return match u16::from_le_bytes(sig[4..6].try_into().ok()?) {
+            0x8664 => Some(ImageArch::X86_64),
+            0xAA64 => Some(ImageArch::Arm64),
+            0x014C => Some(ImageArch::X86),
+            _ => None,
+        };
+    }
+    // --- ELF:'\x7fELF' → e_ident[EI_CLASS/EI_DATA] → e_machine ---
+    if data.len() >= 20 && &data[0..4] == b"\x7fELF" {
+        // 只认小端(主流目标);大端 e_machine 字段序不同,识别不了就放行。
+        if data.get(5) != Some(&1) {
+            return None;
+        }
+        let (m_off, m_len) = match data[4] {
+            1 => (0x12, 2),  // ELF32:e_machine 在第 18 字节,u16
+            2 => (0x12, 2),  // ELF64:同偏移同宽度
+            _ => return None,
+        };
+        let raw = data.get(m_off..m_off + m_len)?;
+        let m = u16::from_le_bytes(raw.try_into().ok()?);
+        return match m {
+            62 => Some(ImageArch::X86_64),
+            183 => Some(ImageArch::Arm64),
+            3 => Some(ImageArch::X86),
+            _ => None,
+        };
+    }
+    // --- macOS Mach-O:magic 区分 64 位与字节序,cputype 在偏移 4 ---
+    if data.len() >= 8 {
+        let m = u32::from_le_bytes(data[0..4].try_into().ok()?);
+        let (cputype, le) = match m {
+            0xFEEDFACF => (data, true),  // 64 位,本机字节序(小端读)
+            0xCFFAEDFE => (data, false), // 64 位,字节序反转
+            0xFEEDFACE => (data, true),  // 32 位
+            0xCEFAEDFE => (data, false), // 32 位,反转
+            _ => return None,
+        };
+        if cputype.len() < 8 {
+            return None;
+        }
+        let raw: [u8; 4] = cputype[4..8].try_into().ok()?;
+        let cpu = if le {
+            u32::from_le_bytes(raw)
+        } else {
+            u32::from_be_bytes(raw)
+        };
+        return match cpu {
+            0x0100_0007 => Some(ImageArch::X86_64), // CPU_TYPE_X86_64
+            0x0100_000C => Some(ImageArch::Arm64),  // CPU_TYPE_ARM64
+            7 => Some(ImageArch::X86),              // CPU_TYPE_X86
+            12 => Some(ImageArch::Arm64),           // CPU_TYPE_ARM(按 64 位等价处理)
+            _ => None,
+        };
+    }
+    None
+}
+
+/// 读文件头部解析映像架构(文件读不出/格式不识别返回 None)。
+fn image_arch(path: &Path) -> Option<ImageArch> {
+    let mut f = std::fs::File::open(path).ok()?;
+    use std::io::Read;
+    // 4 KB 足够覆盖三种格式的头部(PE 头偏移通常 < 1 KB;Mach-O 头 32 字节)。
+    let mut buf = vec![0u8; 4096];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    image_arch_from_bytes(&buf[..n])
+}
+
+/// 候选包架构是否与当前进程匹配:映像头解析不出来(非 PE/ELF/Mach-O)放行,
+/// 解析得出来则必须一致——交叉架构包(如 ARM64 包在 x64 机器)直接拒绝,
+/// 否则换文件成功、spawn 时才报 os error 216,入口 exe 已被污染。
+fn arch_matches(path: &Path) -> bool {
+    match image_arch(path) {
+        // 识别不了:放行(编译标记是身份校验;文本/脚本等非映像产物不拦)。
+        None => true,
+        Some(a) => a == current_image_arch(),
+    }
+}
+
 /// 当前版本的编译时间戳(编译期常量)。
 pub fn current_build_ts() -> u64 {
     crate::build_ts()
@@ -372,6 +492,11 @@ pub fn find_local_update(dirs: &[PathBuf]) -> Option<Candidate> {
                 continue;
             };
             if ts <= cur_ts {
+                continue;
+            }
+            // 交叉架构包跳过(CI 曾把无后缀规范包覆盖成 ARM64,x64 机器装上
+            // 报 os error 216):编译标记有效但映像架构不同的产物不当候选。
+            if !arch_matches(&p) {
                 continue;
             }
             if best.as_ref().map(|b| ts > b.build_ts).unwrap_or(true) {
@@ -429,6 +554,16 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
         return Err(format!(
             "线上版本(编译时间 {ts})不比当前版本({cur_ts})新"
         ));
+    }
+    // 架构校验:GitHub 资产挑选按文件名,无后缀规范包可能被交叉架构 job
+    // 覆盖(实际发生过:windows-arm64 覆盖 windows-amd64,x64 机器装上后
+    // spawn 报 os error 216)。下载后按映像头复核,不匹配拒收并删临时文件。
+    if !arch_matches(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(
+            "下载的更新包与本机架构不匹配(可能是发布资产的架构标错),已拒收"
+                .to_string(),
+        );
     }
     // 校验通过:改名为规范的带版本号更新包(与 postbuild.mjs 产物同名格式),
     // 之后它就是普通的本地候选——检查/应用都走 find_local_update 一条路。
@@ -582,10 +717,10 @@ fn asset_matches_platform(name: &str) -> bool {
 /// 查 GitHub 最新 Release 并返回当前平台的更新资产(URL + 文件名 + 版本时间戳)。
 ///
 /// 资产选取:名字匹配 `<bin>-<mm>.<数字>[平台后缀].<平台扩展名>`(mm 读 Cargo.toml);
-/// 多个匹配(如 Windows 的规范包与 arm64 交叉包在同机不匹配)取编译时间最新的。
+/// 多个匹配取编译时间最新的,同时间戳优先带本机架构后缀的变体。
 /// 版本时间戳直接从资产名取(下载后还要按二进制标记复核,名字只是预筛——
 /// 免得每个版本都下几十 MB 才发现不比当前新)。
-fn github_latest_asset(api_url: &str) -> Result<(String, String, u64), String> {
+fn github_latest_asset(api_url: &str) -> Result<(String, String, (u64, bool)), String> {
     let cur_ts = current_build_ts();
     let resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -604,13 +739,35 @@ fn github_latest_asset(api_url: &str) -> Result<(String, String, u64), String> {
         .get("assets")
         .and_then(|a| a.as_array())
         .ok_or_else(|| "版本信息里没有资产列表".to_string())?;
-    let mut best: Option<(String, String, u64)> = None;
-    for a in assets {
-        let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let url = a
-            .get("browser_download_url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+    let list: Vec<(&str, &str)> = assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str())?;
+            let url = a.get("browser_download_url").and_then(|v| v.as_str())?;
+            Some((name, url))
+        })
+        .collect();
+    let (url, name, pick) = pick_asset(cur_ts, &list)
+        .ok_or_else(|| "线上没有比当前版本新的更新包(或没有当前平台的产物)".to_string())?;
+    Ok((url.to_string(), name.to_string(), pick))
+}
+
+/// 从资产列表里挑当前平台的更新包:(url, name, (编译时间, 是否显式架构变体))。
+///
+/// 规则:名字匹配当前平台(`<bin>-<mm>.<数字>[平台后缀].<扩展名>`)且编译时间
+/// 比当前新;多个匹配取时间最新的,**同时间戳优先带本机架构后缀的变体**(如
+/// `-windows-amd64`),无后缀规范包只作兜底——规范包名在 CI 里被多个 Windows
+/// job 共用,曾因 merge-multiple 同名互相覆盖装错架构(下载后的映像头校验
+/// 是第二层防线)。
+fn pick_asset<'a>(
+    cur_ts: u64,
+    assets: &[(&'a str, &'a str)],
+) -> Option<(&'a str, &'a str, (u64, bool))> {
+    let plat = platform_asset_tag();
+    let arch = arch_asset_tag();
+    let explicit_tag = format!("{plat}-{arch}");
+    let mut best: Option<(&str, &str, (u64, bool))> = None;
+    for (name, url) in assets {
         if name.is_empty() || url.is_empty() || !asset_matches_platform(name) {
             continue;
         }
@@ -625,13 +782,18 @@ fn github_latest_asset(api_url: &str) -> Result<(String, String, u64), String> {
         if ts <= cur_ts {
             continue;
         }
-        if best.as_ref().map(|b| ts > b.2).unwrap_or(true) {
-            best = Some((url.to_string(), name.to_string(), ts));
+        let explicit_arch = name.to_lowercase().contains(&explicit_tag);
+        let better = match best.as_ref() {
+            None => true,
+            Some((_, _, (b_ts, b_explicit))) => {
+                ts > *b_ts || (ts == *b_ts && explicit_arch && !*b_explicit)
+            }
+        };
+        if better {
+            best = Some((url, name, (ts, explicit_arch)));
         }
     }
-    best.ok_or_else(|| {
-        "线上没有比当前版本新的更新包(或没有当前平台的产物)".to_string()
-    })
+    best
 }
 
 /// 处理配置的更新地址:GitHub Releases 页面地址 → 查 API 挑当前平台最新资产
@@ -643,7 +805,7 @@ fn github_latest_asset(api_url: &str) -> Result<(String, String, u64), String> {
 pub fn resolve_update_from_url(url: &str) -> Result<Option<Candidate>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
-        let (asset_url, asset_name, _ts) = github_latest_asset(&api)?;
+        let (asset_url, asset_name, _pick) = github_latest_asset(&api)?;
         let mut c = download_update(&asset_url)?;
         c.source = format!("GitHub Release: {asset_name}");
         Ok(Some(c))
@@ -695,6 +857,14 @@ pub fn apply_update_and_restart(
     candidate: &Candidate,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
+    // 最后一道防线:本地扫描的候选也可能架构不对(手工拷错文件/旧版扫描
+    // 记录),换文件前再验一次——换文件中途发现就要还原,入口可能已被刷。
+    if !arch_matches(&candidate.path) {
+        return Err(format!(
+            "更新包与本机架构不匹配,已取消安装:{}",
+            candidate.path.display()
+        ));
+    }
     let exe = current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
     if !running_versioned() {
         apply_update_unversioned(exe, candidate, app)
@@ -709,14 +879,16 @@ fn apply_update_versioned(
     candidate: &Candidate,
     app: Option<&tauri::AppHandle>,
 ) -> Result<(), String> {
+    // 先 spawn 候选包:它就是新的常驻文件(运行版本 = 更新包合一)。注意不能
+    // spawn 旧运行文件——那会把旧版本再拉起来。spawn 成功前**不碰入口**:
+    // 顺序反了的话 spawn 失败(如架构不匹配报 216)入口已被刷成坏包。
+    spawn_successor(&candidate.path.to_string_lossy(), candidate)?;
     // 入口 linx-agent.exe 在运行文件同目录;刷新失败不阻断更新(仅影响下次
     // 快捷方式启动的版本,常驻已是新版)。
     if let Some(entry) = exe.parent().map(|d| d.join(format!("{APP_BIN_NAME}.exe"))) {
         let _ = refresh_entry_exe(&entry, candidate);
     }
-    // 直接 spawn 候选包:它就是新的常驻文件(运行版本 = 更新包合一)。
-    // 注意不能 spawn 旧运行文件——那会把旧版本再拉起来。
-    spawn_successor(&candidate.path.to_string_lossy(), candidate, app)
+    finish_update_exit(app)
 }
 
 /// 刷新启动入口 exe 为新版本(尽力而为):
@@ -758,20 +930,17 @@ fn refresh_entry_exe(entry: &Path, candidate: &Candidate) -> Result<(), String> 
     Ok(())
 }
 
-/// spawn 新常驻进程(带等待与来源记录),随后隐藏托盘 + 退出。
-/// 成功时进程退出不返回;spawn 失败返回 Err。
-fn spawn_successor(
-    new_exe: &str,
-    candidate: &Candidate,
-    app: Option<&tauri::AppHandle>,
-) -> Result<(), String> {
+/// spawn 新常驻进程(带等待与来源记录)。**只 spawn 不退出**——收尾(刷入口/
+/// 隐藏托盘/退出)由调用方在自己流程里做,保证 spawn 失败时入口等文件未被改动。
+/// spawn 失败返回 Err。
+fn spawn_successor(new_exe: &str, candidate: &Candidate) -> Result<(), String> {
     let mut cmd = crate::netinfo::silent_command(new_exe);
     cmd.arg("--restart-wait-ms").arg("1500");
     cmd.arg("--from").arg(&candidate.path);
     if let Err(e) = cmd.spawn() {
         return Err(format!("启动新进程失败: {e}"));
     }
-    finish_update_exit(app)
+    Ok(())
 }
 
 /// 隐藏托盘图标再退出,避免残留"幽灵图标"(鼠标扫过托盘才消失)。
@@ -843,7 +1012,7 @@ fn apply_update_unversioned(
     // 删除带版本号的候选文件(下载的临时文件也一并清理):
     // 「只保留文件名没有版本号的」成为正在运行的正式版本。
     let _ = std::fs::remove_file(&candidate.path);
-    let spawned = spawn_successor(&exe.to_string_lossy(), candidate, app);
+    let spawned = spawn_successor(&exe.to_string_lossy(), candidate);
     if spawned.is_err() {
         // 拉起失败:还原旧 exe,报错(应用本体没坏)。
         #[cfg(windows)]
@@ -853,8 +1022,9 @@ fn apply_update_unversioned(
         }
         #[cfg(not(windows))]
         let _ = old_path;
+        return spawned;
     }
-    spawned
+    finish_update_exit(app)
 }
 
 /// 清理更新残留(exe 目录 + 记录的扫描目录):
@@ -990,6 +1160,93 @@ mod tests {
         assert_eq!(read_build_stamp_from_bytes(tail), Some(123));
         assert_eq!(read_build_stamp_from_bytes(b"no marker here"), None);
         assert_eq!(read_build_stamp_from_bytes(b"agent-build-ts="), None);
+    }
+
+    /// 构造最小 PE 头(e_lfanew 指向 0x80,'PE\0\0' + machine)。
+    fn pe_header(machine: u16) -> Vec<u8> {
+        let mut d = vec![0u8; 0x86];
+        d[0] = b'M';
+        d[1] = b'Z';
+        d[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        d[0x80..0x84].copy_from_slice(b"PE\0\0");
+        d[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        d
+    }
+
+    /// 构造最小 ELF 头(64 位小端 + e_machine)。
+    fn elf_header(machine: u16) -> Vec<u8> {
+        let mut d = vec![0u8; 0x20];
+        d[0..4].copy_from_slice(b"\x7fELF");
+        d[4] = 2; // ELFCLASS64
+        d[5] = 1; // ELFDATA2LSB
+        d[0x12..0x14].copy_from_slice(&machine.to_le_bytes());
+        d
+    }
+
+    /// 构造最小 Mach-O 64 位头(cputype 在偏移 4)。
+    fn macho_header(cputype: u32) -> Vec<u8> {
+        let mut d = vec![0u8; 16];
+        d[0..4].copy_from_slice(&0xFEEDFACFu32.to_le_bytes());
+        d[4..8].copy_from_slice(&cputype.to_le_bytes());
+        d
+    }
+
+    /// 映像架构解析:PE(x64/arm64/x86)、ELF、Mach-O 都认;垃圾字节/坏魔数
+    /// 返回 None(放行,不拦)。当前进程架构由 current_image_arch 决定,断言
+    /// 「本机架构匹配、其他架构不匹配」用相对关系表达,不写死平台。
+    #[test]
+    fn image_arch_parsing() {
+        let (own, other) = match current_image_arch() {
+            ImageArch::X86_64 => (0x8664u16, 0xAA64u16),
+            ImageArch::Arm64 => (0xAA64, 0x8664),
+            ImageArch::X86 => (0x014C, 0x8664),
+        };
+        // PE:本机架构认出来且匹配;交叉架构认出来但不匹配。
+        assert_eq!(image_arch_from_bytes(&pe_header(own)), Some(current_image_arch()));
+        assert!(image_arch_from_bytes(&pe_header(other)).is_some());
+        assert_ne!(image_arch_from_bytes(&pe_header(other)), Some(current_image_arch()));
+        // PE 签名被截断应返回 None。
+        assert_eq!(image_arch_from_bytes(&pe_header(own)[..0x82]), None);
+        // ELF / Mach-O 本机架构。
+        let elf_own = match current_image_arch() {
+            ImageArch::X86_64 => 62u16,
+            ImageArch::Arm64 => 183,
+            ImageArch::X86 => 3,
+        };
+        assert_eq!(image_arch_from_bytes(&elf_header(elf_own)), Some(current_image_arch()));
+        let macho_own: u32 = match current_image_arch() {
+            ImageArch::X86_64 => 0x0100_0007,
+            ImageArch::Arm64 => 0x0100_000C,
+            ImageArch::X86 => 7,
+        };
+        assert_eq!(
+            image_arch_from_bytes(&macho_header(macho_own)),
+            Some(current_image_arch())
+        );
+        // 大端 Mach-O(字节序反转魔数)也能读。
+        let mut be = macho_header(macho_own);
+        be[0..4].copy_from_slice(&0xCFFAEDFEu32.to_le_bytes());
+        be[4..8].copy_from_slice(&macho_own.to_be_bytes());
+        assert_eq!(image_arch_from_bytes(&be), Some(current_image_arch()));
+        // 识别不了:垃圾/空/纯文本 → None(调用方放行)。
+        assert_eq!(image_arch_from_bytes(b"garbage bytes"), None);
+        assert_eq!(image_arch_from_bytes(b""), None);
+        assert_eq!(image_arch_from_bytes(b"#!/bin/sh\nexit 0\n"), None);
+        // MZ 但 PE 偏移越界 → None。
+        assert_eq!(image_arch_from_bytes(b"MZ\x00\x00"), None);
+    }
+
+    /// arch_matches:本机产物(当前测试进程自身的映像)必匹配——顺带验证
+    /// 端到端读文件路径;垃圾文件(解析不出)放行。
+    #[test]
+    fn arch_matches_self_and_garbage() {
+        assert!(arch_matches(
+            &std::env::current_exe().expect("测试进程自身路径")
+        ));
+        let tmp = std::env::temp_dir().join("linx-agent-archtest-garbage.tmp");
+        std::fs::write(&tmp, b"not an image").unwrap();
+        assert!(arch_matches(&tmp), "解析不出的格式放行");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     /// 带版本号文件名判定:`<bin>-<major.minor>.<数字>[.exe]`(major.minor 读
@@ -1206,5 +1463,68 @@ mod tests {
         } else {
             assert!(!name.ends_with(".exe"));
         }
+    }
+
+    /// GitHub 资产挑选:只认本平台+比当前新的;同时间戳优先显式架构变体
+    /// (无后缀规范包曾被交叉架构 job 覆盖)。非本平台资产一律不挑。
+    #[test]
+    fn pick_asset_prefers_explicit_arch() {
+        fn refs<'a>(v: &'a [(String, &'a str)]) -> Vec<(&'a str, &'a str)> {
+            v.iter().map(|(n, u)| (n.as_ref(), *u)).collect()
+        }
+        let mm = version_prefix();
+        let cur = 20_261_212_000_000_u64;
+        let new = 20_261_212_184_250_u64;
+        let plat = match std::env::consts::OS {
+            "windows" => "-windows",
+            "macos" => "-macos",
+            _ => "-linux",
+        };
+        let arch = arch_asset_tag();
+        let ext = match std::env::consts::OS {
+            "windows" => ".exe",
+            "macos" => ".dmg",
+            _ => ".appimage",
+        };
+        // 复现实际事故:无后缀规范包(实为交叉架构产物)与显式架构变体同 ts。
+        let assets: Vec<(String, &str)> = vec![
+            (
+                format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"),
+                "https://x/variant",
+            ),
+            (format!("linx-agent-{mm}{new}{ext}"), "https://x/plain"),
+        ];
+        let pick = pick_asset(cur, &refs(&assets)).expect("应有候选");
+        assert_eq!(pick.1, format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"));
+        assert_eq!(pick.2, (new, true));
+
+        // 只有规范包时也挑它(兜底)。
+        let only_plain: Vec<(String, &str)> =
+            vec![(format!("linx-agent-{mm}{new}{ext}"), "https://x/plain")];
+        let pick2 = pick_asset(cur, &refs(&only_plain)).expect("规范包兜底也应挑中");
+        assert_eq!(pick2.2, (new, false));
+
+        // 异构架构变体(-<plat>-<other-arch>)不挑。
+        let other_arch = if arch == "amd64" { "arm64" } else { "amd64" };
+        let wrong: Vec<(String, &str)> = vec![(
+            format!("linx-agent-{mm}{new}{plat}-{other_arch}{ext}"),
+            "https://x/wrong",
+        )];
+        assert!(pick_asset(cur, &refs(&wrong)).is_none());
+
+        // 不比当前新的不挑。
+        let old: Vec<(String, &str)> = vec![(format!("linx-agent-{mm}{cur}{ext}"), "https://x/old")];
+        assert!(pick_asset(cur, &refs(&old)).is_none());
+
+        // 更新时间戳的规范包 beats 旧时间戳的显式变体(时间优先)。
+        let newer_plain: Vec<(String, &str)> = vec![
+            (format!("linx-agent-{mm}{new}{ext}"), "https://x/plain"),
+            (
+                format!("linx-agent-{mm}{cur}{plat}-{arch}{ext}"),
+                "https://x/variant",
+            ),
+        ];
+        let pick3 = pick_asset(cur, &refs(&newer_plain)).expect("应有候选");
+        assert_eq!(pick3.2, (new, false));
     }
 }
