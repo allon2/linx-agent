@@ -16,6 +16,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 - **"Downloaded — Restart to Update" row on the Update page** (Claude Desktop style): when an update package newer than the running version exists on disk (downloaded by a previous check, or placed in a scanned directory), the version card shows a highlighted row `<version> downloaded` with a **Restart to Update** link. Clicking it applies the already-downloaded package directly — no re-check, no re-download; it copies the package into the startup directory, refreshes the entry exe and restarts. The row appears when the page opens and after every check-update; backed by two new commands, `check_downloaded` (local scan only, no network) and `apply_downloaded`.
 
 #### Changed
+- **Version number gets its own line on the Update page** (Claude Desktop style): the version card now leads with a large standalone version number instead of burying it in a "Current version" label row; build time / OS / architecture / executable follow as before. The now-unused `update_current_version` i18n key was removed.
 - **Update scan no longer remembers arbitrary directories**: the updater used to persist the launch-origin directory to `~/.linx-agent/update-scan.json` and scan it forever after — a directory recorded once (e.g. a dev machine's `target\release`) kept feeding "new versions" into every later check, even when the app ran from its normal install location. Scanning is now exactly **the exe directory + its `update` download subfolder + the explicitly configured scan directory**; the remembered-dirs mechanism and the `update-scan.json` state file are removed (legacy copies are deleted on startup). The `--from` self-heal for relocating out of the old runtime directory is unaffected.
 
 #### Fixed
@@ -31,6 +32,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 - **更新页新增「<版本> 已下载 — 重启以更新」行**(Claude Desktop 风格):本机已有比运行版本新的更新包(上次检查下载的,或放在扫描目录里的)时,版本卡片亮出一行高亮的「<版本> 已下载」,右侧「重启以更新」链接。点击后**直接用已下载的包换文件重启**——不重新检查、不重新下载;包复制进启动目录、刷新入口 exe 后拉起新版本。打开更新页与每次检查更新后都会刷新该行;由两个新命令支撑:`check_downloaded`(只扫本地不联网)与 `apply_downloaded`。
 
 #### 变更
+- **更新页版本号单独一行**(Claude Desktop 风格):版本卡片改为大字版本号打头,不再挤在「当前版本」标签行里;编译时间/操作系统/系统架构/程序文件照旧排在下面。顺带移除不再使用的 `update_current_version` 文案键。
 - **更新扫描不再记忆任意目录**:更新器此前会把启动来源目录写进 `~/.linx-agent/update-scan.json` 永久记忆并长期扫描——只要某个目录被记过一次(比如开发机的 `target\release`),之后每次检查更新都会从那里"发现新版本",哪怕程序已经从正常安装目录运行。现在扫描范围收敛为**exe 所在目录 + 其 `update` 下载子目录 + 显式配置的扫描目录**三项;记忆目录机制与 `update-scan.json` 状态文件移除(启动时顺带删除旧状态文件)。从旧运行目录搬迁的自愈(`--from`)不受影响。
 
 #### 修复

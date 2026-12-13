@@ -1736,6 +1736,15 @@ svg.flow-links {
   word-break: break-all;
 }
 
+/* 版本号独占一行(Claude Desktop 式):大字,与详情行拉开间距 */
+.update-version-hero {
+  margin-bottom: 10px;
+}
+
+.update-version-hero .update-version {
+  font-size: 20px;
+}
+
 /* 「已下载 <版本> — 重启以更新」行:版本号用强调色,整体在 hint 行高上 */
 #downloadedRow {
   margin-top: 4px;
