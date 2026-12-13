@@ -256,6 +256,8 @@ async function refreshUpdatePanel() {
     fillUpdateSources();
   }
   document.getElementById("updateCheckResult").textContent = "";
+  // 打开更新页即查一次本机已下载包(不联网),有则亮「重启以更新」行。
+  await refreshDownloadedRow();
 }
 
 // 组装诊断信息文本(复制按钮用)。
@@ -303,8 +305,54 @@ async function checkUpdate() {
     out.textContent = r.available
       ? t("update_found").replace("{v}", r.version).replace("{src}", r.source)
       : t("update_none");
+    // 检查(含下载)完成后刷新「已下载」行:URL 检查会把包下载落盘,
+    // 之后同一行直接可「重启以更新」。
+    await refreshDownloadedRow();
   } catch (e) {
     out.textContent = t("update_check_failed") + ": " + String(e);
+    await refreshDownloadedRow();
+  }
+}
+
+// 查本机已下载的新版本包,亮/灭「<版本> 已下载 — 重启以更新」行。
+// 只扫本地不联网;无已下载包时整行隐藏。
+async function refreshDownloadedRow() {
+  const row = document.getElementById("downloadedRow");
+  const verEl = document.getElementById("downloadedVersion");
+  try {
+    const r = await invoke("check_downloaded");
+    if (r && r.downloaded) {
+      verEl.textContent = t("downloaded_ready").replace("{v}", r.version);
+      verEl.title = r.path || "";
+      row.classList.remove("hidden");
+    } else {
+      row.classList.add("hidden");
+    }
+  } catch (_) {
+    row.classList.add("hidden");
+  }
+}
+
+// 「重启以更新」:用已下载的更新包直接换文件重启,不做网络检查、不重新下载。
+async function applyDownloaded() {
+  let r;
+  try {
+    r = await invoke("check_downloaded");
+  } catch (e) {
+    setStatus(String(e), true);
+    return;
+  }
+  if (!r || !r.downloaded) {
+    setStatus(t("apply_downloaded_missing"), true);
+    return;
+  }
+  if (!confirm(t("apply_downloaded_confirm").replace("{v}", r.version))) return;
+  try {
+    await invoke("apply_downloaded");
+    // 成功时旧进程很快退出;若还在,提示失败。
+    setTimeout(() => setStatus(t("restart_failed"), true), 8000);
+  } catch (e) {
+    setStatus(t("update_check_failed") + ": " + String(e), true);
   }
 }
 
@@ -4225,9 +4273,10 @@ function main() {
 
   document.getElementById("addBlockedBtn").addEventListener("click", openBlockedSearchModal);
 
-  // 更新页:检查更新 / 更新并重启 / 重启应用 / 复制诊断信息。
+  // 更新页:检查更新 / 更新并重启 / 重启应用 / 复制诊断信息 / 重启以更新。
   document.getElementById("checkUpdateBtn").addEventListener("click", checkUpdate);
   document.getElementById("updateRestartBtn").addEventListener("click", updateAndRestart);
+  document.getElementById("applyDownloadedBtn").addEventListener("click", applyDownloaded);
   document.getElementById("copyBugInfoBtn").addEventListener("click", copyBugInfo);
   document.getElementById("restartAppBtn").addEventListener("click", async () => {
     if (!confirm(t("restart_confirm"))) return;

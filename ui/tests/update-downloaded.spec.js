@@ -1,0 +1,78 @@
+// 更新页「已下载 <版本> — 重启以更新」行(Claude Desktop 风格):
+// check_downloaded 有已下载包时亮行、无则隐藏;「重启以更新」点击后
+// 调 apply_downloaded(不做网络检查、不重新下载)。
+import { test, expect } from '@playwright/test';
+import { loadPage } from './helpers.js';
+
+async function setupUpdate(page, extra = {}) {
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null, check_interval_hours: 24 },
+      ...extra,
+    },
+    ...extra,
+  });
+  await page.locator('button[data-tab="update"]').click();
+}
+
+test('本机无已下载包:已下载行隐藏', async ({ page }) => {
+  await setupUpdate(page, {
+    check_downloaded: () => ({ downloaded: false }),
+  });
+  await expect(page.locator('#downloadedRow')).toBeHidden();
+});
+
+test('有已下载包:行显示「<版本> 已下载」与「重启以更新」', async ({ page }) => {
+  await setupUpdate(page, {
+    check_downloaded: () => ({
+      downloaded: true,
+      build_ts: 20261213144943,
+      version: '0.0.20261213144943',
+      path: 'D:/programs/linx-agent/update/linx-agent-0.0.20261213144943.exe',
+    }),
+  });
+  const row = page.locator('#downloadedRow');
+  await expect(row).toBeVisible();
+  await expect(page.locator('#downloadedVersion')).toHaveText('0.0.20261213144943 已下载');
+  await expect(page.locator('#applyDownloadedBtn')).toBeVisible();
+  // 悬停提示带包路径。
+  await expect(page.locator('#downloadedVersion')).toHaveAttribute('title', /update[/\\]linx-agent/);
+});
+
+test('点「重启以更新」:确认后调 apply_downloaded', async ({ page }) => {
+  await setupUpdate(page, {
+    check_downloaded: () => ({
+      downloaded: true,
+      build_ts: 20261213144943,
+      version: '0.0.20261213144943',
+      path: 'D:/programs/linx-agent/update/linx-agent-0.0.20261213144943.exe',
+    }),
+    apply_downloaded: () => {
+      // 注意:mock 函数被序列化进页面执行,Node 侧闭包变量不通——
+      // 用页面全局做标记,断言走 page.evaluate(update-sources 同款)。
+      window.__APPLY_DONE__ = true;
+      return null;
+    },
+  });
+  page.once('dialog', (d) => d.accept());
+  await page.locator('#applyDownloadedBtn').click();
+  await page.waitForFunction(() => window.__APPLY_DONE__ === true, null, { timeout: 5000 });
+  const done = await page.evaluate(() => window.__APPLY_DONE__ === true);
+  expect(done).toBe(true);
+});
+
+test('已下载包存在但 check_downloaded 报错:行隐藏不抛未捕获异常', async ({ page }) => {
+  await setupUpdate(page, {
+    check_downloaded: () => {
+      throw new Error('scan failed');
+    },
+  });
+  await expect(page.locator('#downloadedRow')).toBeHidden();
+});

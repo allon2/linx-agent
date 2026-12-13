@@ -153,6 +153,13 @@
                 <span class="update-version" id="updateExe">—</span>
               </div>
               <p class="hint" data-i18n="update_hint"></p>
+              <!-- 已下载的新版本(Claude Desktop 风格):左侧「<版本> 已下载」,
+                   右侧「重启以更新」链接按钮;检查更新/自动检查发现本地已落盘
+                   的更新包后显示,点击直接用该包换文件重启,不再重新下载。 -->
+              <div class="update-version-row hidden" id="downloadedRow">
+                <span class="hint" id="downloadedVersion"></span>
+                <button class="btn link" id="applyDownloadedBtn" data-i18n="btn_apply_downloaded">重启以更新</button>
+              </div>
               <div class="update-version-row">
                 <span class="hint" id="updateCheckResult"></span>
               </div>

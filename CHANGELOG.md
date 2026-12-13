@@ -12,6 +12,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ### EN
 
+#### Added
+- **"Downloaded — Restart to Update" row on the Update page** (Claude Desktop style): when an update package newer than the running version exists on disk (downloaded by a previous check, or placed in a scanned directory), the version card shows a highlighted row `<version> downloaded` with a **Restart to Update** link. Clicking it applies the already-downloaded package directly — no re-check, no re-download; it copies the package into the startup directory, refreshes the entry exe and restarts. The row appears when the page opens and after every check-update; backed by two new commands, `check_downloaded` (local scan only, no network) and `apply_downloaded`.
+
+#### Changed
+- **Update scan no longer remembers arbitrary directories**: the updater used to persist the launch-origin directory to `~/.linx-agent/update-scan.json` and scan it forever after — a directory recorded once (e.g. a dev machine's `target\release`) kept feeding "new versions" into every later check, even when the app ran from its normal install location. Scanning is now exactly **the exe directory + its `update` download subfolder + the explicitly configured scan directory**; the remembered-dirs mechanism and the `update-scan.json` state file are removed (legacy copies are deleted on startup). The `--from` self-heal for relocating out of the old runtime directory is unaffected.
+
 #### Fixed
 - **The window no longer shows "(Not Responding)" while checking for updates**: the `check_update`, `apply_update`, `get_version`, `list_wifi_networks` and `current_wifi_ssid` Tauri commands were synchronous functions, which Tauri runs **on the main/UI thread**. Each of them does blocking work — the GitHub API query (30s timeout), a 120s-timeout download, multi-directory scans, and `reg query` / `netsh` child processes — so on a slow or broken network the WebView event loop froze for tens of seconds and Windows marked the window "Not Responding" (the update page stuck at "正在检查更新…"). All five commands now run their blocking work via `tauri::async_runtime::spawn_blocking` (thread pool), keeping the UI responsive; the tray already used its own background thread and was unaffected.
 
@@ -20,6 +26,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 ## 中文
 
 ### [Unreleased] - 2026-12-13
+
+#### 新增
+- **更新页新增「<版本> 已下载 — 重启以更新」行**(Claude Desktop 风格):本机已有比运行版本新的更新包(上次检查下载的,或放在扫描目录里的)时,版本卡片亮出一行高亮的「<版本> 已下载」,右侧「重启以更新」链接。点击后**直接用已下载的包换文件重启**——不重新检查、不重新下载;包复制进启动目录、刷新入口 exe 后拉起新版本。打开更新页与每次检查更新后都会刷新该行;由两个新命令支撑:`check_downloaded`(只扫本地不联网)与 `apply_downloaded`。
+
+#### 变更
+- **更新扫描不再记忆任意目录**:更新器此前会把启动来源目录写进 `~/.linx-agent/update-scan.json` 永久记忆并长期扫描——只要某个目录被记过一次(比如开发机的 `target\release`),之后每次检查更新都会从那里"发现新版本",哪怕程序已经从正常安装目录运行。现在扫描范围收敛为**exe 所在目录 + 其 `update` 下载子目录 + 显式配置的扫描目录**三项;记忆目录机制与 `update-scan.json` 状态文件移除(启动时顺带删除旧状态文件)。从旧运行目录搬迁的自愈(`--from`)不受影响。
 
 #### 修复
 - **检查更新时窗口不再「未响应」**:`check_update`、`apply_update`、`get_version`、`list_wifi_networks`、`current_wifi_ssid` 这几个 Tauri 命令是同步函数,而 Tauri 把同步命令放在**主线程(UI 线程)**执行。它们内部都有阻塞操作——GitHub API 查询(30s 超时)、120s 超时的下载、多目录扫描、`reg query` / `netsh` 子进程——网络慢或断网时 WebView 消息循环被卡住几十秒,Windows 判定窗口「未响应」(更新页停在「正在检查更新…」)。五个命令全部改为 `tauri::async_runtime::spawn_blocking`(阻塞线程池)执行阻塞工作,UI 保持响应;托盘路径本来就开了独立后台线程,不受影响。

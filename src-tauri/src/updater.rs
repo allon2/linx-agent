@@ -164,46 +164,14 @@ pub fn is_versioned_exe_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// 已知扫描目录的状态文件:记录启动来源目录,之后直接双击运行版本的
-/// `linx-agent.exe`(无 --from)时也能扫描到 target\release 里的新产物。
-/// 放在 `~\.linx-agent\` 根目录(旧版在 app\ 子目录,迁移后删除)。
-fn scan_state_file() -> PathBuf {
-    base_home_dir().join("update-scan.json")
-}
-
-/// 记录一个扫描目录(去重;尽力而为,失败静默)。
-/// 旧版运行目录不记(新版已把它清空删除,记了也只是死条目)。
-pub fn remember_scan_dir(dir: &Path) {
-    if dir.starts_with(runtime_dir()) {
-        return;
-    }
-    let mut dirs = remembered_scan_dirs();
-    let dir = dir.to_path_buf();
-    if dirs.contains(&dir) {
-        return;
-    }
-    dirs.push(dir);
-    let _ = std::fs::create_dir_all(base_home_dir());
-    if let Ok(s) = serde_json::to_string(&serde_json::json!({ "dirs": dirs })) {
-        let _ = std::fs::write(scan_state_file(), s);
-    }
-}
-
-/// 读取记录的扫描目录。
-fn remembered_scan_dirs() -> Vec<PathBuf> {
-    std::fs::read_to_string(scan_state_file())
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| {
-            v.get("dirs")
-                .and_then(|d| d.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_str().map(PathBuf::from)).collect())
-        })
-        .unwrap_or_default()
-}
-
-/// 更新候选扫描目录:exe 所在目录 + 其 `update` 下载子目录 + 启动来源目录
-/// + 历史记录的目录 + 配置的 local_dir,全部去重,只保留存在的。
+/// 更新候选扫描目录:**exe 所在目录 + 其 `update` 下载子目录** + 配置的
+/// local_dir,全部去重,只保留存在的。
+///
+/// 不再扫描启动来源目录与历史记忆目录:记忆机制会把开发目录
+/// (如 target\release)永久带进扫描范围——测试期记下的目录之后每次
+/// 检查更新都会"发现"里面的编译产物,生产机上表现为更新来源不明。
+/// 现在更新包只落在 exe 目录(常驻包)或 exe\update(下载包),
+/// 跨目录场景用配置的 local_dir 显式声明。
 pub fn scan_dirs(config_local_dir: Option<&str>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let mut push = |d: Option<PathBuf>| {
@@ -220,12 +188,6 @@ pub fn scan_dirs(config_local_dir: Option<&str>) -> Vec<PathBuf> {
             // 下载暂存子目录(exe/update):下载的更新包落在这里,扫描要跟上。
             push(Some(download_dir(&parent)));
         }
-    }
-    if let Some(f) = launch_from() {
-        push(f.parent().map(|p| p.to_path_buf()));
-    }
-    for d in remembered_scan_dirs() {
-        push(Some(d));
     }
     push(
         config_local_dir
@@ -1123,8 +1085,7 @@ fn apply_update_unversioned(
     finish_update_exit(app)
 }
 
-/// 清理更新残留(exe 目录 + 其 `update` 下载子目录 + 启动来源目录 + 记录的
-/// 扫描目录 + extra_dir):
+/// 清理更新残留(exe 目录 + 其 `update` 下载子目录 + extra_dir):
 /// - `agent*.old.*` / `*.tmp`(Windows 换文件时的旧版本墓碑、下载临时文件);
 /// - 编译时间不大于当前版本的带版本号产物(已被消费/过期的更新包);
 /// - 旧名不带版本号的入口 exe(旧版 cargo 产物)。
@@ -1132,8 +1093,8 @@ fn apply_update_unversioned(
 /// 编译时间更新的带版本号产物是待安装的更新包,**保留**。
 /// `extra_dir` 是配置的 `update.local_dir`(用户自设的下载/扫描目录)——
 /// 下载落盘的规范包消费后也留在这里,不纳入清理会越积越多。
-/// 另外清理旧版运行目录 `~\.agent-gateway\app\`(迁移 update-scan.json 后
-/// 整目录删除——新版常驻文件在启动目录,那里不再需要)。
+/// 另外清理旧版运行目录 `~\.agent-gateway\app\`(旧状态文件 update-scan.json
+/// 直接删除——扫描目录记忆机制已废弃;整目录删除,新版常驻文件在启动目录)。
 ///
 /// 在**单实例接管成功之后**调用:更新接班的进程此刻旧实例已退出,
 /// 旧常驻文件的锁已释放,过时版本一次删净(清理放在 acquire 之前时,
@@ -1151,16 +1112,6 @@ pub fn cleanup_old_files(extra_dir: Option<&str>) {
         let dl = download_dir(&d);
         if !dirs.contains(&dl) {
             dirs.push(dl);
-        }
-    }
-    if let Some(f) = launch_from() {
-        if let Some(d) = f.parent() {
-            dirs.push(d.to_path_buf());
-        }
-    }
-    for d in remembered_scan_dirs() {
-        if !dirs.contains(&d) {
-            dirs.push(d);
         }
     }
     if let Some(d) = extra_dir
@@ -1210,24 +1161,17 @@ pub fn cleanup_old_files(extra_dir: Option<&str>) {
 }
 
 /// 清理旧版运行目录 `~\.linx-agent\app\`(或迁移前的 `~\.agent-gateway\app\`):
-/// update-scan.json 迁到数据根目录后,删掉旧状态文件、
-/// 旧常驻 agent.exe 与带版本号产物,最后删除空目录。每次启动尽力而为、
-/// 静默失败(文件被旧实例锁定时下下次启动再试)。
+/// 旧状态文件 update-scan.json 直接删除(扫描目录记忆机制已废弃——它会把
+/// 开发目录永久带进扫描范围),删掉旧常驻 agent.exe 与带版本号产物,
+/// 最后删除空目录。每次启动尽力而为、静默失败(文件被旧实例锁定时
+/// 下下次启动再试)。
 fn cleanup_legacy_app_dir() {
     let app_dir = runtime_dir();
     if !app_dir.is_dir() {
         return;
     }
-    // 迁移旧状态文件(新版已改放根目录;目标已存在则旧的可直接删)。
-    let legacy_state = app_dir.join("update-scan.json");
-    let new_state = scan_state_file();
-    if legacy_state.is_file() && !new_state.is_file() {
-        if let Some(parent) = new_state.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::rename(&legacy_state, &new_state);
-    }
-    let _ = std::fs::remove_file(&legacy_state);
+    // 旧状态文件直接删(不再迁移:记忆扫描目录的机制已移除)。
+    let _ = std::fs::remove_file(app_dir.join("update-scan.json"));
     // 删旧 exe:常驻 agent.exe(无实例运行时必不锁)+ 带版本号产物 + 墓碑。
     if let Ok(entries) = std::fs::read_dir(&app_dir) {
         for entry in entries.flatten() {

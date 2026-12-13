@@ -400,11 +400,6 @@ fn run_cli(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
     // 退出;这里再把清理放到监听建立之前,旧实例正常应已退出(文件锁释放)。
     let update_local = cfg.update.local_dir.clone();
     updater::cleanup_old_files(update_local.as_deref());
-    if let Some(from) = updater::launch_from() {
-        if let Some(dir) = from.parent() {
-            updater::remember_scan_dir(dir);
-        }
-    }
 
     println!("linx-agent 网关已启动(v{})", version_string());
     println!("  监听:    http://{addr}");
@@ -442,14 +437,6 @@ fn run_cli(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
 
 /// GUI 模式:窗口 + 后台网关。
 fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
-    // 启动来源(自搬迁时 = 入口 linx-agent.exe 路径,或更新时 = 候选包路径):
-    // 记住它的目录作为以后的更新扫描位置。带版本号的来源是常驻文件本身,
-    // 不能删(新约定:运行版本 = 更新包合一)。
-    if let Some(from) = updater::launch_from() {
-        if let Some(dir) = from.parent() {
-            updater::remember_scan_dir(dir);
-        }
-    }
     // 单实例:已有 GUI 在跑时,发信号让它自己把窗口显示出来,然后本进程退出,
     // 避免双开抢端口/出双托盘。信号走命名事件,由**已有实例**自己调 Tauri 的
     // show()——外部用原生 ShowWindow 会让 Tauri 内部的可见性状态会与实际不一致,
@@ -543,7 +530,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             set_default_route,
             set_antigravity_model,
             get_version, restart_app,
-            check_update, apply_update,
+            check_update, apply_update, check_downloaded, apply_downloaded,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs
         ])
@@ -1210,6 +1197,53 @@ async fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) 
             updater::check_for_update(url.as_deref(), &dirs)?.ok_or("没有可用的新版本")?;
         eprintln!(
             "[updater] 应用更新: {} (编译时间 {})",
+            candidate.path.display(),
+            candidate.build_ts
+        );
+        updater::apply_update_and_restart(&candidate, Some(&app))
+    })
+    .await;
+    // 走到这里通常意味着应用即将退出(spawn 成功时 apply 内部会 exit);
+    // JoinError 只在阻塞线程 panic 时出现,转成错误返回。
+    res.map_err(|e| format!("应用更新线程失败: {e}"))?
+}
+
+/// 查本机已下载/已存在的更新包(不联网)。
+///
+/// 返回比当前版本新的本地候选(编译时间最新),供「已下载 <版本> — 重启以更新」
+/// 行显示;没有则 `downloaded: false`。只扫本地目录(exe 目录 + update 子目录 +
+/// 启动来源目录 + 历史记录目录 + 配置的 local_dir),不发任何网络请求。
+#[tauri::command]
+async fn check_downloaded(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let local_dir = update_local_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let dirs = updater::scan_dirs(local_dir.as_deref());
+        match updater::find_local_update(&dirs) {
+            Some(c) => Ok(serde_json::json!({
+                "downloaded": true,
+                "build_ts": c.build_ts,
+                "version": version_of_ts(c.build_ts),
+                "path": c.path.display().to_string(),
+            })),
+            None => Ok(serde_json::json!({"downloaded": false})),
+        }
+    })
+    .await
+    .map_err(|e| format!("扫描更新包线程失败: {e}"))?
+}
+
+/// 用已下载的更新包直接应用更新并重启(「重启以更新」按钮)。
+///
+/// 与 `apply_update` 的区别:不做网络检查、不下载——只扫本地目录拿候选,
+/// 没有比当前新的包就报错。换文件/刷新入口/重启流程与 `apply_update` 相同。
+#[tauri::command]
+async fn apply_downloaded(app: tauri::AppHandle) -> Result<(), String> {
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let dirs = updater::scan_dirs(None);
+        let candidate =
+            updater::find_local_update(&dirs).ok_or("本机没有已下载的新版本更新包")?;
+        eprintln!(
+            "[updater] 用已下载包应用更新: {} (编译时间 {})",
             candidate.path.display(),
             candidate.build_ts
         );

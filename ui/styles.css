@@ -195,6 +195,21 @@ body {
   background: transparent;
 }
 
+/* 链接样式按钮(「重启以更新」):无边框背景,悬停变色,紧凑排在内联行里 */
+.btn.link {
+  background: transparent;
+  border: none;
+  color: var(--accent);
+  padding: 0 4px;
+  font-size: 13px;
+}
+
+.btn.link:hover {
+  text-decoration: underline;
+  border: none;
+  color: var(--accent-dark);
+}
+
 .btn.small {
   padding: 4px 10px;
   font-size: 12px;
@@ -1719,6 +1734,17 @@ svg.flow-links {
   font-size: 15px;
   font-weight: 600;
   word-break: break-all;
+}
+
+/* 「已下载 <版本> — 重启以更新」行:版本号用强调色,整体在 hint 行高上 */
+#downloadedRow {
+  margin-top: 4px;
+}
+
+#downloadedRow .hint {
+  min-width: 0;
+  color: var(--accent);
+  font-weight: 600;
 }
 
 /* 批量测试结果:有效=绿、无效=红(整行着色,悬停提示里有错误信息) */
