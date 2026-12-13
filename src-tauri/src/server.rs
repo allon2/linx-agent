@@ -18,8 +18,7 @@ use crate::plugin::{call_plugin_raw, wait_for_chunk, PluginManager};
 use crate::protocol::{Protocol, StreamEvent};
 use crate::stream::{
     normal_to_anthropic_response, normal_to_gemini_response, normal_to_openai_response,
-    normal_to_responses_response, AnthropicStreamParser, GeminiStreamParser,
-    OpenaiStreamParser, Renderer, ResponsesStreamParser,
+    normal_to_responses_response, translate_stream_frames, Renderer,
 };
 use crate::translate;
 use axum::body::Body;
@@ -919,7 +918,9 @@ fn human_confirm_response(client: Protocol, risk: &str, stream: bool) -> Respons
         frames.extend(r.render(&StreamEvent::Done {
             stop_reason: crate::protocol::StopReason::EndTurn,
         }));
-        if matches!(client, Protocol::Openai | Protocol::Responses) {
+        if matches!(client, Protocol::Responses) {
+            // OpenAI 客户端的 [DONE] 已由 Renderer 的 Done 分支自带;Responses 协议
+            // 渲染器不发 [DONE],这里补上。
             frames.push(crate::stream::sse("", &json!("[DONE]")));
         }
         let body = frames.join("");
@@ -1134,6 +1135,12 @@ async fn passthrough(
     let mut body = body.clone();
     if !model.is_empty() {
         body["model"] = json!(model);
+    }
+    // OpenAI 兼容上游透传:流式请求强制补 stream_options.include_usage,
+    // 否则客户端(如 codex)没带该参数时上游流末尾不发 usage 块,网关拿不到 tokens。
+    // 已带的客户端设置不覆盖;仅 OpenAI 协议(Responses/Gemini/Anthropic 无此参数)。
+    if protocol == Protocol::Openai {
+        translate::ensure_openai_stream_usage(&mut body);
     }
     // 上下文压缩对透传同样生效(此前只在翻译路径做,codex→同协议上游会跳过压缩)。
     // 同协议透传按客户端协议归一化,压缩后仍用透传发送(结构等价)。
@@ -1521,41 +1528,20 @@ fn stream_translation_response(
     let text = String::from_utf8_lossy(body).to_string();
     let events = parse_sse_frames(&text);
     let model = model.to_string();
+    let stream_id = format!("msg_{}", now_unix());
 
     // 用 async-stream 构造字节流,避免 mpsc::Receiver 不实现 Stream 的问题。
+    // 解析+渲染流水线在 stream::translate_stream_frames(Done 暂扣到最后,
+    // 收全 usage 再收尾),这里只负责把帧变成字节流。
     let stream = async_stream::stream! {
-        let mut parser = match upstream_protocol {
-            Protocol::Anthropic => Parser::Anthropic(AnthropicStreamParser::default()),
-            Protocol::Openai => Parser::Openai(OpenaiStreamParser::default()),
-            Protocol::Responses => Parser::Responses(ResponsesStreamParser::default()),
-            Protocol::Gemini => Parser::Gemini(GeminiStreamParser::default()),
-        };
-        let mut renderer = Renderer::new(client_protocol, &model, &format!("msg_{}", now_unix()));
-        renderer.set_tools(tools);
-        let mut ended = false;
-        for frame in events {
-            for ev in parser.handle(&frame) {
-                match ev {
-                    StreamEvent::Error { .. } => {
-                        ended = true;
-                    }
-                    StreamEvent::Done { .. } => {
-                        ended = true;
-                    }
-                    _ => {}
-                }
-                for out_frame in renderer.render(&ev) {
-                    yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(out_frame));
-                }
-                if ended {
-                    return;
-                }
-            }
-        }
-        // 上游流意外结束:补一个正常收尾。
-        for out_frame in renderer.render(&StreamEvent::Done {
-            stop_reason: crate::protocol::StopReason::EndTurn,
-        }) {
+        for out_frame in translate_stream_frames(
+            upstream_protocol,
+            client_protocol,
+            &model,
+            &stream_id,
+            &events,
+            tools,
+        ) {
             yield Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(out_frame));
         }
     };
@@ -1572,25 +1558,6 @@ fn stream_translation_response(
         resp = resp.header("x-request-id", ct.1.clone());
     }
     resp.body(Body::from_stream(stream)).unwrap()
-}
-
-/// 流式解析器包装。
-enum Parser {
-    Anthropic(AnthropicStreamParser),
-    Openai(OpenaiStreamParser),
-    Responses(ResponsesStreamParser),
-    Gemini(GeminiStreamParser),
-}
-
-impl Parser {
-    fn handle(&mut self, data: &str) -> Vec<StreamEvent> {
-        match self {
-            Parser::Anthropic(p) => p.handle(data),
-            Parser::Openai(p) => p.handle(data),
-            Parser::Responses(p) => p.handle(data),
-            Parser::Gemini(p) => p.handle(data),
-        }
-    }
 }
 
 /// 把 SSE 文本拆成 data 载荷列表。

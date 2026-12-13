@@ -890,15 +890,36 @@ pub fn normal_to_openai(req: &NormalRequest) -> Value {
         body.insert("stop".into(), json!(req.stop));
     }
     body.insert("stream".into(), json!(req.stream));
-    if req.stream {
-        body.insert("stream_options".into(), json!({"include_usage": true}));
-    }
     for (k, v) in &req.extra {
         if k == "reasoning_effort" || k == "reasoning" {
             body.insert(k.clone(), v.clone());
         }
     }
-    Value::Object(body)
+    let mut body = Value::Object(body);
+    ensure_openai_stream_usage(&mut body);
+    body
+}
+
+/// OpenAI 兼容出站:流式请求强制补 `stream_options.include_usage`。
+/// 不补的话上游流末尾不发 usage 块,网关与客户端都拿不到 tokens
+/// (翻译路径 normal_to_openai 与透传路径 passthrough 共用)。
+/// 已有 stream_options 时只补 include_usage 键、不覆盖其余字段;非流式不动。
+pub fn ensure_openai_stream_usage(body: &mut Value) {
+    if body.get("stream").and_then(Value::as_bool) != Some(true) {
+        return;
+    }
+    match body.get_mut("stream_options").and_then(Value::as_object_mut) {
+        Some(so) => {
+            if so.get("include_usage").and_then(Value::as_bool) != Some(true) {
+                so.insert("include_usage".into(), json!(true));
+            }
+        }
+        None => {
+            if let Some(obj) = body.as_object_mut() {
+                obj.insert("stream_options".into(), json!({"include_usage": true}));
+            }
+        }
+    }
 }
 
 /// 把累积的文本/图片/工具调用冲刷成一条 OpenAI 消息。
@@ -1686,6 +1707,35 @@ pub fn gemini_response_to_normal(body: &Value, model: &str) -> NormalResponse {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ensure_openai_stream_usage_injects_and_preserves() {
+        // 非流式不注入。
+        let mut b = json!({"model": "m", "stream": false});
+        ensure_openai_stream_usage(&mut b);
+        assert!(b.get("stream_options").is_none());
+
+        // 流式缺 stream_options:补 include_usage。
+        let mut b = json!({"model": "m", "stream": true});
+        ensure_openai_stream_usage(&mut b);
+        assert_eq!(b["stream_options"]["include_usage"], json!(true));
+
+        // 已带 include_usage=false 的客户端设置:强制改 true(1.1 目的就是拿准 tokens)。
+        let mut b = json!({"stream": true, "stream_options": {"include_usage": false}});
+        ensure_openai_stream_usage(&mut b);
+        assert_eq!(b["stream_options"]["include_usage"], json!(true));
+
+        // stream_options 带其他字段:保留其余字段,只补 include_usage。
+        let mut b = json!({"stream": true, "stream_options": {"foo": 1}});
+        ensure_openai_stream_usage(&mut b);
+        assert_eq!(b["stream_options"]["foo"], json!(1));
+        assert_eq!(b["stream_options"]["include_usage"], json!(true));
+
+        // stream 缺失/非布尔:不动(Responses 协议无此参数,误入也不破坏 body)。
+        let mut b = json!({"model": "m"});
+        ensure_openai_stream_usage(&mut b);
+        assert!(b.get("stream_options").is_none());
+    }
 
     #[test]
     fn gemini_stream_flag_roundtrip() {

@@ -512,13 +512,18 @@ impl GeminiStreamParser {
             }
         }
         if let Some(um) = v.get("usageMetadata") {
-            out.push(StreamEvent::Usage {
+            // Gemini 末帧 usageMetadata 与 finishReason 同帧,但解析器在 candidates
+            // 分支已先产出 Done——Usage 必须排到 Done 之前,否则(流水线暂扣 Done
+            // 的情况下)同一批事件里 Done 会吞掉收尾前的 usage 合并时机。
+            // 稳妥起见把 Usage 事件移到本批输出最前面。
+            let usage_ev = StreamEvent::Usage {
                 usage: Usage {
                     input_tokens: um.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0) as u32,
                     output_tokens: um.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0) as u32,
                     ..Default::default()
                 },
-            });
+            };
+            out.insert(0, usage_ev);
         }
         out
     }
@@ -587,6 +592,24 @@ impl Renderer {
     /// 设置工具定义(用于按 schema 修复流式工具参数类型)。
     pub fn set_tools(&mut self, tools: Vec<ToolDef>) {
         self.tools = tools;
+    }
+
+    /// 合并 usage 而非覆盖:上游分段上报(Anthropic message_start 带 input、
+    /// message_delta 只带 output),直接赋值会把已收到的字段清零。
+    /// OpenAI 的末尾 usage chunk 是全量的,字段全非零,同样成立。
+    pub fn merge_usage(&mut self, u: &Usage) {
+        if u.input_tokens > 0 {
+            self.usage.input_tokens = u.input_tokens;
+        }
+        if u.output_tokens > 0 {
+            self.usage.output_tokens = u.output_tokens;
+        }
+        if u.cache_read_input_tokens > 0 {
+            self.usage.cache_read_input_tokens = u.cache_read_input_tokens;
+        }
+        if u.cache_write_input_tokens > 0 {
+            self.usage.cache_write_input_tokens = u.cache_write_input_tokens;
+        }
     }
 
     /// 缓冲的参数片段收齐后:合并、按工具 schema 修复类型,再一次性发给客户端。
@@ -677,6 +700,12 @@ impl Renderer {
 
     fn render_anthropic(&mut self, ev: &StreamEvent) -> Vec<String> {
         let mut out = Vec::new();
+        // 先收下 usage 再决定是否发 message_start:上游 message_start 自带
+        // usage(Anthropic→Anthropic 首事件就是它),让给客户端的 message_start
+        // 带真实 input_tokens 而不是 0。
+        if let StreamEvent::Usage { usage } = ev {
+            self.merge_usage(usage);
+        }
         if !self.started {
             self.started = true;
             out.push(sse(
@@ -691,7 +720,10 @@ impl Renderer {
                         "content": [],
                         "stop_reason": Value::Null,
                         "stop_sequence": Value::Null,
-                        "usage": {"input_tokens": 0, "output_tokens": 0},
+                        "usage": {
+                            "input_tokens": self.usage.input_tokens,
+                            "output_tokens": self.usage.output_tokens,
+                        },
                     }
                 }),
             ));
@@ -820,7 +852,7 @@ impl Renderer {
                 close_block(&mut out, &mut self.open_blocks, slot);
             }
             StreamEvent::Usage { usage } => {
-                self.usage = usage.clone();
+                self.merge_usage(usage);
             }
             StreamEvent::Done { stop_reason } => {
                 self.stop_reason = stop_reason.clone();
@@ -836,7 +868,10 @@ impl Renderer {
                     &json!({
                         "type": "message_delta",
                         "delta": {"stop_reason": stop_reason.as_str(), "stop_sequence": Value::Null},
-                        "usage": {"output_tokens": self.usage.output_tokens},
+                        "usage": {
+                            "input_tokens": self.usage.input_tokens,
+                            "output_tokens": self.usage.output_tokens,
+                        },
                     }),
                 ));
                 out.push(sse("message_stop", &json!({"type": "message_stop"})));
@@ -902,7 +937,10 @@ impl Renderer {
                 self.flush_tool_args(*index, &mut out);
             }
             StreamEvent::Usage { usage } => {
-                self.usage = usage.clone();
+                // 只更新状态,不发帧:Gemini 上游每个 chunk 都带 usageMetadata,
+                // 逐帧透发会给 OpenAI 客户端发一串 usage chunk。usage 统一在
+                // Done 收尾时插到 finish chunk 之后(OpenAI 规范位置)。
+                self.merge_usage(usage);
             }
             StreamEvent::Done { stop_reason } => {
                 self.stop_reason = stop_reason.clone();
@@ -915,10 +953,28 @@ impl Renderer {
                     _ => "stop",
                 };
                 out.push(self.openai_chunk(json!({}), Some(finish)));
-                out.push(self.openai_chunk(
-                    json!({}),
-                    Some(if matches!(stop_reason, StopReason::ToolUse) { "tool_calls" } else { "stop" }),
-                ));
+                // usage chunk:OpenAI 规范里排 finish 之后、choices 为空。
+                // 只有真拿到 usage 才发(全零不发,避免客户端当 0 计费)。
+                if self.usage.input_tokens > 0 || self.usage.output_tokens > 0 {
+                    let u = &self.usage;
+                    out.push(sse(
+                        "",
+                        &json!({
+                            "id": self.id,
+                            "object": "chat.completion.chunk",
+                            "created": 0,
+                            "model": self.model,
+                            "choices": [],
+                            "usage": {
+                                "prompt_tokens": u.input_tokens,
+                                "completion_tokens": u.output_tokens,
+                                "total_tokens": u.input_tokens + u.output_tokens,
+                            },
+                        }),
+                    ));
+                }
+                // OpenAI 流式以 [DONE] 结尾,部分客户端(如 openai SDK)靠它收流。
+                out.push(sse("", &json!("[DONE]")));
             }
             StreamEvent::Error { message } => {
                 self.flush_all_tool_args(&mut out);
@@ -1312,6 +1368,76 @@ impl Renderer {
     }
 }
 
+/// 流式解析器包装。
+enum StreamParser {
+    Anthropic(AnthropicStreamParser),
+    Openai(OpenaiStreamParser),
+    Responses(ResponsesStreamParser),
+    Gemini(GeminiStreamParser),
+}
+
+impl StreamParser {
+    fn new(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Anthropic => StreamParser::Anthropic(AnthropicStreamParser::default()),
+            Protocol::Openai => StreamParser::Openai(OpenaiStreamParser::default()),
+            Protocol::Responses => StreamParser::Responses(ResponsesStreamParser::default()),
+            Protocol::Gemini => StreamParser::Gemini(GeminiStreamParser::default()),
+        }
+    }
+
+    fn handle(&mut self, data: &str) -> Vec<StreamEvent> {
+        match self {
+            StreamParser::Anthropic(p) => p.handle(data),
+            StreamParser::Openai(p) => p.handle(data),
+            StreamParser::Responses(p) => p.handle(data),
+            StreamParser::Gemini(p) => p.handle(data),
+        }
+    }
+}
+
+/// 上游 SSE 帧 → 归一化事件 → 客户端 SSE 帧的完整流水线(翻译路径流式用)。
+///
+/// Done 事件暂扣到最后:OpenAI 带 `stream_options.include_usage` 时独立
+/// usage chunk 排在 finish chunk 之后,Gemini 的 usageMetadata 与 finishReason
+/// 同帧但解析器先产出 Done——立即收尾就丢 usage。先把所有帧消费完收全
+/// usage(渲染器内合并),最后再渲染 Done 收尾。上游没发 Done(断流)时补
+/// end_turn 收尾。
+pub fn translate_stream_frames(
+    upstream_protocol: Protocol,
+    client_protocol: Protocol,
+    model: &str,
+    id: &str,
+    frames: &[String],
+    tools: Vec<ToolDef>,
+) -> Vec<String> {
+    let mut parser = StreamParser::new(upstream_protocol);
+    let mut renderer = Renderer::new(client_protocol, model, id);
+    renderer.set_tools(tools);
+    let mut out: Vec<String> = Vec::new();
+    let mut done_ev: Option<StreamEvent> = None;
+    for frame in frames {
+        for ev in parser.handle(frame) {
+            match ev {
+                StreamEvent::Done { .. } => done_ev = Some(ev),
+                other => {
+                    let is_error = matches!(other, StreamEvent::Error { .. });
+                    out.extend(renderer.render(&other));
+                    // 上游报错即止:后续帧不再消费,错误帧已发给客户端。
+                    if is_error {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    let final_ev = done_ev.unwrap_or(StreamEvent::Done {
+        stop_reason: StopReason::EndTurn,
+    });
+    out.extend(renderer.render(&final_ev));
+    out
+}
+
 /// 拼一个 SSE 帧。
 pub fn sse(event: &str, data: &Value) -> String {
     let mut s = String::new();
@@ -1499,6 +1625,128 @@ pub fn normal_to_gemini_response(r: &NormalResponse) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn openai_stream_usage_chunk_after_finish_is_captured() {
+        // stream_options.include_usage 生效时 OpenAI 上游在 finish chunk 之后
+        // 发独立 usage chunk(choices 为空)。渲染端 Done 收尾序列必须带上它:
+        // finish chunk → usage chunk(choices=[]) → [DONE]。
+        let frames = translate_stream_frames(
+            Protocol::Openai,
+            Protocol::Openai,
+            "m",
+            "id",
+            &[
+                r#"{"choices":[{"delta":{"role":"assistant","content":"hi"},"index":0}]}"#.into(),
+                r#"{"choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#.into(),
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all = frames.join("");
+        // usage 数值必须出现在流里(此前 Done 即收尾,末尾 usage chunk 被丢弃)。
+        assert!(all.contains(r#""prompt_tokens":11"#), "usage 应透出: {all}");
+        assert!(all.contains(r#""completion_tokens":7"#));
+        // usage chunk 在 finish 之后、choices 为空;[DONE] 收尾。
+        let finish_pos = all.find(r#""finish_reason":"stop""#).unwrap();
+        let usage_pos = all.find(r#""prompt_tokens":11"#).unwrap();
+        assert!(usage_pos > finish_pos, "usage chunk 应在 finish 之后");
+        let usage_line = frames
+            .iter()
+            .find(|f| f.contains(r#""prompt_tokens":11"#))
+            .unwrap();
+        assert!(usage_line.contains(r#""choices":[]"#));
+        assert!(all.contains("[DONE]"));
+    }
+
+    #[test]
+    fn openai_stream_without_usage_omits_usage_chunk() {
+        // 上游没回 usage(如未带 include_usage 的旧路径):不发全零 usage chunk。
+        let frames = translate_stream_frames(
+            Protocol::Openai,
+            Protocol::Openai,
+            "m",
+            "id",
+            &[
+                r#"{"choices":[{"delta":{"content":"hi"},"index":0}]}"#.into(),
+                r#"{"choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all = frames.join("");
+        assert!(!all.contains("prompt_tokens"), "无 usage 不应发 usage chunk: {all}");
+        assert!(all.contains("[DONE]"));
+    }
+
+    #[test]
+    fn anthropic_stream_usage_input_not_lost_from_message_delta() {
+        // Anthropic 客户端:上游 message_start 带 input_tokens、message_delta 只带
+        // output_tokens——合并后收尾 usage 必须两者都在(此前 input 被覆盖成 0)。
+        let frames = translate_stream_frames(
+            Protocol::Anthropic,
+            Protocol::Anthropic,
+            "m",
+            "id",
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":33,"output_tokens":0}}}"#.into(),
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#.into(),
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#.into(),
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all = frames.join("");
+        // message_delta.usage 应带 input+output。
+        let delta_line = frames
+            .iter()
+            .find(|f| f.contains("message_delta"))
+            .unwrap();
+        assert!(delta_line.contains(r#""input_tokens":33"#), "input_tokens 不应丢失: {all}");
+        assert!(delta_line.contains(r#""output_tokens":5"#));
+    }
+
+    #[test]
+    fn anthropic_stream_message_start_carries_upstream_input_tokens() {
+        // Anthropic→Anthropic:上游首帧 message_start 自带真实 input_tokens,
+        // 给客户端的 message_start 也应带(此前硬编码 0)。
+        let frames = translate_stream_frames(
+            Protocol::Anthropic,
+            Protocol::Anthropic,
+            "m",
+            "id",
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":99,"output_tokens":0}}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let start_line = frames
+            .iter()
+            .find(|f| f.contains("message_start"))
+            .unwrap();
+        assert!(start_line.contains(r#""input_tokens":99"#), "message_start 应带真实 input: {start_line}");
+    }
+
+    #[test]
+    fn gemini_stream_final_frame_usage_reaches_openai_client() {
+        // Gemini 上游末帧 usageMetadata 与 finishReason 同帧:
+        // 转成 OpenAI 客户端时收尾 usage chunk 必须带数值(此前 Done 先产出、
+        // usage 全零被丢弃)。
+        let frames = translate_stream_frames(
+            Protocol::Gemini,
+            Protocol::Openai,
+            "m",
+            "id",
+            &[
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"index":0}]}"#.into(),
+                r#"{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":44,"candidatesTokenCount":6,"totalTokenCount":50}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all = frames.join("");
+        assert!(all.contains(r#""prompt_tokens":44"#), "Gemini usage 应透出: {all}");
+        assert!(all.contains(r#""completion_tokens":6"#));
+        assert!(all.contains("[DONE]"));
+    }
 
     #[test]
     fn gemini_renderer_skips_empty_tool_start_and_emits_full_call_at_done() {

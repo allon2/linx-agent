@@ -13,6 +13,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 ### EN
 
 #### Added
+- **Forced streaming usage accounting** (ROADMAP 1.1): streaming requests now carry accurate token counts end to end. Outbound requests to OpenAI-compatible upstreams get `stream_options.include_usage` injected automatically — both the translation path (`normal_to_openai`) and the **passthrough** path (OpenAI client → OpenAI upstream), which previously forwarded the client body verbatim, so codex-style clients that omit `stream_options` never received a usage block. The captured usage is now rendered back to clients: OpenAI clients get a trailing usage chunk (`choices: []`) after the finish chunk plus the `[DONE]` sentinel (previously dropped entirely, and the stream had no `[DONE]`); Anthropic clients get `input_tokens` in `message_delta.usage` and a real `input_tokens` in `message_start` instead of hardcoded zeros. Usage events merge instead of overwrite, so a `message_delta` carrying only `output_tokens` no longer zeroes the `input_tokens` from `message_start`. The Gemini parser now emits usage before the same-frame finish event, and the stream pipeline (`stream::translate_stream_frames`) holds the Done event until all SSE frames are consumed so a trailing usage chunk is never discarded.
 - **"Downloaded — Restart to Update" row on the Update page** (Claude Desktop style): when an update package newer than the running version exists on disk (downloaded by a previous check, or placed in a scanned directory), the version card shows a highlighted row `<version> downloaded` with a **Restart to Update** link. Clicking it applies the already-downloaded package directly — no re-check, no re-download; it copies the package into the startup directory, refreshes the entry exe and restarts. The row appears when the page opens and after every check-update; backed by two new commands, `check_downloaded` (local scan only, no network) and `apply_downloaded`.
 
 #### Changed
@@ -29,6 +30,7 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 ### [Unreleased] - 2026-12-13
 
 #### 新增
+- **强制流式 usage 记账**(路线图 1.1):流式请求现在端到端都能拿到准确 token 数。发往 OpenAI 兼容上游的出站请求自动补 `stream_options.include_usage`——翻译路径(`normal_to_openai`)与**透传路径**(OpenAI 客户端 → OpenAI 上游)都覆盖;此前透传原样转发客户端请求体,codex 这类不带 `stream_options` 的客户端永远收不到 usage 块。拿到的 usage 现在会渲染回客户端:OpenAI 客户端在 finish chunk 之后收到末尾 usage chunk(`choices: []`)与 `[DONE]` 结尾(此前整块丢弃,且流没有 `[DONE]`);Anthropic 客户端的 `message_delta.usage` 带上 `input_tokens`,`message_start` 也不再硬编码 0 而是透传真实值。usage 事件改为**合并而非覆盖**——只带 `output_tokens` 的 `message_delta` 不再把 `message_start` 的 `input_tokens` 清零。Gemini 解析器把同帧的 usage 事件排到 finish 事件之前;流式流水线(`stream::translate_stream_frames`)把 Done 事件暂扣到所有 SSE 帧消费完再收尾,末尾 usage chunk 不再被丢弃。
 - **更新页新增「<版本> 已下载 — 重启以更新」行**(Claude Desktop 风格):本机已有比运行版本新的更新包(上次检查下载的,或放在扫描目录里的)时,版本卡片亮出一行高亮的「<版本> 已下载」,右侧「重启以更新」链接。点击后**直接用已下载的包换文件重启**——不重新检查、不重新下载;包复制进启动目录、刷新入口 exe 后拉起新版本。打开更新页与每次检查更新后都会刷新该行;由两个新命令支撑:`check_downloaded`(只扫本地不联网)与 `apply_downloaded`。
 
 #### 变更
