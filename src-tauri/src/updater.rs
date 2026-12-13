@@ -851,7 +851,9 @@ pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Ca
 ///   旧 exe 改名 `.old` → 候选复制为不带版本号 `linx-agent.exe`(成为新的入口)
 ///   → 删除候选原文件 → spawn 新入口。
 ///
-/// spawn 都带 `--restart-wait-ms 1500`(等旧进程退出释放端口/互斥体)+ `--from`
+/// spawn 都带 `--restart-wait-ms 2500`(等旧进程退出释放端口/互斥体/文件锁
+/// ——退出流程里托盘隐藏 + AppHandle::exit 有最长 2 秒兜底睡眠,1.5s 等不到,
+/// 接班进程会抢锁失败退化成"唤醒已有窗口"或 serve 绑端口失败)+ `--from`
 /// (候选目录继续作为扫描位置)。成功时进程退出不返回;失败返回 Err(旧 exe 已还原)。
 pub fn apply_update_and_restart(
     candidate: &Candidate,
@@ -932,10 +934,12 @@ fn refresh_entry_exe(entry: &Path, candidate: &Candidate) -> Result<(), String> 
 
 /// spawn 新常驻进程(带等待与来源记录)。**只 spawn 不退出**——收尾(刷入口/
 /// 隐藏托盘/退出)由调用方在自己流程里做,保证 spawn 失败时入口等文件未被改动。
+/// 等待 2500ms:本进程退出流程有最长 2 秒兜底睡眠(托盘隐藏等待),接班进程
+/// 要等它彻底退干净(互斥体/端口/旧常驻文件的锁全部释放)才能接管 + 清理。
 /// spawn 失败返回 Err。
 fn spawn_successor(new_exe: &str, candidate: &Candidate) -> Result<(), String> {
     let mut cmd = crate::netinfo::silent_command(new_exe);
-    cmd.arg("--restart-wait-ms").arg("1500");
+    cmd.arg("--restart-wait-ms").arg("2500");
     cmd.arg("--from").arg(&candidate.path);
     if let Err(e) = cmd.spawn() {
         return Err(format!("启动新进程失败: {e}"));
@@ -1027,15 +1031,21 @@ fn apply_update_unversioned(
     finish_update_exit(app)
 }
 
-/// 清理更新残留(exe 目录 + 记录的扫描目录):
+/// 清理更新残留(exe 目录 + 启动来源目录 + 记录的扫描目录 + extra_dir):
 /// - `agent*.old.*` / `*.tmp`(Windows 换文件时的旧版本墓碑、下载临时文件);
-/// - 编译时间不大于当前版本的带版本号产物(已被消费/过期的更新包)。
+/// - 编译时间不大于当前版本的带版本号产物(已被消费/过期的更新包);
+/// - 旧名不带版本号的入口 exe(旧版 cargo 产物)。
 ///
 /// 编译时间更新的带版本号产物是待安装的更新包,**保留**。
+/// `extra_dir` 是配置的 `update.local_dir`(用户自设的下载/扫描目录)——
+/// 下载落盘的规范包消费后也留在这里,不纳入清理会越积越多。
 /// 另外清理旧版运行目录 `~\.agent-gateway\app\`(迁移 update-scan.json 后
 /// 整目录删除——新版常驻文件在启动目录,那里不再需要)。
-/// 正常启动、确认自己是唯一实例后调用。
-pub fn cleanup_old_files() {
+///
+/// 在**单实例接管成功之后**调用:更新接班的进程此刻旧实例已退出,
+/// 旧常驻文件的锁已释放,过时版本一次删净(清理放在 acquire 之前时,
+/// 旧文件还被旧实例锁着,只能靠"下次启动"再删,永远慢一拍)。
+pub fn cleanup_old_files(extra_dir: Option<&str>) {
     cleanup_legacy_app_dir();
     let Ok(exe) = current_exe() else { return };
     let cur_ts = current_build_ts();
@@ -1049,6 +1059,15 @@ pub fn cleanup_old_files() {
         }
     }
     for d in remembered_scan_dirs() {
+        if !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    if let Some(d) = extra_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
         if !dirs.contains(&d) {
             dirs.push(d);
         }
@@ -1345,6 +1364,45 @@ mod tests {
         assert!(is_legacy_artifact_name("agent.exe.download.tmp"));
         assert!(!is_legacy_artifact_name("linx-agent.exe"));
         assert!(!is_legacy_artifact_name("lint.exe"));
+    }
+
+    /// 清理 extra_dir(配置的 update.local_dir):过时(编译时间不大于当前)
+    /// 的带版本号包删除,比当前新的更新包保留,墓碑删除。在临时目录构造,
+    /// 不碰真实启动目录。
+    #[test]
+    fn cleanup_consumes_stale_packages_in_extra_dir() {
+        let mm = version_prefix();
+        let cur = current_build_ts();
+        let dir = std::env::temp_dir().join(format!(
+            "linx-agent-cleanup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, stamp: Option<u64>| -> PathBuf {
+            let p = dir.join(name);
+            let mut body = b"MZ fake exe body\n".to_vec();
+            if let Some(ts) = stamp {
+                body.extend_from_slice(format!("agent-build-ts={ts}",).as_bytes());
+            }
+            std::fs::write(&p, &body).unwrap();
+            p
+        };
+        // 过时包(比当前旧)与墓碑:应被删。
+        let stale = mk(&format!("linx-agent-{mm}{}.exe", cur - 1), Some(cur - 1));
+        let tomb = mk("linx-agent.exe.old.999", None);
+        // 比当前新的包:保留(待安装的更新包)。
+        let fresh = mk(&format!("linx-agent-{mm}{}.exe", cur + 1), Some(cur + 1));
+        // 与本应用无关的文件:不动。
+        let other = mk("readme.txt", None);
+
+        cleanup_old_files(Some(dir.to_str().unwrap()));
+
+        assert!(!stale.exists(), "过时更新包应被清理");
+        assert!(!tomb.exists(), "墓碑应被清理");
+        assert!(fresh.exists(), "比当前新的更新包应保留");
+        assert!(other.exists(), "无关文件不动");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 新约定:常驻运行文件 = 带版本号副本;入口 linx-agent[.exe] 永不被 spawn

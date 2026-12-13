@@ -217,13 +217,14 @@ fn is_update_available(_app: &AppHandle) -> bool {
 
 /// 托盘菜单「重启」:正常重启应用(无更新时的行为)。
 ///
-/// spawn 自身 `--restart-wait-ms 1500`(新进程等本进程退出释放端口/互斥体)
+/// spawn 自身 `--restart-wait-ms 2500`(新进程等本进程退出释放端口/互斥体,
+/// 托盘隐藏是主线程投递,退出要等它跑完;接班进程醒来后顺带清理过时版本残留)
 /// → 本进程隐藏托盘图标 → exit(0)。与「更新」页「重启应用」按钮一致。
 fn restart_app(app: &AppHandle) {
     // spawn 自身要在拿到 exe 路径后进行;失败则只退出(用户可手动再启)。
     if let Ok(exe) = std::env::current_exe() {
         let mut cmd = crate::netinfo::silent_command(&exe.to_string_lossy());
-        cmd.arg("--restart-wait-ms").arg("1500");
+        cmd.arg("--restart-wait-ms").arg("2500");
         let _ = cmd.spawn();
     }
     hide_tray(app);

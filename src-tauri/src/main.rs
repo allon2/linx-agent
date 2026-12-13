@@ -396,7 +396,10 @@ fn run_cli(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
     attach_console();
 
     // 更新残留清理 + 启动来源处理(与 GUI 模式一致;serve 也能被更新)。
-    updater::cleanup_old_files();
+    // serve 无单实例互斥体,但更新链 spawn 时带 --restart-wait-ms 等待旧进程
+    // 退出;这里再把清理放到监听建立之前,旧实例正常应已退出(文件锁释放)。
+    let update_local = cfg.update.local_dir.clone();
+    updater::cleanup_old_files(update_local.as_deref());
     if let Some(from) = updater::launch_from() {
         if let Some(dir) = from.parent() {
             updater::remember_scan_dir(dir);
@@ -439,9 +442,6 @@ fn run_cli(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
 
 /// GUI 模式:窗口 + 后台网关。
 fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
-    // 上次自更新的残留(旧 exe 墓碑 / 已消费的带版本号更新包 / 旧版运行
-    // 目录 app\)清理掉。
-    updater::cleanup_old_files();
     // 启动来源(自搬迁时 = 入口 linx-agent.exe 路径,或更新时 = 候选包路径):
     // 记住它的目录作为以后的更新扫描位置。带版本号的来源是常驻文件本身,
     // 不能删(新约定:运行版本 = 更新包合一)。
@@ -452,7 +452,8 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
     }
     // 单实例:已有 GUI 在跑时,发信号让它自己把窗口显示出来,然后本进程退出,
     // 避免双开抢端口/出双托盘。信号走命名事件,由**已有实例**自己调 Tauri 的
-    // show()——外部用原生 ShowWindow 会让 Tauri 内部的可见性状态失配,窗口之后 hide 不掉。
+    // show()——外部用原生 ShowWindow 会让 Tauri 内部的可见性状态会与实际不一致,
+    // 窗口之后 hide 不掉。
     let _single = match single::SingleInstance::acquire() {
         Ok(g) => g,
         Err(()) => {
@@ -460,6 +461,11 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             return;
         }
     };
+    // 更新残留清理(旧 exe 墓碑 / 已消费的带版本号更新包 / 旧版运行目录 app\)。
+    // 必须在单实例接管**之后**:更新接班的进程此刻旧实例已退出、旧常驻文件的
+    // 锁已释放,过时版本(含配置 local_dir 里的)一次删净;放在 acquire 之前
+    // 时旧文件还被旧实例锁着删不掉,只能靠"下次启动"再试,永远慢一拍。
+    updater::cleanup_old_files(cfg.update.local_dir.as_deref());
     // 唤起事件(供别的实例发信号),由后台线程监听。
     let activation = single::SingleInstance::create_activation_event();
     let addr: SocketAddr = match format!("{host}:{port}").parse() {
@@ -1137,14 +1143,15 @@ fn os_display_name() -> String {
 
 /// 重启应用(「更新」页「重启应用」按钮):编译/更新后让新版本生效。
 ///
-/// 流程:spawn 自身 `linx-agent --restart-wait-ms 1500`(新进程先睡 1.5s,等本进程
-/// 退出并释放监听端口与单实例互斥体)→ 本进程隐藏托盘图标 → exit(0)。
-/// 新进程醒来后按 GUI 正常流程启动(单实例、托盘、网关全部重建)。
+/// 流程:spawn 自身 `linx-agent --restart-wait-ms 2500`(新进程先睡 2.5s,等本进程
+/// 退出并释放监听端口与单实例互斥体——托盘隐藏是主线程投递,退出要等它跑完;
+/// 接班进程醒来后还能把过时版本的残留一次清干净)→ 本进程隐藏托盘图标 → exit(0)。
+/// 新进程醒来后按 GUI 正常流程启动(单实例、清理、托盘、网关全部重建)。
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
     let mut cmd = crate::netinfo::silent_command(&exe.to_string_lossy());
-    cmd.arg("--restart-wait-ms").arg("1500");
+    cmd.arg("--restart-wait-ms").arg("2500");
     cmd.spawn().map_err(|e| format!("启动新进程失败: {e}"))?;
     // 退出前把托盘图标藏起来,避免残留"幽灵图标"(与托盘退出菜单一致)。
     tray::hide_tray(&app);

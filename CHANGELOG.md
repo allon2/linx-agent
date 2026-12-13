@@ -8,6 +8,26 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [0.0.20261213120322] - 2026-12-13
+
+### EN
+
+#### Changed
+- **Stale versions are cleaned up right after an update lands**: the residual cleanup now also covers the configured extra scan directory (`update.local_dir`), so downloaded packages pile up no more; and it runs **after** the new process has acquired the single-instance guard — at that moment the old instance has exited and released its file locks, so the replaced resident exe and other outdated copies are deleted in one pass instead of waiting for "next start".
+- Restart hand-off waits bumped from 1.5 s to 2.5 s (update restart / restart app / tray restart): the exiting process spends up to 2 s in tray-hide fallback sleep, so a 1.5 s wait could let the successor race for the mutex/port and degrade into "activate existing window" or a failed bind.
+
+---
+
+## 中文
+
+### [0.0.20261213120322] - 2026-12-13
+
+#### 变更
+- **更新落地后立即清理本机过时版本**:残留清理范围加入配置的额外扫描目录(`update.local_dir`)——下载落盘的更新包消费后不再越积越多;清理时机挪到**单实例接管成功之后**——此刻旧实例已退出、文件锁已释放,被替换的旧常驻 exe 与其他过时副本一次删净,不用等"下次启动"。
+- 重启交接等待从 1.5 秒提到 2.5 秒(更新重启/重启应用/托盘重启):退出流程里托盘隐藏有最长 2 秒兜底睡眠,1.5 秒等不完,接班进程会抢锁失败退化成"唤醒已有窗口"或绑端口失败。
+
+---
+
 ## [0.0.20261213114745] - 2026-12-13
 
 ### EN
