@@ -8,6 +8,30 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [0.0.20261213122546] - 2026-12-13
+
+### EN
+
+#### Fixed
+- **"Already the latest" is no longer reported as an error**: when every platform asset on the release is older than the running version, the updater surfaced a raw error string ("线上没有比当前版本新的更新包(或没有当前平台的产物)") that the UI prefixed with the misleading "保存失败" toast. The backend now distinguishes this case (sentinel error converted to a "no update" result) so the update page shows the normal **已是最新版本** status; only genuine failures (network/API errors, or a release with no build for this platform at all) show the "检查更新失败" error message.
+
+#### Changed
+- **Downloaded update packages are stored in an `update` subfolder** of the executable directory instead of cluttering the program directory. The scan (check update / tray watcher) and startup cleanup both cover the subfolder: a downloaded package is copied to the startup directory as the resident version when applied, and the leftover in `update\` is deleted as "consumed" on the next start.
+
+---
+
+## 中文
+
+### [0.0.20261213122546] - 2026-12-13
+
+#### 修复
+- **「已是最新版本」不再被当成错误报出**:线上 Release 有本平台产物但都不比当前版本新时,更新器把原始错误串("线上没有比当前版本新的更新包(或没有当前平台的产物)")直接抛给 UI,套上不搭调的「保存失败」提示。后端现在把这种情形单独识别(哨兵错误转成"无更新"结果),更新页正常显示**已是最新版本**;只有真故障(网络/API 错误、或整个 Release 连本平台产物都没有)才显示「检查更新失败」错误提示。
+
+#### 变更
+- **下载的更新包收进程序目录的 `update` 子目录**,不再散在程序目录。扫描(检查更新/托盘 watcher)与启动清理都覆盖该子目录:应用更新时把下载包复制为启动目录的常驻版本,`update\` 里的原文件由下次启动按「已消费」删除。
+
+---
+
 ## [0.0.20261213120322] - 2026-12-13
 
 ### EN

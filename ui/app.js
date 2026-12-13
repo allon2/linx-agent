@@ -298,7 +298,7 @@ async function checkUpdate() {
       ? t("update_found").replace("{v}", r.version).replace("{src}", r.source)
       : t("update_none");
   } catch (e) {
-    out.textContent = t("status_error") + ": " + String(e);
+    out.textContent = t("update_check_failed") + ": " + String(e);
   }
 }
 
@@ -311,7 +311,7 @@ async function updateAndRestart() {
   try {
     r = await invoke("check_update");
   } catch (e) {
-    out.textContent = t("status_error") + ": " + String(e);
+    out.textContent = t("update_check_failed") + ": " + String(e);
     return;
   }
   if (!r.available) {
@@ -326,7 +326,7 @@ async function updateAndRestart() {
     // 成功时旧进程很快退出;若还在,提示失败。
     setTimeout(() => setStatus(t("restart_failed"), true), 8000);
   } catch (e) {
-    out.textContent = t("restart_failed") + ": " + String(e);
+    out.textContent = t("update_check_failed") + ": " + String(e);
   }
 }
 

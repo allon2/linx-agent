@@ -8,6 +8,9 @@
 //! - **常驻运行版本 = 更新包** `linx-agent-0.0.<编译时间>.exe`(带版本号):
 //!   postbuild 生成的产物既是更新包也是常驻文件,更新时直接 spawn 它,
 //!   不再复制出第三份。
+//! - **下载暂存区** `update\` 子目录:从 URL 下载的更新包先落在这里(不散在
+//!   程序目录);应用更新时复制为启动目录的常驻包,子目录里的原文件由启动
+//!   清理按「已消费」删除。
 //!
 //! 改名兼容(旧名 `agent.exe` / `agent-0.0.*.exe`):旧版产物仍按墓碑/过期包
 //! 清理,已消费的旧更新包不会误判成新版本;旧入口 exe 由用户下次用新快捷
@@ -199,8 +202,8 @@ fn remembered_scan_dirs() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// 更新候选扫描目录:exe 所在目录 + 启动来源目录(--from)+
-/// 历史记录的目录 + 配置的 local_dir,全部去重,只保留存在的。
+/// 更新候选扫描目录:exe 所在目录 + 其 `update` 下载子目录 + 启动来源目录
+/// + 历史记录的目录 + 配置的 local_dir,全部去重,只保留存在的。
 pub fn scan_dirs(config_local_dir: Option<&str>) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
     let mut push = |d: Option<PathBuf>| {
@@ -211,7 +214,12 @@ pub fn scan_dirs(config_local_dir: Option<&str>) -> Vec<PathBuf> {
         }
     };
     if let Ok(exe) = current_exe() {
-        push(exe.parent().map(|p| p.to_path_buf()));
+        if let Some(parent) = exe.parent() {
+            let parent = parent.to_path_buf();
+            push(Some(parent.clone()));
+            // 下载暂存子目录(exe/update):下载的更新包落在这里,扫描要跟上。
+            push(Some(download_dir(&parent)));
+        }
     }
     if let Some(f) = launch_from() {
         push(f.parent().map(|p| p.to_path_buf()));
@@ -511,9 +519,19 @@ pub fn find_local_update(dirs: &[PathBuf]) -> Option<Candidate> {
     best
 }
 
+/// 下载暂存目录:exe 所在目录下的 `update` 子目录。
+/// 从 URL 下载的更新包落在这里(不散在程序目录);应用更新时复制为启动
+/// 目录的常驻包后,这里的原文件由启动清理按「已消费」删除。
+fn download_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join("update")
+}
+
 /// 从 URL 下载新版本 exe,**落成规范的带版本号更新包**后返回候选。
 ///
 /// 下载直连(不走上游代理);失败返回 Err。
+///
+/// 落盘位置:exe 目录下的 `update\` 子目录(见 [`download_dir`])——下载的包
+/// 不散在程序目录。临时文件与最终包同目录,保证改名是同盘原子操作。
 ///
 /// 为什么要落盘成 `linx-agent-0.0.<编译时间>.exe` 而不是用临时文件:临时文件名
 /// (`.download.tmp`)被 `find_local_update` 排除、被 `cleanup_old_files` 当
@@ -523,11 +541,16 @@ pub fn find_local_update(dirs: &[PathBuf]) -> Option<Candidate> {
 pub fn download_update(url: &str) -> Result<Candidate, String> {
     let cur_ts = current_build_ts();
     let exe = current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
+    let dir = exe
+        .parent()
+        .map(download_dir)
+        .ok_or_else(|| "取自身所在目录失败".to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
     // 临时文件放同目录,保证与目标同盘(改名才是原子操作)。
     // 直接拼后缀不用 with_extension:Unix 常驻名无扩展名但带点(0.0.<ts>),
     // with_extension 会把时间戳段当扩展名替换掉。
-    let mut tmp_os = exe.clone().into_os_string();
-    tmp_os.push(if cfg!(windows) { ".exe.download.tmp" } else { ".download.tmp" });
+    let mut tmp_os = dir.join(versioned_package_name(cur_ts)).into_os_string();
+    tmp_os.push(".download.tmp");
     let tmp = PathBuf::from(tmp_os);
     let resp = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(120))
@@ -568,7 +591,7 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
     // 校验通过:改名为规范的带版本号更新包(与 postbuild.mjs 产物同名格式),
     // 之后它就是普通的本地候选——检查/应用都走 find_local_update 一条路。
     // 同名已存在(上次下载过同一个包)直接覆盖。
-    let final_path = versioned_package_path(exe.parent(), ts);
+    let final_path = versioned_package_path(Some(&dir), ts);
     if final_path != tmp {
         let _ = std::fs::remove_file(&final_path);
         if let Err(e) = rename_download(&tmp, &final_path) {
@@ -720,6 +743,12 @@ fn asset_matches_platform(name: &str) -> bool {
 /// 多个匹配取编译时间最新的,同时间戳优先带本机架构后缀的变体。
 /// 版本时间戳直接从资产名取(下载后还要按二进制标记复核,名字只是预筛——
 /// 免得每个版本都下几十 MB 才发现不比当前新)。
+///
+/// 线上有本平台资产但都不比当前新时,返回带 [`NO_NEWER_SENTINEL`] 前缀的
+/// Err——语义是「已是最新」而非查询故障,`check_for_update` 据此转成
+/// `Ok(None)`(其余错误=网络/API 故障,照旧上抛给 UI 显示)。
+const NO_NEWER_SENTINEL: &str = "NO_NEWER_VERSION:";
+
 fn github_latest_asset(api_url: &str) -> Result<(String, String, (u64, bool)), String> {
     let cur_ts = current_build_ts();
     let resp = reqwest::blocking::Client::builder()
@@ -747,9 +776,43 @@ fn github_latest_asset(api_url: &str) -> Result<(String, String, (u64, bool)), S
             Some((name, url))
         })
         .collect();
-    let (url, name, pick) = pick_asset(cur_ts, &list)
-        .ok_or_else(|| "线上没有比当前版本新的更新包(或没有当前平台的产物)".to_string())?;
-    Ok((url.to_string(), name.to_string(), pick))
+    match pick_asset(cur_ts, &list) {
+        Some((url, name, pick)) => Ok((url.to_string(), name.to_string(), pick)),
+        None => {
+            // 有本平台资产但时间戳都不比当前新 = 已是最新,不是错误
+            // (NO_NEWER_SENTINEL,check_for_update 转成 Ok(None));
+            // 连平台资产都没有才是真错误(发布不完整)。
+            if has_platform_asset(&list) {
+                Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"))
+            } else {
+                Err("线上没有当前平台的更新产物".to_string())
+            }
+        }
+    }
+}
+
+/// 资产列表里是否存在本平台的更新包样式(不带时间戳新旧判断):
+/// `<bin>-<mm>.<数字>[<平台后缀>]<平台扩展名>`。
+fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
+    let plat = platform_asset_tag();
+    let ext = match std::env::consts::OS {
+        "windows" => ".exe",
+        "macos" => ".dmg",
+        "linux" => ".appimage",
+        _ => return false,
+    };
+    let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
+    assets.iter().any(|(name, _)| {
+        let lower = name.to_lowercase();
+        if !lower.starts_with(&prefix) || !lower.ends_with(ext) {
+            return false;
+        }
+        // 剥掉版本时间戳(前导数字)后,剩余 = 空(规范包)/ 平台后缀。
+        let body = &lower[prefix.len()..lower.len() - ext.len()];
+        let digits = body.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let stem = &body[digits..];
+        stem.is_empty() || stem == plat || stem.starts_with(&format!("{plat}-"))
+    })
 }
 
 /// 从资产列表里挑当前平台的更新包:(url, name, (编译时间, 是否显式架构变体))。
@@ -802,6 +865,8 @@ fn pick_asset<'a>(
 /// GitHub 路径允许「暂时查不到(API 限流/断网)」降级为 Ok(None)还是报错?
 /// —— 报错:用户显式点了「检查更新」,静默的 None 会显示「已是最新版本」,
 /// 掩盖网络问题;托盘静默检查那边自己把 Err 当「无更新」处理。
+/// 例外:线上有本平台资产但都不比当前新(NO_NEWER_SENTINEL)不是故障,
+/// 是「已是最新」的正常结论,由 check_for_update 转成 Ok(None)。
 pub fn resolve_update_from_url(url: &str) -> Result<Option<Candidate>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
@@ -830,6 +895,8 @@ pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Ca
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
         match resolve_update_from_url(u) {
             Ok(c) => return Ok(c),
+            // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
+            Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
             Err(e) => errors.push(e),
         }
     }
@@ -843,10 +910,12 @@ pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Ca
 /// 应用更新:用候选替换正在运行的版本,然后重启。
 ///
 /// 新约定下常驻运行文件就是带版本号的候选(运行版本 = 更新包合一):
-/// - **运行版本带版本号**(常态):刷新启动入口 `linx-agent.exe` = 新版本(Windows
-///   下被锁则先改名 `.old` 腾路径;保证快捷方式下次启动即新版)→ **直接 spawn
-///   候选包**(它就是新的常驻文件)→ 退出。旧常驻文件运行中被锁,留给新进程
-///   下次启动按「编译时间更旧」清理。
+/// - **运行版本带版本号**(常态):候选不在 exe 目录时先复制为 exe 目录的
+///   带版本号常驻包(下载暂存在 `update\` 子目录,见 `apply_update_versioned`);
+///   刷新启动入口 `linx-agent.exe` = 新版本(Windows 下被锁则先改名 `.old`
+///   腾路径;保证快捷方式下次启动即新版)→ **直接 spawn 候选包**(它就是新的
+///   常驻文件)→ 退出。旧常驻文件运行中被锁,留给新进程下次启动按「编译时间
+///   更旧」清理。
 /// - **运行版本不带版本号**(入口搬迁失败的兜底):走旧的改名/复制流程——
 ///   旧 exe 改名 `.old` → 候选复制为不带版本号 `linx-agent.exe`(成为新的入口)
 ///   → 删除候选原文件 → spawn 新入口。
@@ -876,6 +945,12 @@ pub fn apply_update_and_restart(
 }
 
 /// 常态:运行版本带版本号。刷新入口 + 直接 spawn 候选包。
+///
+/// 候选不在 exe 目录(下载暂存在 `update\` 子目录、local_dir 等外部位置)时,
+/// 先**复制为 exe 目录的带版本号常驻包**再 spawn——常驻运行版本必须落在启动
+/// 目录(约定:运行版本 = 更新包合一,接班进程的清理/扫描推导都基于它);
+/// 复制失败退回直接 spawn 原候选(能装上,只是暂存文件换个清理时机)。
+/// 候选已在 exe 目录(postbuild 产物/上次的常驻包)则直接 spawn 不复制。
 fn apply_update_versioned(
     exe: PathBuf,
     candidate: &Candidate,
@@ -884,10 +959,27 @@ fn apply_update_versioned(
     // 先 spawn 候选包:它就是新的常驻文件(运行版本 = 更新包合一)。注意不能
     // spawn 旧运行文件——那会把旧版本再拉起来。spawn 成功前**不碰入口**:
     // 顺序反了的话 spawn 失败(如架构不匹配报 216)入口已被刷成坏包。
-    spawn_successor(&candidate.path.to_string_lossy(), candidate)?;
+    // --from 仍传原始候选路径:接班进程记住它的目录作扫描位置(update 子目录
+    // 与外部目录里的暂存包由启动清理按「已消费」删除)。
+    let mut spawn_path = candidate.path.clone();
+    let exe_dir = exe.parent();
+    let in_exe_dir = exe_dir.map(|d| candidate.path.parent() == Some(d)).unwrap_or(false);
+    if !in_exe_dir {
+        if let Some(d) = exe_dir {
+            let dest = d.join(versioned_package_name(candidate.build_ts));
+            // 同名已被占用(恰有同版本实例在跑)时 copy 失败:那份文件就是
+            // 同一版本,直接 spawn 它等价。
+            match std::fs::copy(&candidate.path, &dest) {
+                Ok(_) => spawn_path = dest,
+                Err(_) if dest.is_file() => spawn_path = dest,
+                Err(_) => {} // 其他失败:退回 spawn 原候选,别拦着更新。
+            }
+        }
+    }
+    spawn_successor(&spawn_path.to_string_lossy(), candidate)?;
     // 入口 linx-agent.exe 在运行文件同目录;刷新失败不阻断更新(仅影响下次
     // 快捷方式启动的版本,常驻已是新版)。
-    if let Some(entry) = exe.parent().map(|d| d.join(format!("{APP_BIN_NAME}.exe"))) {
+    if let Some(entry) = exe_dir.map(|d| d.join(format!("{APP_BIN_NAME}.exe"))) {
         let _ = refresh_entry_exe(&entry, candidate);
     }
     finish_update_exit(app)
@@ -1031,7 +1123,8 @@ fn apply_update_unversioned(
     finish_update_exit(app)
 }
 
-/// 清理更新残留(exe 目录 + 启动来源目录 + 记录的扫描目录 + extra_dir):
+/// 清理更新残留(exe 目录 + 其 `update` 下载子目录 + 启动来源目录 + 记录的
+/// 扫描目录 + extra_dir):
 /// - `agent*.old.*` / `*.tmp`(Windows 换文件时的旧版本墓碑、下载临时文件);
 /// - 编译时间不大于当前版本的带版本号产物(已被消费/过期的更新包);
 /// - 旧名不带版本号的入口 exe(旧版 cargo 产物)。
@@ -1051,7 +1144,14 @@ pub fn cleanup_old_files(extra_dir: Option<&str>) {
     let cur_ts = current_build_ts();
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(d) = exe.parent() {
-        dirs.push(d.to_path_buf());
+        let d = d.to_path_buf();
+        dirs.push(d.clone());
+        // 下载暂存子目录:消费后的下载包(update/<带版本号包>)按「已消费」
+        // 删除,不纳入清理会越积越多。
+        let dl = download_dir(&d);
+        if !dirs.contains(&dl) {
+            dirs.push(dl);
+        }
     }
     if let Some(f) = launch_from() {
         if let Some(d) = f.parent() {
@@ -1523,6 +1623,53 @@ mod tests {
         }
     }
 
+    /// 下载暂存目录 = exe 目录下的 `update` 子目录。
+    #[test]
+    fn download_dir_is_exe_update_subdir() {
+        let d = download_dir(Path::new("C:/app"));
+        assert_eq!(d, PathBuf::from("C:/app/update"));
+        let d2 = download_dir(Path::new("/opt/linx"));
+        assert_eq!(d2, PathBuf::from("/opt/linx/update"));
+    }
+
+    /// 清理覆盖下载暂存子目录(exe/update):消费后的下载包(编译时间不大于
+    /// 当前)删除,比当前新的待安装包保留。在临时目录构造,不碰真实启动目录。
+    #[test]
+    fn cleanup_consumes_downloaded_packages_in_update_subdir() {
+        let mm = version_prefix();
+        let cur = current_build_ts();
+        let dir = std::env::temp_dir().join(format!(
+            "linx-agent-dl-clean-test-{}",
+            std::process::id()
+        ));
+        let dl = download_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dl).unwrap();
+        let mk = |dir: &Path, name: &str, stamp: Option<u64>| -> PathBuf {
+            let p = dir.join(name);
+            let mut body = b"MZ fake exe body\n".to_vec();
+            if let Some(ts) = stamp {
+                body.extend_from_slice(format!("agent-build-ts={ts}",).as_bytes());
+            }
+            std::fs::write(&p, &body).unwrap();
+            p
+        };
+        // update 子目录里:已消费的下载包(比当前旧)删,新的留,墓碑删。
+        let stale = mk(&dl, &format!("linx-agent-{mm}{}.exe", cur - 1), Some(cur - 1));
+        let fresh = mk(&dl, &format!("linx-agent-{mm}{}.exe", cur + 1), Some(cur + 1));
+        let tomb = mk(&dl, "linx-agent-0.0.1.exe.download.tmp", None);
+
+        // 借 cleanup_old_files 的目录遍历逻辑:它扫 exe 目录 + update 子目录,
+        // 这里直接验证 download_dir 推导 + 清理行为,用 extra_dir 参数指向
+        // update 子目录等效(同一条清理规则),不依赖 current_exe 的真实位置。
+        cleanup_old_files(dl.to_str());
+
+        assert!(!stale.exists(), "update 子目录里已消费的下载包应被清理");
+        assert!(!tomb.exists(), "下载临时文件应被清理");
+        assert!(fresh.exists(), "比当前新的下载包应保留(待安装)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// GitHub 资产挑选:只认本平台+比当前新的;同时间戳优先显式架构变体
     /// (无后缀规范包曾被交叉架构 job 覆盖)。非本平台资产一律不挑。
     #[test]
@@ -1584,5 +1731,37 @@ mod tests {
         ];
         let pick3 = pick_asset(cur, &refs(&newer_plain)).expect("应有候选");
         assert_eq!(pick3.2, (new, false));
+    }
+
+    /// 平台资产存在性(「已是最新」与「发布不完整」的区分依据):
+    /// 规范包/带平台后缀的变体都算;别的平台、安装包、别的 bin 名不算。
+    #[test]
+    fn platform_asset_presence() {
+        let mm = version_prefix();
+        let plat = platform_asset_tag();
+        let ext = match std::env::consts::OS {
+            "windows" => ".exe",
+            "macos" => ".dmg",
+            _ => ".appimage",
+        };
+        let ok = |n: &str| has_platform_asset(&[(n, "https://x")]);
+        // 无后缀规范包与显式平台变体都算本平台资产。
+        assert!(ok(&format!("linx-agent-{mm}20261213120000{ext}")));
+        assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-amd64{ext}")));
+        assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-arm64{ext}")));
+        // 别的平台(扩展名不同)不算。
+        let wrong_ext = match std::env::consts::OS {
+            "windows" => ".dmg",
+            "macos" => ".appimage",
+            _ => ".exe",
+        };
+        assert!(!ok(&format!(
+            "linx-agent-{mm}20261213120000{wrong_ext}"
+        )));
+        // 别的 bin 名 / 完全不相关文件不算。
+        assert!(!ok("agent-0.0.20261213120000.exe"));
+        assert!(!ok("readme.txt"));
+        // 空列表不算。
+        assert!(!has_platform_asset(&[]));
     }
 }
