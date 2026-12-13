@@ -1059,17 +1059,22 @@ fn restore_client_config(client: String, stamp: Option<u64>) -> Result<String, S
 ///
 /// version = `major.minor.<编译时间 yyyymmddhhmmss 本地时间>`;build_ts 为 unix 秒。
 #[tauri::command]
-fn get_version() -> serde_json::Value {
-    serde_json::json!({
+async fn get_version() -> Result<serde_json::Value, String> {
+    // os_display_name 在 Windows 上要跑 reg 子进程(几百 ms 级),丢进阻塞
+    // 线程池,别把 WebView 主线程卡成「未响应」。
+    let os = tauri::async_runtime::spawn_blocking(os_display_name)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({
         "version": version_string(),
         "build_ts": AGENT_BUILD_UNIX,
         // 系统信息:提交 bug 时一键复制(版本 + 系统 + 架构)。
-        "os": os_display_name(),
+        "os": os,
         "arch": std::env::consts::ARCH,
         "app_exe": std::env::current_exe()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
-    })
+    }))
 }
 
 /// 当前操作系统的展示名(如 "Windows 10 Pro 19045" / "macOS 14.5" / "Ubuntu 24.04")。
@@ -1164,37 +1169,56 @@ fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
 /// 返回 `{available, version, build_ts, source}`:
 /// 扫描本地目录(exe 目录 + 启动来源目录 + 配置的 local_dir)与配置的
 /// 下载 URL,取编译时间新的;没有更新 available=false。
+///
+/// async + spawn_blocking:检查里有网络请求(GitHub API,30s 超时)与
+/// 多目录扫描,同步跑在主线程会把 WebView 卡成「未响应」。
 #[tauri::command]
-fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+async fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let url = update_url(&state);
-    let dirs = updater::scan_dirs(update_local_dir(&state).as_deref());
-    match updater::check_for_update(url.as_deref(), &dirs) {
-        Ok(Some(c)) => Ok(serde_json::json!({
-            "available": true,
-            "build_ts": c.build_ts,
-            "version": version_of_ts(c.build_ts),
-            "source": c.source,
-        })),
-        Ok(None) => Ok(serde_json::json!({"available": false})),
-        Err(e) => Err(e),
-    }
+    let local_dir = update_local_dir(&state);
+    tauri::async_runtime::spawn_blocking(move || {
+        let dirs = updater::scan_dirs(local_dir.as_deref());
+        match updater::check_for_update(url.as_deref(), &dirs) {
+            Ok(Some(c)) => Ok(serde_json::json!({
+                "available": true,
+                "build_ts": c.build_ts,
+                "version": version_of_ts(c.build_ts),
+                "source": c.source,
+            })),
+            Ok(None) => Ok(serde_json::json!({"available": false})),
+            Err(e) => Err(e),
+        }
+    })
+    .await
+    .map_err(|e| format!("检查更新线程失败: {e}"))?
 }
 
 /// 应用更新并重启(托盘「重启更新版本」/ 更新页「更新并重启」按钮)。
 ///
 /// 重新检查一遍拿到候选(本地产物或下载),换文件后拉起新版本并退出。
+///
+/// async + spawn_blocking:候选检查含网络请求,下载超时 120s,
+/// 同步跑在主线程会把 WebView 卡成「未响应」。
 #[tauri::command]
-fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+async fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     let url = update_url(&state);
-    let dirs = updater::scan_dirs(update_local_dir(&state).as_deref());
-    let candidate =
-        updater::check_for_update(url.as_deref(), &dirs)?.ok_or("没有可用的新版本")?;
-    eprintln!(
-        "[updater] 应用更新: {} (编译时间 {})",
-        candidate.path.display(),
-        candidate.build_ts
-    );
-    updater::apply_update_and_restart(&candidate, Some(&app))
+    let local_dir = update_local_dir(&state);
+    // AppHandle 可跨线程移动,拿去阻塞线程里用(apply 最后要退进程)。
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let dirs = updater::scan_dirs(local_dir.as_deref());
+        let candidate =
+            updater::check_for_update(url.as_deref(), &dirs)?.ok_or("没有可用的新版本")?;
+        eprintln!(
+            "[updater] 应用更新: {} (编译时间 {})",
+            candidate.path.display(),
+            candidate.build_ts
+        );
+        updater::apply_update_and_restart(&candidate, Some(&app))
+    })
+    .await;
+    // 走到这里通常意味着应用即将退出(spawn 成功时 apply 内部会 exit);
+    // JoinError 只在阻塞线程 panic 时出现,转成错误返回。
+    res.map_err(|e| format!("应用更新线程失败: {e}"))?
 }
 
 /// 更新设置:下载 URL。
@@ -1449,16 +1473,21 @@ async fn test_models_image(
 ///
 /// 供 GUI 的路由匹配条件里下拉勾选,不用手工敲名字。
 #[tauri::command]
-fn list_wifi_networks() -> Result<Vec<String>, String> {
-    Ok(netinfo::list_wifi_networks())
+async fn list_wifi_networks() -> Result<Vec<String>, String> {
+    // netsh 子进程要跑一两秒,丢阻塞线程池,别卡 WebView 主线程。
+    tauri::async_runtime::spawn_blocking(|| Ok(netinfo::list_wifi_networks()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 本机当前连接的无线网络名(SSID),取不到返回空串。
 ///
 /// 供 GUI 的 SSID 下拉把当前连接的网络默认勾选。
 #[tauri::command]
-fn current_wifi_ssid() -> Result<String, String> {
-    Ok(netinfo::current_ssid().unwrap_or_default())
+async fn current_wifi_ssid() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| Ok(netinfo::current_ssid().unwrap_or_default()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// 密钥脱敏显示:前 4 位 + **** + 后 4 位;不足 8 位只显示 ****。

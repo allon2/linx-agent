@@ -8,6 +8,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [Unreleased] - 2026-12-13
+
+### EN
+
+#### Fixed
+- **The window no longer shows "(Not Responding)" while checking for updates**: the `check_update`, `apply_update`, `get_version`, `list_wifi_networks` and `current_wifi_ssid` Tauri commands were synchronous functions, which Tauri runs **on the main/UI thread**. Each of them does blocking work — the GitHub API query (30s timeout), a 120s-timeout download, multi-directory scans, and `reg query` / `netsh` child processes — so on a slow or broken network the WebView event loop froze for tens of seconds and Windows marked the window "Not Responding" (the update page stuck at "正在检查更新…"). All five commands now run their blocking work via `tauri::async_runtime::spawn_blocking` (thread pool), keeping the UI responsive; the tray already used its own background thread and was unaffected.
+
+---
+
+## 中文
+
+### [Unreleased] - 2026-12-13
+
+#### 修复
+- **检查更新时窗口不再「未响应」**:`check_update`、`apply_update`、`get_version`、`list_wifi_networks`、`current_wifi_ssid` 这几个 Tauri 命令是同步函数,而 Tauri 把同步命令放在**主线程(UI 线程)**执行。它们内部都有阻塞操作——GitHub API 查询(30s 超时)、120s 超时的下载、多目录扫描、`reg query` / `netsh` 子进程——网络慢或断网时 WebView 消息循环被卡住几十秒,Windows 判定窗口「未响应」(更新页停在「正在检查更新…」)。五个命令全部改为 `tauri::async_runtime::spawn_blocking`(阻塞线程池)执行阻塞工作,UI 保持响应;托盘路径本来就开了独立后台线程,不受影响。
+
+---
+
 ## [0.0.20261213142709] - 2026-12-13
 
 ### EN
