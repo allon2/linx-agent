@@ -141,11 +141,15 @@ pub struct UpdateConfig {
     /// 自动检查更新的周期(小时;默认 24,0 = 关闭自动检查)。
     /// 驱动托盘的定时检查(启动时查一次,之后每过一个周期再查)。
     pub check_interval_hours: Option<u32>,
+    /// 检查更新与下载更新包走的出站代理(http/https/socks5,支持 `${ENV}` 插值);
+    /// 留空直连。GitHub 在部分网络环境直连失败,配置代理后检查(GitHub API)
+    /// 与下载(releases 资产)都经它发出。
+    pub proxy: Option<String>,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { url: None, local_dir: None, check_interval_hours: None }
+        Self { url: None, local_dir: None, check_interval_hours: None, proxy: None }
     }
 }
 
@@ -1196,6 +1200,8 @@ impl Config {
     /// 把配置里的 `${VAR}` 展开成环境变量值。
     pub fn expand_env(&mut self) {
         self.server.proxy = self.server.proxy.as_ref().map(|p| expand_env_str(p));
+        // 更新代理同样支持 ${ENV} 插值(如 ${HTTPS_PROXY} 不落配置文件)。
+        self.update.proxy = self.update.proxy.as_ref().map(|p| expand_env_str(p));
         // 本机密钥也支持 ${ENV} 插值:CI 场景(GitHub Actions 里跑 serve)把
         // 网关鉴权密钥放 repo Secrets,配置文件里写 ${LINX_GATEWAY_KEY},
         // 密钥明文只存在于环境变量,不落配置文件。

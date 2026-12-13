@@ -488,9 +488,30 @@ fn download_dir(exe_dir: &Path) -> PathBuf {
     exe_dir.join("update")
 }
 
+/// 构造带可选代理的 blocking HTTP 客户端(更新检查/下载用)。
+///
+/// 代理支持 `http://` / `https://` / `socks5://` / `socks5h://`(reqwest 的
+/// `socks` feature)。显式 `.no_proxy()` 关掉环境变量代理(与 server.rs 的
+/// `build_http_client` 同一约定):配置了就走配置,没配置就真直连,
+/// 避免 `HTTPS_PROXY` 之类的环境变量让行为不可预期。
+fn proxy_blocking_client(
+    timeout_secs: u64,
+    proxy: Option<&str>,
+) -> Result<reqwest::blocking::Client, String> {
+    let mut builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(1)))
+        .no_proxy();
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(p)
+            .map_err(|e| format!("更新代理地址无效 {p}: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 /// 从 URL 下载新版本 exe,**落成规范的带版本号更新包**后返回候选。
 ///
-/// 下载直连(不走上游代理);失败返回 Err。
+/// 走配置的更新代理(`proxy`,None/空 = 直连);失败返回 Err。
 ///
 /// 落盘位置:exe 目录下的 `update\` 子目录(见 [`download_dir`])——下载的包
 /// 不散在程序目录。临时文件与最终包同目录,保证改名是同盘原子操作。
@@ -500,7 +521,7 @@ fn download_dir(exe_dir: &Path) -> PathBuf {
 /// 墓碑清理——「检查更新」从 URL 下载后若只留临时文件,点「重启更新版本」时
 /// 本地扫描不到,只能再从 URL 重新下载一遍;落成规范包后下载一次永久可用,
 /// 托盘菜单的「重启更新版本」文案与实际可用性一致。
-pub fn download_update(url: &str) -> Result<Candidate, String> {
+pub fn download_update(url: &str, proxy: Option<&str>) -> Result<Candidate, String> {
     let cur_ts = current_build_ts();
     let exe = current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
     let dir = exe
@@ -514,10 +535,8 @@ pub fn download_update(url: &str) -> Result<Candidate, String> {
     let mut tmp_os = dir.join(versioned_package_name(cur_ts)).into_os_string();
     tmp_os.push(".download.tmp");
     let tmp = PathBuf::from(tmp_os);
-    let resp = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(120))
-        .build()
-        .map_err(|e| e.to_string())?
+    let client = proxy_blocking_client(120, proxy)?;
+    let resp = client
         .get(url)
         .send()
         .and_then(|r| r.error_for_status())
@@ -711,12 +730,13 @@ fn asset_matches_platform(name: &str) -> bool {
 /// `Ok(None)`(其余错误=网络/API 故障,照旧上抛给 UI 显示)。
 const NO_NEWER_SENTINEL: &str = "NO_NEWER_VERSION:";
 
-fn github_latest_asset(api_url: &str) -> Result<(String, String, (u64, bool)), String> {
+fn github_latest_asset(
+    api_url: &str,
+    proxy: Option<&str>,
+) -> Result<(String, String, (u64, bool)), String> {
     let cur_ts = current_build_ts();
-    let resp = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?
+    let client = proxy_blocking_client(30, proxy)?;
+    let resp = client
         .get(api_url)
         .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
         .header("Accept", "application/vnd.github+json")
@@ -829,15 +849,15 @@ fn pick_asset<'a>(
 /// 掩盖网络问题;托盘静默检查那边自己把 Err 当「无更新」处理。
 /// 例外:线上有本平台资产但都不比当前新(NO_NEWER_SENTINEL)不是故障,
 /// 是「已是最新」的正常结论,由 check_for_update 转成 Ok(None)。
-pub fn resolve_update_from_url(url: &str) -> Result<Option<Candidate>, String> {
+pub fn resolve_update_from_url(url: &str, proxy: Option<&str>) -> Result<Option<Candidate>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
-        let (asset_url, asset_name, _pick) = github_latest_asset(&api)?;
-        let mut c = download_update(&asset_url)?;
+        let (asset_url, asset_name, _pick) = github_latest_asset(&api, proxy)?;
+        let mut c = download_update(&asset_url, proxy)?;
         c.source = format!("GitHub Release: {asset_name}");
         Ok(Some(c))
     } else {
-        download_update(url).map(Some)
+        download_update(url, proxy).map(Some)
     }
 }
 
@@ -849,13 +869,20 @@ pub fn resolve_update_from_url(url: &str) -> Result<Option<Candidate>, String> {
 ///   —— 调 API 查最新发布、按平台挑资产、按资产名里的编译时间预筛再下载;
 /// - 普通直链 —— 直接下载。
 /// `url` 为空/下载失败不影响本地检测。
-pub fn check_for_update(url: Option<&str>, dirs: &[PathBuf]) -> Result<Option<Candidate>, String> {
+///
+/// `proxy` 为检查/下载走的出站代理(http/https/socks5,已做 `${ENV}` 插值;
+/// 留空直连)——GitHub 在部分网络环境直连不通,由用户在设置里配置。
+pub fn check_for_update(
+    url: Option<&str>,
+    dirs: &[PathBuf],
+    proxy: Option<&str>,
+) -> Result<Option<Candidate>, String> {
     let mut errors: Vec<String> = Vec::new();
     if let Some(c) = find_local_update(dirs) {
         return Ok(Some(c));
     }
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-        match resolve_update_from_url(u) {
+        match resolve_update_from_url(u, proxy) {
             Ok(c) => return Ok(c),
             // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
             Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),

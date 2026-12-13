@@ -644,6 +644,7 @@ fn get_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, St
             "url": cfg.update.url,
             "local_dir": cfg.update.local_dir,
             "check_interval_hours": cfg.update.check_interval_hours,
+            "proxy": cfg.update.proxy,
         }),
     }))
 }
@@ -1171,9 +1172,10 @@ fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
 async fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let url = update_url(&state);
     let local_dir = update_local_dir(&state);
+    let proxy = update_proxy(&state);
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        match updater::check_for_update(url.as_deref(), &dirs) {
+        match updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref()) {
             Ok(Some(c)) => Ok(serde_json::json!({
                 "available": true,
                 "build_ts": c.build_ts,
@@ -1198,11 +1200,12 @@ async fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::V
 async fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
     let url = update_url(&state);
     let local_dir = update_local_dir(&state);
+    let proxy = update_proxy(&state);
     // AppHandle 可跨线程移动,拿去阻塞线程里用(apply 最后要退进程)。
     let res = tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        let candidate =
-            updater::check_for_update(url.as_deref(), &dirs)?.ok_or("没有可用的新版本")?;
+        let candidate = updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref())?
+            .ok_or("没有可用的新版本")?;
         eprintln!(
             "[updater] 应用更新: {} (编译时间 {})",
             candidate.path.display(),
@@ -1299,6 +1302,20 @@ fn update_local_dir(state: &tauri::State<'_, AppState>) -> Option<String> {
         .lock()
         .ok()
         .and_then(|c| c.update.local_dir.clone())
+}
+
+/// 更新设置:检查更新与下载走的出站代理(配置的 update.proxy)。
+///
+/// 做 `${ENV}` 插值(如 `${HTTPS_PROXY}`)、trim 后为空视为未配置(直连)。
+fn update_proxy(state: &tauri::State<'_, AppState>) -> Option<String> {
+    let raw = state.gateway.config.lock().ok().and_then(|c| c.update.proxy.clone())?;
+    let expanded = config::expand_env_str(raw.trim());
+    let t = expanded.trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
 }
 
 /// 拉取上游的模型列表(GUI"拉取模型"按钮)。

@@ -204,7 +204,12 @@
                 <label data-i18n="update_check_interval">自动检查周期(小时)</label>
                 <input id="updateIntervalInput" type="number" min="0" max="720" step="1" />
               </div>
+              <div class="update-source-field">
+                <label data-i18n="update_proxy">更新代理地址(留空 = 直连)</label>
+                <input id="updateProxyInput" />
+              </div>
               <p class="hint" data-i18n="update_check_interval_hint"></p>
+              <p class="hint" data-i18n="update_proxy_hint"></p>
               <p class="hint" data-i18n="update_sources_hint"></p>
               <div class="card-actions">
                 <button class="btn primary" id="updateSaveBtn" data-i18n="btn_save">保存配置</button>

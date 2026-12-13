@@ -384,13 +384,14 @@ async function updateAndRestart() {
   }
 }
 
-// 渲染更新页的「更新包来源」卡片(下载 URL / 扫描目录 / 检查周期)。
+// 渲染更新页的「更新包来源」卡片(下载 URL / 扫描目录 / 检查周期 / 更新代理)。
 // 与版本信息一起在切到更新页时刷新;输入改动只写 cfg,点「保存配置」才落盘。
 function renderUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null });
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
+  const proxyInput = document.getElementById("updateProxyInput");
   if (!urlInput || urlInput.dataset.bound) return; // 只绑定一次,重填值即可
   urlInput.dataset.bound = "1";
   urlInput.placeholder = t("update_url_placeholder");
@@ -403,6 +404,9 @@ function renderUpdateSources() {
     const v = intervalInput.value === "" ? null : Number(intervalInput.value);
     upd.check_interval_hours = v !== null && Number.isFinite(v) ? v : null;
   });
+  proxyInput.dataset.bound = "1";
+  proxyInput.placeholder = t("update_proxy_placeholder");
+  proxyInput.addEventListener("input", () => (upd.proxy = proxyInput.value.trim() || null));
   document.getElementById("updateSaveBtn").addEventListener("click", async () => {
     const btn = document.getElementById("updateSaveBtn");
     btn.disabled = true;
@@ -420,10 +424,11 @@ function renderUpdateSources() {
 // 把 cfg.update 的当前值填进「更新包来源」输入框(每次切到更新页都刷新,
 // 避免别处保存后显示陈旧值;正在输入的焦点不覆盖)。
 function fillUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null });
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
+  const proxyInput = document.getElementById("updateProxyInput");
   if (document.activeElement !== urlInput) urlInput.value = upd.url ?? "";
   if (document.activeElement !== dirInput) dirInput.value = upd.local_dir ?? "";
   if (document.activeElement !== intervalInput)
@@ -431,6 +436,7 @@ function fillUpdateSources() {
       upd.check_interval_hours === null || upd.check_interval_hours === undefined
         ? 24
         : upd.check_interval_hours;
+  if (document.activeElement !== proxyInput) proxyInput.value = upd.proxy ?? "";
 }
 
 // ---- 上游 ----
@@ -4280,7 +4286,7 @@ async function loadAll() {
         log_bodies: false,
       },
       gui: status.gui || { start_minimized: true },
-      update: status.update || { url: null, local_dir: null, check_interval_hours: null },
+      update: status.update || { url: null, local_dir: null, check_interval_hours: null, proxy: null },
     };
     // 密钥脱敏显示:后端掩码格式为 "abcd****wxyz",密码框中以圆点显示。
     // 含 **** 的掩码值原样保留(保存时后端视为未修改,不写回真实密钥);

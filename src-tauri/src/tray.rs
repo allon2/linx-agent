@@ -42,9 +42,9 @@ fn check_update_in_background(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         let (has_update, msg) = match crate::tray_update::read_update_settings(&app) {
-            Some((url, local_dir, _interval)) => {
+            Some((url, local_dir, proxy, _interval)) => {
                 let dirs = crate::updater::scan_dirs(local_dir.as_deref());
-                match crate::updater::check_for_update(url.as_deref(), &dirs) {
+                match crate::updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref()) {
                     Ok(Some(c)) => (
                         true,
                         format!(
@@ -72,12 +72,14 @@ fn silent_update_check(app: &AppHandle) {
     std::thread::spawn(move || {
         loop {
             // 每轮现读配置:用户改了检查周期无需重启即生效。
-            let Some((url, local_dir, interval)) = crate::tray_update::read_update_settings(&app)
+            let Some((url, local_dir, proxy, interval)) = crate::tray_update::read_update_settings(&app)
             else {
                 return;
             };
             let dirs = crate::updater::scan_dirs(local_dir.as_deref());
-            if let Ok(Some(_)) = crate::updater::check_for_update(url.as_deref(), &dirs) {
+            if let Ok(Some(_)) =
+                crate::updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref())
+            {
                 set_update_item_text(true);
             }
             // 0 = 关闭自动检查:睡到天荒地老(等价只查启动这一次)。
@@ -103,7 +105,7 @@ fn spawn_update_watcher(app: &AppHandle) {
         loop {
             std::thread::sleep(std::time::Duration::from_secs(30));
             // 网关未就绪(配置还没加载)时跳过本轮,下轮再试。
-            let Some((_url, local_dir, _interval)) = crate::tray_update::read_update_settings(&app) else {
+            let Some((_url, local_dir, _proxy, _interval)) = crate::tray_update::read_update_settings(&app) else {
                 continue;
             };
             let dirs = crate::updater::scan_dirs(local_dir.as_deref());
