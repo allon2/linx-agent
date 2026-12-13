@@ -163,6 +163,27 @@
                 <button class="btn ghost" id="copyBugInfoBtn" data-i18n="btn_copy_bug_info">复制诊断信息</button>
               </div>
             </div>
+            <!-- 更新包来源:下载 URL / 扫描目录 / 检查周期,带独立保存按钮 -->
+            <div class="card update-card" id="updateSourcesCard">
+              <h3 data-i18n="update_url_title">更新包来源</h3>
+              <div class="update-source-field">
+                <label data-i18n="update_url">下载 URL(留空 = 用内置 GitHub Releases 地址查最新版)</label>
+                <input id="updateUrlInput" />
+              </div>
+              <div class="update-source-field">
+                <label data-i18n="update_local_dir">扫描目录(如 target/release;留空 = exe 目录)</label>
+                <input id="updateLocalDirInput" />
+              </div>
+              <div class="update-source-field">
+                <label data-i18n="update_check_interval">自动检查周期(小时)</label>
+                <input id="updateIntervalInput" type="number" min="0" max="720" step="1" />
+              </div>
+              <p class="hint" data-i18n="update_check_interval_hint"></p>
+              <p class="hint" data-i18n="update_sources_hint"></p>
+              <div class="card-actions">
+                <button class="btn primary" id="updateSaveBtn" data-i18n="btn_save">保存配置</button>
+              </div>
+            </div>
           </section>
         </main>
 

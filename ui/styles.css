@@ -1670,6 +1670,38 @@ svg.flow-links {
   max-width: 560px;
 }
 
+/* 更新页:更新包来源卡片(字段行与标签,输入占满宽度) */
+.update-source-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.update-source-field label {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.update-source-field input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: inherit;
+}
+
+.update-source-field input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+#updateSourcesCard h3 {
+  margin: 0 0 10px;
+  font-size: 14px;
+}
+
 .update-version-row {
   display: flex;
   align-items: baseline;

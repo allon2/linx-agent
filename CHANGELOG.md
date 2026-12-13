@@ -8,6 +8,24 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [0.0.20261213142709] - 2026-12-13
+
+### EN
+
+#### Changed
+- **The "Update Sources" card moved from Settings to the Update page**, right below the version card: download URL, scan directory and auto-check interval now live where they are used, with a dedicated save button. Also fixed the swapped/missing placeholder translations — the download URL field showed the raw key `update_url_placeholder` (key absent from the language table) while the scan-directory field showed the URL placeholder text.
+
+---
+
+## 中文
+
+### [0.0.20261213142709] - 2026-12-13
+
+#### 变更
+- **「更新包来源」卡片从设置页挪到「更新」页**(版本卡片正下方):下载 URL、扫描目录、自动检查周期放到了使用它们的地方,并带独立的「保存配置」按钮。顺带修掉占位文案错乱——下载 URL 输入框显示的是未翻译的键名 `update_url_placeholder`(语言表缺这个键),扫描目录框里放的却是 URL 占位文案。
+
+---
+
 ## [0.0.20261213122546] - 2026-12-13
 
 ### EN

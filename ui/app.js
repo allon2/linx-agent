@@ -212,6 +212,8 @@ function setupTabs() {
       if (tab.dataset.tab === "logs") refreshLogs();
       if (tab.dataset.tab === "agents") loadAgentClients();
       if (tab.dataset.tab === "update") refreshUpdatePanel();
+      // 语言切换后更新页输入框的 placeholder 跟随刷新(绑定只做一次)。
+      if (tab.dataset.tab === "update" && cfg) renderUpdateSources();
       if (tab.dataset.tab === "sensitive") renderSensitivePanel();
     });
   });
@@ -248,6 +250,10 @@ async function refreshUpdatePanel() {
     lastVersionInfo = {};
     document.getElementById("updateVersion").textContent = String(e);
     document.getElementById("updateBuildTime").textContent = "—";
+  }
+  if (cfg) {
+    renderUpdateSources();
+    fillUpdateSources();
   }
   document.getElementById("updateCheckResult").textContent = "";
 }
@@ -328,6 +334,55 @@ async function updateAndRestart() {
   } catch (e) {
     out.textContent = t("update_check_failed") + ": " + String(e);
   }
+}
+
+// 渲染更新页的「更新包来源」卡片(下载 URL / 扫描目录 / 检查周期)。
+// 与版本信息一起在切到更新页时刷新;输入改动只写 cfg,点「保存配置」才落盘。
+function renderUpdateSources() {
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
+  const urlInput = document.getElementById("updateUrlInput");
+  const dirInput = document.getElementById("updateLocalDirInput");
+  const intervalInput = document.getElementById("updateIntervalInput");
+  if (!urlInput || urlInput.dataset.bound) return; // 只绑定一次,重填值即可
+  urlInput.dataset.bound = "1";
+  urlInput.placeholder = t("update_url_placeholder");
+  urlInput.addEventListener("input", () => (upd.url = urlInput.value.trim() || null));
+  dirInput.dataset.bound = "1";
+  dirInput.placeholder = t("update_local_dir_placeholder");
+  dirInput.addEventListener("input", () => (upd.local_dir = dirInput.value.trim() || null));
+  intervalInput.dataset.bound = "1";
+  intervalInput.addEventListener("input", () => {
+    const v = intervalInput.value === "" ? null : Number(intervalInput.value);
+    upd.check_interval_hours = v !== null && Number.isFinite(v) ? v : null;
+  });
+  document.getElementById("updateSaveBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("updateSaveBtn");
+    btn.disabled = true;
+    try {
+      await invoke("save_config", { config: cfg });
+      setStatus(t("status_ok"), false);
+    } catch (e) {
+      setStatus(t("status_error") + ": " + String(e), true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
+// 把 cfg.update 的当前值填进「更新包来源」输入框(每次切到更新页都刷新,
+// 避免别处保存后显示陈旧值;正在输入的焦点不覆盖)。
+function fillUpdateSources() {
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
+  const urlInput = document.getElementById("updateUrlInput");
+  const dirInput = document.getElementById("updateLocalDirInput");
+  const intervalInput = document.getElementById("updateIntervalInput");
+  if (document.activeElement !== urlInput) urlInput.value = upd.url ?? "";
+  if (document.activeElement !== dirInput) dirInput.value = upd.local_dir ?? "";
+  if (document.activeElement !== intervalInput)
+    intervalInput.value =
+      upd.check_interval_hours === null || upd.check_interval_hours === undefined
+        ? 24
+        : upd.check_interval_hours;
 }
 
 // ---- 上游 ----
@@ -3287,34 +3342,7 @@ function renderSettings() {
   form.append(startField);
   form.append(el("div", "hint full-row", t("gui_start_hint")));
 
-  // ---- 更新包来源:下载 URL / 扫描目录 / 检查周期(「更新」页检查更新用) ----
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null });
-  const updCard = el("div", "full-row");
-  updCard.append(el("h3", null, t("update_url_title")));
-  const updUrlField = field(
-    "update_url",
-    textInput(upd.url, (v) => (upd.url = v || null), "update_url_placeholder")
-  );
-  updUrlField.classList.add("full-row");
-  updCard.append(updUrlField);
-  const updDirField = field(
-    "update_local_dir",
-    textInput(upd.local_dir, (v) => (upd.local_dir = v || null), "update_dir_placeholder")
-  );
-  updDirField.classList.add("full-row");
-  updCard.append(updDirField);
-  // 自动检查更新周期(小时):默认 24;0 = 关闭自动检查。
-  const updInterval = numberInput(
-    upd.check_interval_hours === null || upd.check_interval_hours === undefined
-      ? 24
-      : upd.check_interval_hours,
-    (v) => (upd.check_interval_hours = v),
-    { min: 0, max: 720, step: 1 }
-  );
-  updCard.append(field("update_check_interval", updInterval));
-  updCard.append(el("div", "hint", t("update_check_interval_hint")));
-  updCard.append(el("div", "hint", t("update_hint")));
-  form.append(updCard);
+  // 更新包来源已挪到「更新」页(renderUpdateSources),设置页不再重复。
 
   // 安全分类器已改为路由页里的特殊路由(见 renderRoutes),设置页不再单独配置。
   document.getElementById("configPath").textContent =
