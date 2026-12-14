@@ -240,6 +240,10 @@ jobs:
       # 产物目录:交叉编译在 target/<triple>/release,原生在 target/release。
       - name: 打版(windows-amd64,免安装 exe + NSIS 安装包)
         if: matrix.platform == 'windows-amd64'
+        # Windows runner 默认 shell 是 PowerShell——--config 的 JSON 转义
+        # 只在 bash 里成立(PS 下 "{\"version\" 原样传出,tauri CLI 报
+        # invalid value '{\' ),显式走 runner 自带的 Git Bash。
+        shell: bash
         run: |
           npx tauri build --no-bundle
           node scripts/postbuild.mjs
