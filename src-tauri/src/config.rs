@@ -1197,6 +1197,37 @@ impl Config {
         self.routes.push(route);
     }
 
+    /// 把 self 里所有含 `****` 掩码的密钥按 `old`(磁盘/内存里的现行配置)还原成真实值。
+    ///
+    /// 整份配置保存前必须调用:GUI/HTTP 提交的密钥是脱敏回显值,不加保护会把
+    /// 掩码写进配置——之后每次"还原"还原出的还是掩码,密钥等于永久丢失。
+    /// 覆盖上游密钥、具名本机密钥(local_keys,按名匹配)与旧 api_keys(按下标)。
+    pub fn restore_masked_keys_from(&mut self, old: &Config) {
+        for u in self.upstreams.iter_mut() {
+            if u.api_key.contains("****") {
+                u.api_key = old.resolve_masked_key(&u.name, &u.api_key);
+            }
+        }
+        for k in self.server.local_keys.iter_mut() {
+            if k.key.contains("****") {
+                if let Some(o) = old.server.local_keys.iter().find(|x| x.name == k.name) {
+                    if !o.key.is_empty() {
+                        k.key = o.key.clone();
+                    }
+                }
+            }
+        }
+        for (i, k) in self.server.api_keys.iter_mut().enumerate() {
+            if k.contains("****") {
+                if let Some(o) = old.server.api_keys.get(i) {
+                    if !o.is_empty() {
+                        *k = o.clone();
+                    }
+                }
+            }
+        }
+    }
+
     /// 把配置里的 `${VAR}` 展开成环境变量值。
     pub fn expand_env(&mut self) {
         self.server.proxy = self.server.proxy.as_ref().map(|p| expand_env_str(p));
@@ -1239,18 +1270,110 @@ impl Config {
         self.upstreams.iter().find(|u| u.name == name)
     }
 
+    /// 提交上来的密钥是 GUI 脱敏值(`abcd****wxyz`)时,还原成配置里的真实密钥。
+    ///
+    /// GUI `get_status` 返回的密钥都是脱敏值,编辑弹窗原样提交回来——直接拿去
+    /// 请求上游必然 401,写进配置更是把掩码永久化(之后每次"还原"还原出的还是
+    /// 掩码,密钥等于丢了)。还原规则:
+    /// 1. 同名条目的**非掩码**密钥优先(供应商未改名的常规场景;同名条目自己
+    ///    存的就是掩码 = 配置已被污染,跳过它落回头尾匹配);
+    /// 2. 按掩码头尾匹配(`nvap****gTS_` 唯一命中 `nvapi-…gTS_`)——同名找不到
+    ///    (供应商改过名)或同名被污染时也能还原;
+    /// 3. 提交的不是掩码(新供应商/用户重新输入)原样返回;找不到原值时
+    ///    也原样返回(空串或掩码本身,由调用方决定报错或保留)。
+    pub fn resolve_masked_key(&self, name: &str, api_key: &str) -> String {
+        if !api_key.contains("****") {
+            return api_key.to_string();
+        }
+        // 同名条目的**非掩码**密钥优先(供应商未改名的常规场景)。
+        // 配置本身被污染过(同名条目存的就是掩码)时不能拿它当真实值——
+        // 那正是"批量测试永远 401"的死循环来源,落回头尾匹配再试一次。
+        if let Some(real) = self
+            .upstreams
+            .iter()
+            .find(|u| u.name == name)
+            .map(|u| u.api_key.as_str())
+            .filter(|k| !k.is_empty() && !k.contains("****"))
+        {
+            return real.to_string();
+        }
+        // 掩码格式 `head****tail`:头尾都与真实密钥吻合且唯一命中才还原。
+        let (head, tail) = match api_key.split_once("****") {
+            Some((h, t)) => (h, t),
+            None => return api_key.to_string(),
+        };
+        if head.is_empty() || tail.is_empty() {
+            return api_key.to_string();
+        }
+        let matches: Vec<&str> = self
+            .upstreams
+            .iter()
+            .map(|u| u.api_key.as_str())
+            .filter(|k| {
+                !k.is_empty()
+                    && !k.contains("****")
+                    && k.starts_with(head)
+                    && k.ends_with(tail)
+            })
+            .collect();
+        if matches.len() == 1 {
+            return matches[0].to_string();
+        }
+        api_key.to_string()
+    }
+
     /// 新增或按名字更新单个上游(`upsert`)。
     ///
     /// 用于 GUI 的单提供商保存:只替换这一个提供商,其余配置原样保留。
-    /// 提交的密钥含 `****`(脱敏值)时保留原密钥。
+    /// 提交的密钥含 `****`(脱敏值)时保留原密钥——同名找旧条目(旧条目自己
+    /// 也是掩码 = 配置被污染,落回头尾匹配);改名场景(旧条目已被改名,提交的
+    /// 新名查不到)同样按掩码头尾匹配兜底;都找不到时保留掩码原样
+    /// (新供应商场景,用户会自己填真实密钥)。
     pub fn upsert_upstream(&mut self, mut u: Upstream) {
-        if let Some(slot) = self.upstreams.iter_mut().find(|x| x.name == u.name) {
-            if u.api_key.contains("****") {
-                u.api_key = slot.api_key.clone();
+        if u.api_key.contains("****") {
+            // 还原顺序:同名槽位的真实密钥优先(槽位本身也是掩码 = 配置被污染,
+            // 跳过),否则按掩码头尾匹配全表唯一真实密钥;都找不到保留掩码原样
+            // (新供应商场景,用户会自己填真实密钥)。
+            let same_slot_real = self
+                .upstreams
+                .iter()
+                .find(|x| x.name == u.name)
+                .map(|x| x.api_key.clone())
+                .filter(|k| !k.is_empty() && !k.contains("****"));
+            if let Some(real) = same_slot_real.or_else(|| self.find_key_by_mask(&u.api_key)) {
+                u.api_key = real;
             }
+        }
+        if let Some(slot) = self.upstreams.iter_mut().find(|x| x.name == u.name) {
             *slot = u;
         } else {
             self.upstreams.push(u);
+        }
+    }
+
+    /// 按掩码 `head****tail` 在当前上游列表里找唯一头尾吻合的**真实密钥**。
+    /// 零条或多条命中都返回 None(不猜);掩码头或尾为空也返回 None
+    /// (`****`/`abc****` 太宽,匹配没有意义)。
+    fn find_key_by_mask(&self, masked: &str) -> Option<String> {
+        let (head, tail) = masked.split_once("****")?;
+        if head.is_empty() || tail.is_empty() {
+            return None;
+        }
+        let matches: Vec<&str> = self
+            .upstreams
+            .iter()
+            .map(|u| u.api_key.as_str())
+            .filter(|k| {
+                !k.is_empty()
+                    && !k.contains("****")
+                    && k.starts_with(head)
+                    && k.ends_with(tail)
+            })
+            .collect();
+        if matches.len() == 1 {
+            Some(matches[0].to_string())
+        } else {
+            None
         }
     }
 
@@ -1884,6 +2007,164 @@ mod tests {
         });
         let b = cfg.upstream("b").unwrap();
         assert_eq!(b.api_key, "****");
+    }
+
+    #[test]
+    fn resolve_masked_key_recovers_by_head_tail() {
+        let mut cfg = Config::default();
+        cfg.upsert_upstream(Upstream {
+            name: "nvidia".into(),
+            api_key: "nvapi-HelloWorld".into(),
+            ..Upstream::default()
+        });
+        // 同名直接还原。
+        assert_eq!(cfg.resolve_masked_key("nvidia", "nvap****orld"), "nvapi-HelloWorld");
+        // 改名后同名找不到:头尾吻合也能还原(掩码 abcd****wxyz 来自真实密钥)。
+        cfg.upstreams[0].name = "NVIDIA NIM".into();
+        assert_eq!(cfg.resolve_masked_key("nvidia", "nvap****orld"), "nvapi-HelloWorld");
+        // 头尾不吻合:原样返回(不猜)。
+        assert_eq!(cfg.resolve_masked_key("nvidia", "xxxx****yyyy"), "xxxx****yyyy");
+        // 非掩码:原样返回。
+        assert_eq!(cfg.resolve_masked_key("nvidia", "brand-new-key"), "brand-new-key");
+        // 同名条目密钥为空:原样返回掩码(调用方决定怎么处理),不返回空串。
+        cfg.upsert_upstream(Upstream {
+            name: "empty".into(),
+            api_key: String::new(),
+            ..Upstream::default()
+        });
+        assert_eq!(cfg.resolve_masked_key("empty", "abcd****wxyz"), "abcd****wxyz");
+        // 回归(事故 2026-12-14):同名条目自己存的就是掩码(配置被污染)时,
+        // 不能拿掩码当"真实值"返回——那正是"批量测试永远 401"的死循环;
+        // 应跳过掩码、落回头尾匹配还原。
+        cfg.upsert_upstream(Upstream {
+            name: "dirty".into(),
+            api_key: "nvap****gTS_".into(),
+            ..Upstream::default()
+        });
+        // 污染库里另有一条头尾吻合的真实密钥(比如从备份恢复过一次)。
+        cfg.upsert_upstream(Upstream {
+            name: "dirty-bak".into(),
+            api_key: "nvapi-RealKeygTS_".into(),
+            ..Upstream::default()
+        });
+        assert_eq!(cfg.resolve_masked_key("dirty", "nvap****gTS_"), "nvapi-RealKeygTS_");
+        // 头尾吻合但命中多条(二义):不猜,原样返回。
+        cfg.upsert_upstream(Upstream {
+            name: "dup1".into(),
+            api_key: "same-head-unique-tail".into(),
+            ..Upstream::default()
+        });
+        cfg.upsert_upstream(Upstream {
+            name: "dup2".into(),
+            api_key: "same-head-unique-tail".into(),
+            ..Upstream::default()
+        });
+        assert_eq!(
+            cfg.resolve_masked_key("ghost", "same****tail"),
+            "same****tail"
+        );
+    }
+
+    #[test]
+    fn upsert_renames_upstream_keeps_real_key_via_head_tail() {
+        // 回归:供应商改名后提交(密钥仍是脱敏回显),掩码不能落盘。
+        let mut cfg = Config::default();
+        cfg.upsert_upstream(Upstream {
+            name: "nvidia".into(),
+            api_key: "nvapi-RealKeyTail".into(),
+            ..Upstream::default()
+        });
+        // 模拟 GUI 改名:旧条目换成新名(真实密钥保留),然后提交新名 + 掩码。
+        cfg.upstreams[0].name = "NVIDIA".into();
+        cfg.upsert_upstream(Upstream {
+            name: "NVIDIA".into(),
+            api_key: "nvap****Tail".into(),
+            ..cfg.upstreams[0].clone()
+        });
+        // 同名命中,掩码换回真实密钥。
+        assert_eq!(cfg.upstream("NVIDIA").unwrap().api_key, "nvapi-RealKeyTail");
+    }
+
+    #[test]
+    fn upsert_dirty_slot_falls_back_to_head_tail() {
+        // 回归(事故 2026-12-14):配置里同名槽位存的就是掩码(曾被污染),
+        // 再次提交掩码时不能"保留"掩码——落回头尾匹配找真实密钥。
+        let mut cfg = Config::default();
+        cfg.upsert_upstream(Upstream {
+            name: "nvidia".into(),
+            api_key: "nvap****gTS_".into(), // 已被污染的槽位
+            ..Upstream::default()
+        });
+        cfg.upsert_upstream(Upstream {
+            name: "nvidia-bak".into(),
+            api_key: "nvapi-RealKeygTS_".into(), // 头尾吻合的真实密钥
+            ..Upstream::default()
+        });
+        cfg.upsert_upstream(Upstream {
+            name: "nvidia".into(),
+            api_key: "nvap****gTS_".into(), // GUI 原样回传的掩码
+            ..cfg.upstream("nvidia").unwrap().clone()
+        });
+        assert_eq!(cfg.upstream("nvidia").unwrap().api_key, "nvapi-RealKeygTS_");
+    }
+
+    #[test]
+    fn find_key_by_mask_rejects_empty_ambiguous() {
+        let mut cfg = Config::default();
+        cfg.upsert_upstream(Upstream {
+            name: "a".into(),
+            api_key: "head-unique-tail".into(),
+            ..Upstream::default()
+        });
+        // 头/尾为空的掩码太宽,不匹配。
+        assert_eq!(cfg.find_key_by_mask("****"), None);
+        assert_eq!(cfg.find_key_by_mask("head****"), None);
+        assert_eq!(cfg.find_key_by_mask("****tail"), None);
+        // 唯一命中。
+        assert_eq!(
+            cfg.find_key_by_mask("head****tail"),
+            Some("head-unique-tail".into())
+        );
+        // 二义(两条同密钥):不猜。
+        cfg.upsert_upstream(Upstream {
+            name: "b".into(),
+            api_key: "head-unique-tail".into(),
+            ..Upstream::default()
+        });
+        assert_eq!(cfg.find_key_by_mask("head****tail"), None);
+    }
+
+    #[test]
+    fn restore_masked_keys_from_restores_all_key_kinds() {
+        let mut old = Config::default();
+        old.upsert_upstream(Upstream {
+            name: "a".into(),
+            api_key: "real-a".into(),
+            ..Upstream::default()
+        });
+        old.server.local_keys.push(crate::config::LocalKey {
+            name: "k1".into(),
+            key: "real-local".into(),
+            enabled: true,
+        });
+        old.server.api_keys.push("real-legacy".into());
+
+        let mut new = Config::default();
+        new.upsert_upstream(Upstream {
+            name: "a".into(),
+            api_key: "real****al-a".into(),
+            ..Upstream::default()
+        });
+        new.server.local_keys.push(crate::config::LocalKey {
+            name: "k1".into(),
+            key: "real****ocal".into(),
+            enabled: true,
+        });
+        new.server.api_keys.push("real****acy".into());
+        new.restore_masked_keys_from(&old);
+        assert_eq!(new.upstreams[0].api_key, "real-a");
+        assert_eq!(new.server.local_keys[0].key, "real-local");
+        assert_eq!(new.server.api_keys[0], "real-legacy");
     }
 
     #[test]

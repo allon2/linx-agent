@@ -2713,6 +2713,53 @@ mod tests {
         // 其它路径不受影响。
         assert_eq!(*m.at("/v1/messages").unwrap().value, "anthropic");
     }
+
+    #[tokio::test]
+    async fn update_config_restores_masked_keys_before_save() {
+        // 回归(事故 2026-12-14,复发多次):整份配置保存(HTTP /v1/gateway/config,
+        // 此前唯一没有掩码保护的写盘点)提交里带脱敏密钥时必须还原——
+        // 掩码落盘 = 配置永久污染,批量测试/拉取模型从此永远 401。
+        let dir = std::env::temp_dir().join(format!(
+            "agent-updatecfg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+
+        // 现行配置:nvidia 密钥是真实值;测试不写文件日志(retention 拉高,
+        // 防 UsageStore 清理碰真实用户目录)。
+        let mut cur = Config::default();
+        cur.logging.file_enabled = false;
+        cur.logging.retention_days = 3650;
+        cur.upstreams.push(crate::config::Upstream {
+            name: "nvidia".into(),
+            api_key: "nvapi-RealKeygTS_".into(),
+            ..Default::default()
+        });
+        let state = GatewayState::new_with_mode(cur.clone(), path.clone(), false);
+
+        // 模拟 GUI 整份提交:密钥是 get_status 的脱敏回显值。
+        let mut submitted = cur.clone();
+        submitted.upstreams[0].api_key = "nvap****gTS_".into();
+        let resp = update_config(
+            State(state.clone()),
+            axum::Json(serde_json::to_value(&submitted).unwrap()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 内存与磁盘都必须是真实密钥,绝不能出现掩码。
+        {
+            let saved = state.config.lock().unwrap();
+            assert_eq!(saved.upstreams[0].api_key, "nvapi-RealKeygTS_");
+        }
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("nvapi-RealKeygTS_"), "落盘应含真实密钥");
+        assert!(!on_disk.contains("****"), "落盘绝不能含掩码: {on_disk}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// 配置热重载后台任务。
@@ -2858,6 +2905,14 @@ pub async fn update_config(
         serde_json::from_value(body.0).map_err(|e| e.to_string());
     match parsed {
         Ok(mut cfg) => {
+            // 提交里的掩码密钥(`abcd****wxyz` 是 get_status 的脱敏回显)按现行
+            // 配置还原成真实值——不还原就会把掩码写进配置,上游从此 401。
+            {
+                let c = state.config.lock().ok();
+                if let Some(c) = c.as_deref() {
+                    cfg.restore_masked_keys_from(c);
+                }
+            }
             cfg.expand_env();
             let path = state.config_path.clone();
             let save_result = cfg.save(&path);

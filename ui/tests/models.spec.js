@@ -167,6 +167,49 @@ test('批量测试：mock ok 则行绿 + 有效勾上；mock fail 则行红 + �
   expect(failTitle).toContain('401');
 });
 
+test('批量测试全失败：必须 alert 弹窗带错误详情(状态栏被弹窗遮住,表现为"没反应")', async ({ page }) => {
+  // 回归(事故 2026-12-14,复发多次):上游密钥失效时全部模型 401,
+  // 编辑弹窗盖着底部状态栏,错误只写状态栏 = 用户看到"点了没反应"。
+  // 修复后:全失败必须弹 alert,文案带「0/N 个有效」与首个错误详情。
+  const dialogMessages = [];
+  let dialogResolved;
+  const dialogShown = new Promise((r) => (dialogResolved = r));
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [{ name: 'UpA', enabled: true, protocol: 'openai', base_url: 'http://x', api_key: '', models: ['bad-1', 'bad-2'], model_meta: {} }],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null },
+    },
+    save_upstream: async () => undefined,
+    save_config: async () => undefined,
+    test_models: async (args) => {
+      const models = (args && args.upstream && args.upstream.models) || [];
+      return models.map((m) => ({ ok: false, status: 401, error: '401 Unauthorized: invalid api key' }));
+    },
+  });
+  page.on('dialog', async (d) => {
+    dialogMessages.push(d.message());
+    await d.accept();
+    dialogResolved();
+  });
+  await page.locator('.upstream-row .name-text').first().click();
+  const modal = page.locator('.modal.upstream-modal');
+  await expect(modal).toBeVisible();
+  await modal.locator('.model-toolbar button:has-text("批量测试")').click();
+  await dialogShown;
+  // 状态栏带错误(红色)。
+  await page.waitForFunction(() => document.getElementById('statusText').textContent.includes('0/2 个有效'));
+  // 弹窗出现过且带错误详情。
+  expect(dialogMessages.length).toBeGreaterThanOrEqual(1);
+  expect(dialogMessages[0]).toContain('0/2 个有效');
+  expect(dialogMessages[0]).toContain('401 Unauthorized');
+});
+
 test('供应商表单布局：名称独占首行，协议在密钥之后（名称→地址→密钥→协议）', async ({ page }) => {
   const modal = await openUpstreamEdit(page, { name: 'UpA', models: [] });
   const labels = modal.locator('.form-grid .field:not(.full-row) > label');

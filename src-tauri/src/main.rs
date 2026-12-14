@@ -678,40 +678,11 @@ fn save_config(
 ) -> Result<(), String> {
     let mut parsed: config::Config = serde_json::from_value(config).map_err(|e| e.to_string())?;
     // 前端提交的是脱敏值("前4位****后4位")时,保留原配置里的真实密钥。
+    // 同名找不到(供应商改过名)时按掩码头尾匹配兜底,避免掩码落盘。
     // 此处只持锁做快速的内存读取,不做任何磁盘/网络 I/O。
     {
         let c = try_config_lock(&state.gateway.config, 5000)?;
-        for u in parsed.upstreams.iter_mut() {
-            if !u.api_key.contains("****") {
-                continue;
-            }
-            if let Some(old) = c.upstreams.iter().find(|o| o.name == u.name) {
-                if !old.api_key.is_empty() {
-                    u.api_key = old.api_key.clone();
-                }
-            }
-        }
-        // 本机密钥:按名称匹配,含 **** 的保留原值。
-        for k in parsed.server.local_keys.iter_mut() {
-            if !k.key.contains("****") {
-                continue;
-            }
-            if let Some(old) = c.server.local_keys.iter().find(|o| o.name == k.name) {
-                if !old.key.is_empty() {
-                    k.key = old.key.clone();
-                }
-            }
-        }
-        // 旧的 api_keys 数组里有掩码值时也保留原值(按下标对应)。
-        for (i, k) in parsed.server.api_keys.iter_mut().enumerate() {
-            if k.contains("****") {
-                if let Some(old) = c.server.api_keys.get(i) {
-                    if !old.is_empty() {
-                        *k = old.clone();
-                    }
-                }
-            }
-        }
+        parsed.restore_masked_keys_from(&c);
         drop(c);
     }
     parsed.expand_env();
@@ -740,14 +711,11 @@ fn save_upstream(
         return Err("提供商名称不能为空".into());
     }
     // 提交的密钥含 `****`(脱敏值)时,保留配置里同名的原密钥,
-    // 避免把 GUI 显示的掩码写回配置(与 save_config 的保护一致)。
+    // 避免把 GUI 显示的掩码写回配置(与 save_config 的保护一致);
+    // 改名场景同名找不到时按掩码头尾匹配兜底。
     if u.api_key.contains("****") {
         let c = state.gateway.config.lock().map_err(|_| "配置锁失败".to_string())?;
-        if let Some(old) = c.upstreams.iter().find(|o| o.name == u.name) {
-            if !old.api_key.is_empty() {
-                u.api_key = old.api_key.clone();
-            }
-        }
+        u.api_key = c.resolve_masked_key(&u.name, &u.api_key);
     }
     u.api_key = config::expand_env_str(&u.api_key);
     if let Some(p) = u.proxy.as_ref() {
@@ -1375,13 +1343,8 @@ fn resolve_masked_api_key(
     name: &str,
     api_key: &str,
 ) -> String {
-    if !api_key.contains("****") {
-        return api_key.to_string();
-    }
     let cfg = state.gateway.config.lock().ok();
-    cfg.as_ref()
-        .and_then(|c| c.upstreams.iter().find(|u| u.name == name))
-        .map(|u| u.api_key.clone())
+    cfg.map(|c| c.resolve_masked_key(name, api_key))
         .unwrap_or_else(|| api_key.to_string())
 }
 

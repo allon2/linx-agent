@@ -1103,11 +1103,16 @@ function buildModelsPicker(u) {
     testBtn.disabled = false;
     testBtn.textContent = oldText;
     testing = false;
-    setStatus(
+    const msg =
       t("test_models_done").replace("{ok}", okCount).replace("{n}", visible.length)
-        + "  " + t("test_models_image_done").replace("{ok}", imgOkCount).replace("{n}", visible.length),
-      false
-    );
+      + "  " + t("test_models_image_done").replace("{ok}", imgOkCount).replace("{n}", visible.length);
+    setStatus(msg, okCount === 0 && visible.length > 0);
+    // 全部失败:状态栏被编辑弹窗遮住,表现为"没反应"——必须弹窗。
+    if (okCount === 0 && visible.length > 0) {
+      const firstErr = visible.find(({ tr }) => tr.title);
+      const detail = firstErr ? String(firstErr.tr.title).slice(0, 300) : "";
+      alert(msg + (detail ? "\n" + detail : ""));
+    }
   });
   toolRow.append(testBtn);
   // 删除所有模型。
