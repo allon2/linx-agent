@@ -3,14 +3,21 @@
 //! - 文件名:`gateway-YYYY-MM-DD.log`,写入日志目录(默认 `~/.linx-agent/logs/`)。
 //! - 每条日志一行 JSON(时间、级别、内容),便于解析。
 //! - 启动时清理一次过期文件;之后每过一天(写入时发现日期变化)再清理。
+//! - **隔天压缩**:日期轮转(及启动)时把昨天及更早的 `.log` 压成 `.log.gz`
+//!   并删除原文件——当天文件保持明文(写入与 `tail_file_logs` 不受影响),
+//!   历史 JSON 文本 gzip 压缩比通常 10×+,磁盘占用大幅下降。
 //! - 跨平台:目录处理只用 std,无平台专属 API。
 
 use serde_json::{json, Value};
 use std::fs::{File, OpenOptions};
-use std::io::Write;
+use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 
 /// 默认保留天数。
 #[allow(dead_code)]
@@ -44,6 +51,7 @@ impl Logger {
             }),
             echo_stdout,
         };
+        logger.compress_old_logs();
         logger.cleanup_expired();
         logger
     }
@@ -84,6 +92,7 @@ impl Logger {
                     }
                 }
             }
+            self.compress_old_logs();
             self.cleanup_expired();
         }
 
@@ -114,7 +123,43 @@ impl Logger {
             .unwrap_or(0)
     }
 
-    /// 删除超过保留期的日志文件。
+    /// 把今天之外的明文 `gateway-*.log` 压缩成 `.gz`(隔天自动压缩)。
+    ///
+    /// 在日期轮转(第一次写新一天)与启动时调用。当天文件不动(正在写);
+    /// 已存在同名 `.gz` 时跳过(上次压缩过,原文件是失败残留也不覆盖,
+    /// 留给清理过期时删除,避免反复重压一个大文件)。
+    fn compress_old_logs(&self) {
+        let today = days_to_date(self.today());
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let Some(date) = name
+                .strip_prefix("gateway-")
+                .and_then(|s| s.strip_suffix(".log"))
+            else {
+                continue;
+            };
+            // 当天文件保持明文;压缩后 `.gz` 存在说明已压过,跳过。
+            if date == today || self.dir.join(format!("{name}.gz")).exists() {
+                continue;
+            }
+            let src = self.dir.join(name);
+            // 大小为 0 的空日志直接删,不值得留一个 .gz。
+            let Ok(meta) = std::fs::metadata(&src) else { continue };
+            if meta.len() == 0 {
+                let _ = std::fs::remove_file(&src);
+                continue;
+            }
+            if compress_file_gz(&src, &self.dir.join(format!("{name}.gz"))) {
+                let _ = std::fs::remove_file(&src);
+            }
+        }
+    }
+
+    /// 删除超过保留期的日志文件(明文与压缩档一并算)。
     fn cleanup_expired(&self) {
         let cutoff = self.today().saturating_sub(self.retention_days as u64);
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -126,6 +171,10 @@ impl Logger {
             if let Some(date) = name
                 .strip_prefix("gateway-")
                 .and_then(|s| s.strip_suffix(".log"))
+                .or_else(|| {
+                    name.strip_prefix("gateway-")
+                        .and_then(|s| s.strip_suffix(".log.gz"))
+                })
             {
                 if let Some(day) = date_to_days(date) {
                     if day < cutoff {
@@ -133,6 +182,44 @@ impl Logger {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 把 `src` 压缩成 gzip 写到 `dst`。成功(且解压校验通过)返回 true。
+///
+/// 先写临时文件 `dst.tmp` 再改名,压缩中途断电不留半截 `.gz` 冒充完整档。
+/// 校验 = 压缩后再解压读一遍(解不出即视为失败,不删原文件)。
+fn compress_file_gz(src: &Path, dst: &Path) -> bool {
+    let Ok(input) = File::open(src) else {
+        return false;
+    };
+    let tmp = dst.with_extension("gz.tmp");
+    let Ok(out) = File::create(&tmp) else {
+        return false;
+    };
+    let mut enc = GzEncoder::new(out, Compression::fast());
+    if std::io::copy(&mut BufReader::new(input), &mut enc).is_err() || enc.finish().is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    // 解压校验:gz 流能完整读通才算压缩成功(防止磁盘满/损坏的坏档)。
+    // 流式灌进 sink,不占内存(历史日志可能几百 MB)。
+    let ok = File::open(&tmp)
+        .map(BufReader::new)
+        .map(GzDecoder::new)
+        .map(|mut dec| std::io::copy(&mut dec, &mut std::io::sink()))
+        .map(|r| r.is_ok())
+        .unwrap_or(false);
+    if !ok {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    match std::fs::rename(&tmp, dst) {
+        Ok(()) => true,
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            false
         }
     }
 }
@@ -190,6 +277,7 @@ pub fn default_log_dir() -> PathBuf {
 }
 
 /// 从日志目录里列出保留期内的日志文件(调试/GUI 用)。
+/// 压缩档列 `gateway-*.log.gz`,明文列 `gateway-*.log`。
 #[allow(dead_code)]
 pub fn list_log_files(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
@@ -197,7 +285,9 @@ pub fn list_log_files(dir: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(n) = name.to_str() {
-                if n.starts_with("gateway-") && n.ends_with(".log") {
+                if n.starts_with("gateway-")
+                    && (n.ends_with(".log") || n.ends_with(".log.gz"))
+                {
                     out.push(n.to_string());
                 }
             }
@@ -239,6 +329,59 @@ mod tests {
         // 今天有文件。
         let files = list_log_files(&dir);
         assert_eq!(files.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compresses_yesterdays_log_on_startup() {
+        let dir = std::env::temp_dir().join(format!("agent-gz-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 昨天的明文日志 + 更早的已超期压缩档。
+        let yesterday = days_to_date(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 86400)
+                .unwrap_or(0)
+                .saturating_sub(1),
+        );
+        std::fs::write(dir.join(format!("gateway-{yesterday}.log")), "{\"a\":1}\n".repeat(100))
+            .unwrap();
+        let ancient = dir.join("gateway-2020-01-01.log.gz");
+        std::fs::write(&ancient, b"stale").unwrap();
+        let logger = Logger::new(dir.clone(), 2, false);
+        logger.info(json!({"event": "test"}));
+        // 昨天的明文已被压缩删除,改留 .gz。
+        let gz = dir.join(format!("gateway-{yesterday}.log.gz"));
+        assert!(!dir.join(format!("gateway-{yesterday}.log")).exists());
+        assert!(gz.exists(), "昨天的日志应压缩成 .gz");
+        // 压缩档内容可解压且与原文一致。
+        let f = File::open(&gz).unwrap();
+        let mut text = String::new();
+        use std::io::Read as _;
+        GzDecoder::new(f).read_to_string(&mut text).unwrap();
+        assert_eq!(text.lines().count(), 100);
+        // 超期压缩档被清理。
+        assert!(!ancient.exists(), "过期的 .gz 应被删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_log_file_is_removed_not_gzipped() {
+        let dir = std::env::temp_dir().join(format!("agent-gz-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let yesterday = days_to_date(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 86400)
+                .unwrap_or(0)
+                .saturating_sub(1),
+        );
+        std::fs::write(dir.join(format!("gateway-{yesterday}.log")), "").unwrap();
+        let _logger = Logger::new(dir.clone(), 2, false);
+        assert!(!dir.join(format!("gateway-{yesterday}.log")).exists());
+        assert!(!dir.join(format!("gateway-{yesterday}.log.gz")).exists(), "空文件直接删");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

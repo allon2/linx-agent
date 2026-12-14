@@ -2008,6 +2008,7 @@ dependencies = [
  "async-stream",
  "axum",
  "bytes",
+ "flate2",
  "futures-util",
  "matchit",
  "reqwest 0.12.28",

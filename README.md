@@ -23,7 +23,7 @@ A proxy gateway for large language models: connect to multiple upstream provider
 - **System tray**: the GUI keeps a tray icon; clicking the window close button only **hides to tray** while the gateway keeps running; left-click restores the window, right-click menu offers Show Window / Check Updates / Exit.
 - **Single instance**: only one GUI runs at a time; launching again just raises the existing window. Start mode (tray only / show window) is switchable on the Settings page; tray-only by default.
 - **Versioning & self-update**: version = `0.0.<build time>`, changes on every build; the Update page and tray menu can check for updates and apply + restart in one click (local directory scan + URL download, with build-stamp verification).
-- **Logs**: daily-rotated files (`gateway-YYYY-MM-DD.log`, JSON Lines), **10-day** retention by default with automatic cleanup; CLI mode logs too.
+- **Logs**: daily-rotated files (`gateway-YYYY-MM-DD.log`, JSON Lines), **10-day** retention by default with automatic cleanup; previous days are auto-gzipped (`gateway-*.log.gz`); CLI mode logs too.
 - **Cross-platform**: Windows / macOS / Linux (Rust + Tauri 2).
 - **Multilingual GUI**: Chinese / English switchable in the top bar (`ui/i18n.js`, extensible); on first run the default follows the **operating system language** (the choice persists in localStorage).
 
@@ -359,7 +359,8 @@ Non-JSON stdout lines are ignored — plugins may print debug output freely; the
 
 - Directory: `~/.linx-agent/logs/` by default (change via `logging.dir`).
 - Files: `gateway-YYYY-MM-DD.log`, rotated by UTC day, one JSON per line: `{"time":"...","level":"info","msg":{...}}`.
-- Retention: `logging.retention_days` (default 10). Expired files are deleted at startup and at each daily rotation.
+- **Next-day compression**: at each daily rotation (and at startup), plaintext logs from yesterday and older are automatically gzipped into `gateway-*.log.gz` and the originals removed (today's file stays plaintext); archives are decompression-verified — a corrupt archive never replaces the original. The Logs page still shows the tail of today's plaintext file.
+- Retention: `logging.retention_days` (default 10). Expired files are deleted at startup and at each daily rotation (plaintext and archives alike).
 
 ## Versioning & self-update
 

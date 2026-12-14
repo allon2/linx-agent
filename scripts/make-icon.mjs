@@ -1,9 +1,12 @@
-// 生成 Linx Agent 应用图标源图 app-icon.png(1024×1024)。
+// 生成 Linx Agent 应用图标源图 app-icon.png(1024×1024,RGBA)。
 //
 // 设计:品牌橙(#d97757,与 ui/styles.css --accent 一致)圆角方块铺底 +
 // 白色**双链环**(Linx = links:链起客户端与上游的两节链环,45° 对角
 // 排布、上下交锁编织——上交叉左环在上、下交叉右环在上,真实链感)。
 // 与界面 .logo 的中转语义一脉相承,但符号直接呼应品牌名。
+//
+// **圆角外 alpha = 0 透明**(不铺白底):托盘/任务栏深色背景下不再出现
+// 白色方块,轮廓就是圆角方块本身;AA 边缘按覆盖度写 alpha 渐变。
 //
 // 用法:node scripts/make-icon.mjs  → 输出 scripts/icon-src/app-icon.png
 // 之后 npx tauri icon scripts/icon-src/app-icon.png 生成全平台图标。
@@ -21,7 +24,7 @@ const outPath = join(here, "icon-src", "app-icon.png");
 const SIZE = 1024;
 const BG_R = 0xd9, BG_G = 0x77, BG_B = 0x57; // 品牌橙(ui --accent)
 const FG_R = 0xff, FG_G = 0xff, FG_B = 0xff; // 链环:纯白
-const CORNER = 185; // 圆角半径(≈18%)
+const CORNER = 230; // 圆角半径(≈22%;托盘小尺寸下四角读得出圆润)
 
 // ---------- 几何 ----------
 // 圆角矩形 SDF 取反:值>0 在内部。
@@ -87,15 +90,18 @@ function smooth(d) {
 // 下交叉点(链空间 y≈512+R)在另一侧,离轴都是整整一个 R,剪切边
 // 远离交叉区。先画 A,再画 B(B 全局压 A),最后在「轴上方」半平面
 // 重画 A → 上交叉 A 在上、下交叉 B 在上,真实链锁。
-const raw = Buffer.alloc(SIZE * (SIZE * 3 + 1));
+const raw = Buffer.alloc(SIZE * (SIZE * 4 + 1));
 let p = 0;
 for (let y = 0; y < SIZE; y++) {
   raw[p++] = 0; // PNG filter: None
   for (let x = 0; x < SIZE; x++) {
     const bg = roundedRectDist(x, y, SIZE / 2, SIZE / 2, SIZE / 2, SIZE / 2, CORNER);
     const bgA = Math.max(0, Math.min(1, bg / 3));
-    let r = 255, g = 255, b = 255; // 圆角外:白底
+    // 圆角外:全透明(托盘不再有白方块)。
+    let r = 255, g = 255, b = 255, a = 0;
     if (bgA > 0) {
+      r = BG_R; g = BG_G; b = BG_B;
+      a = bgA; // 覆盖度即 alpha:内部 1,AA 边缘渐变(软边,不混白,深底无白晕)
       r = BG_R; g = BG_G; b = BG_B;
       // 形状判定用原始屏幕坐标(ringDist 内部自己转链空间);
       // toChain 只为编织分界取一次链空间 y——不要把已转换坐标再传进
@@ -130,16 +136,14 @@ for (let y = 0; y < SIZE; y++) {
           r += (FG_R - r) * aA; g += (FG_G - g) * aA; b += (FG_B - b) * aA;
         }
       }
-      // 圆角 AA 边缘混白。
-      if (bgA < 1) {
-        r += (255 - r) * (1 - bgA);
-        g += (255 - g) * (1 - bgA);
-        b += (255 - b) * (1 - bgA);
-      }
+      // 圆角 AA 边缘:alpha 已按覆盖度写入,颜色不再往白混(透明底上混白
+      // 会在深色托盘/任务栏出白晕);链环绘制的混色保持原样。
+      // (a 在进入 if 分支时已 = bgA,无需再改。)
     }
     raw[p++] = Math.round(r);
     raw[p++] = Math.round(g);
     raw[p++] = Math.round(b);
+    raw[p++] = Math.round(a * 255);
   }
 }
 
@@ -170,7 +174,7 @@ const ihdr = Buffer.alloc(13);
 ihdr.writeUInt32BE(SIZE, 0);
 ihdr.writeUInt32BE(SIZE, 4);
 ihdr[8] = 8;  // bit depth
-ihdr[9] = 2;  // color type: truecolor RGB
+ihdr[9] = 6;  // color type: truecolor RGBA(圆角外透明)
 
 const png = Buffer.concat([
   Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
