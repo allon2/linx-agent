@@ -6,6 +6,7 @@
     "tauri": "tauri",
     "dev": "tauri dev",
     "build": "tauri build && node scripts/postbuild.mjs",
+    "build:setup": "node scripts/build-setup.mjs",
     "test:ui": "playwright test --project chromium",
     "test:ui:headed": "playwright test --project chromium --headed",
     "test:ui:debug": "playwright test --project chromium --debug",

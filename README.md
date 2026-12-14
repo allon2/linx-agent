@@ -367,6 +367,7 @@ Non-JSON stdout lines are ignored — plugins may print debug output freely; the
 - **Startup directory layout**: `linx-agent.exe` (no version suffix) = launcher entry; on start it relocates itself into `linx-agent-0.0.<build time>.exe` which stays resident, so cargo rebuilds only ever touch the entry file, never a running binary.
 - **Update sources** (`update` config): `url` download address (120s timeout + build-stamp verification) + `local_dir` extra scan directory; a fresh local build wins over downloading.
 - **Entry points**: the Update page in the left menu (version/OS/path info + copy diagnostics) and the tray menu ("Restart" becomes "Restart to update" when a new version is found).
+- **Windows installer**: each release also ships `linx-agent-<version>-windows-amd64-setup.exe` (NSIS, installs to `%LOCALAPPDATA%\linx-agent`, no admin required). Running a newer setup over an existing install upgrades in place; user data in `~/.linx-agent/` is untouched. The installer is a distribution convenience only — self-update always goes through the portable exe.
 
 ## Development
 
@@ -376,6 +377,7 @@ cargo check          # compile check (must be warning-free)
 cargo test           # unit tests
 npx playwright test --project=chromium   # frontend tests (ui/tests)
 npm run build        # release build (produces linx-agent.exe + linx-agent-0.0.<build time>.exe update package)
+npm run build:setup  # also build the Windows NSIS installer (linx-agent-0.0.<build time>-setup.exe)
 ```
 
 Modules live in `src-tauri/src/`: `config.rs` (config), `protocol.rs` (normalized representation), `translate.rs` (protocol translation), `stream.rs` (SSE), `server.rs` (gateway routing), `plugin.rs` (plugins), `logfile.rs` (logging), `clientcfg.rs` (client config writing), `tray.rs` (system tray), `single.rs` (single instance), `netinfo.rs` (network probing: client IP / Wi-Fi SSID / LAN address), `updater.rs` (self-update: self-relocation/scan/swap/cleanup), `tray_update.rs` (tray update actions), `main.rs` (CLI/GUI entry). The frontend is the static directory `ui/` (no build step), with copy centralized in `ui/i18n.js`.

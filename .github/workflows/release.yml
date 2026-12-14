@@ -3,9 +3,13 @@
 # 用法:推送到 main 即打版;推 build-* 标签或手动触发同样有效。
 # 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物(产物名里的
 # X.Y = Cargo.toml 的 major.minor,不写死):
-#   - windows-amd64:  linx-agent-X.Y.<编译时间>.exe           (规范更新包名,无平台后缀——
-#                      内置自更新器按 `<bin>-<X.Y>.<纯数字>.exe` 扫描,不能改名)
-#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装)
+#   - windows-amd64:  linx-agent-X.Y.<ts>-windows-amd64.exe  (免安装,与其他平台
+#                      同款带平台后缀命名;内置自更新器按平台后缀挑资产,无后缀
+#                      历史包由兼容分支识别)
+#                      + linx-agent-X.Y.<ts>-windows-amd64-setup.exe (NSIS 安装包,
+#                      覆盖运行即升级;安装到 %LOCALAPPDATA%\linx-agent 免管理员)
+#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装;
+#                      NSIS 交叉编译不出包,ARM64 只有免安装)
 #   - macos-arm64:    linx-agent-X.Y.<ts>-macos-arm64.dmg     (Apple Silicon)
 #   - macos-x64:      linx-agent-X.Y.<ts>-macos-x64.dmg       (Intel,交叉编译)
 #   - linux-amd64:    linx-agent-X.Y.<ts>-linux-amd64.AppImage / .deb
@@ -25,7 +29,8 @@
 #    (aarch64-pc-windows-msvc);macos-x64 在 Apple Silicon runner 上交叉编译
 #    (x86_64-apple-darwin);linux-arm64 在 x86 runner 上交叉编译
 #    (aarch64-unknown-linux-gnu,arm64 系统库走 multiarch,AppImage 打包靠 qemu binfmt)。
-#    Windows 交叉走 --no-bundle(WiX 不支持 ARM 打 MSI);Linux/macOS 交叉可正常出安装包。
+#    Windows 交叉(windows-arm64)走 --no-bundle(WiX 不支持 ARM 打 MSI,NSIS 交叉
+#    也未验证,免安装兜底);windows-amd64 原生编译加出 NSIS 安装包;Linux/macOS 交叉可正常出安装包。
 # Release 标签取各平台编译时间戳的最大值: v<major.minor>.<ts>。
 
 name: Release
@@ -92,7 +97,7 @@ jobs:
           - os: windows-latest
             platform: windows-amd64
             triple: ''
-            suffix: ''
+            suffix: -windows-amd64
           - os: windows-latest
             platform: windows-arm64
             triple: aarch64-pc-windows-msvc
@@ -233,11 +238,19 @@ jobs:
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # 产物目录:交叉编译在 target/<triple>/release,原生在 target/release。
-      - name: 打版(windows-amd64,免安装 exe,不出安装器)
+      - name: 打版(windows-amd64,免安装 exe + NSIS 安装包)
         if: matrix.platform == 'windows-amd64'
         run: |
           npx tauri build --no-bundle
           node scripts/postbuild.mjs
+          # NSIS 安装包:--config 注入真实版本(tauri.conf.json 里 version 是
+          # 0.0.0 占位,不注入则安装包元数据/资源版本全错)。installMode=currentUser
+          # (tauri.conf.json),覆盖运行即升级,配置在 ~/.linx-agent 不受影响。
+          # 两遍都吃同一个 AGENT_BUILD_TS_OVERRIDE(env 已设,build.rs 优先读它),
+          # 第二遍重编出的 exe 编译标记仍是同一时间戳——安装包版本 = exe 标记
+          # 严格同值(本地打版没有全局 env,scripts/build-setup.mjs 里显式钉)。
+          npx tauri build --bundles nsis --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
+          node scripts/postbuild.mjs --setup "src-tauri/target/release/bundle/nsis/linx-agent_${APP_VERSION_MM}.${AGENT_BUILD_TS_OVERRIDE}_x64-setup.exe"
 
       - name: 打版(windows-arm64,x64 交叉编译,免安装 exe)
         if: matrix.platform == 'windows-arm64'
@@ -290,14 +303,18 @@ jobs:
           ts=$(echo "$ver" | grep -oE '[0-9]{14}' | head -1)
           echo "平台 $RUNNER_OS / $TRIPLE → $ver (ts=$ts)"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # 规范更新包(无平台后缀)只能由 windows-amd64 出:两个 Windows job
-            # 都发同名文件时 merge-multiple 合并互相覆盖(ARM64 曾覆盖 x64,
-            # x64 机器装上 spawn 报 os error 216)。带后缀的变体(SUFFIX 非空)
-            # 按 <bin>-<mm>.<ts><suffix>.exe 约定重排,自更新器按平台后缀挑资产。
-            if [ -z "$SUFFIX" ]; then
-              cp "$td/$ver" "dist/$ver"
+            # 全部按 <bin>-<mm>.<ts><suffix>.exe 约定重排(自更新器按平台后缀挑
+            # 资产):历史上 windows-amd64 发无后缀规范包、windows-arm64 也发
+            # 同名文件,merge-multiple 合并互相覆盖(ARM64 曾覆盖 x64,x64 机器
+            # 装上 spawn 报 os error 216)——统一带平台后缀后文件名互不相同,
+            # 覆盖问题从根上消除。本机本地更新包(自搬迁/下载落盘名)仍是无
+            # 后缀格式,由更新器兼容分支识别,不受影响。
+            cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"
+            # NSIS 安装包(windows-amd64 才出;postbuild --setup 已重排为
+            # <bin>-<mm>.<ts>-setup.exe,重排回带平台后缀的发布名)。
+            if ls "$td/bundle/nsis/"*-setup.exe >/dev/null 2>&1; then
+              cp "$td/bundle/nsis/"linx-agent-*.exe "dist/linx-agent-$MM.$ts$SUFFIX-setup.exe"
             fi
-            if [ -n "$SUFFIX" ]; then cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"; fi
           elif [ "$RUNNER_OS" = "macOS" ]; then
             cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-$MM.$ts$SUFFIX.dmg"
           else
@@ -379,14 +396,16 @@ jobs:
           - **Tray + single instance**: close window to tray, left-click to restore; CLI `serve` mode runs headless with config hot-reload
           - **Cross-platform GUI**: Chinese/English UI, light/dark theme, sidebar layout
 
-          ### Downloads
+          ### Download
 
-          - Windows (x64): `linx-agent-<X.Y>.*.exe` (portable, no platform suffix = the updater's canonical package name)
-          - Windows (ARM64): `*-windows-arm64.exe` (portable, cross-compiled)
-          - macOS (Apple Silicon): `*-macos-arm64.dmg` · macOS (Intel): `*-macos-x64.dmg`
-          - Linux (amd64): `*-linux-amd64.AppImage` / `*.deb` · Linux (arm64): `*-linux-arm64.AppImage` / `*.deb`
-          - Pinned name: `linx-agent-latest-linux-amd64.AppImage` (overwritten each release; referenced as `releases/latest/download/<name>` by other workflows)
+          | Architecture | Windows | macOS | Linux |
+          |---|---|---|---|
+          | x86-64 (64-bit) | [Setup](__ASSET_URL__-windows-amd64-setup.exe) · [Portable](__ASSET_URL__-windows-amd64.exe) | [Intel](__ASSET_URL__-macos-x64.dmg) | [AppImage](__ASSET_URL__-linux-amd64.AppImage) · [DEB](__ASSET_URL__-linux-amd64.deb) |
+          | AArch64 (ARM64) | [Portable](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
 
+          Pinned name: `linx-agent-latest-linux-amd64.AppImage` (overwritten each release; referenced as `releases/latest/download/<name>` by other workflows)
+
+          Windows Setup = NSIS installer; run a newer one again to upgrade in place (installs to `%LOCALAPPDATA%\linx-agent`, no admin required). Windows ARM64 is portable-only (cross-compiled, no installer).
           macOS builds are unsigned: right-click → Open on first launch, or run `xattr -cr <app path>`.
           Linux AppImage (arm64) needs webkit2gtk-4.1 on the target machine (the .deb pulls it in automatically); the amd64 AppImage is self-contained.
 
@@ -409,14 +428,16 @@ jobs:
           - **系统托盘 + 单实例**:关窗驻留托盘,左键唤起;CLI `serve` 模式无窗口热重载配置
           - **跨平台 GUI**:中文/英文界面,浅色/深色主题,左侧导航布局
 
-          ### 平台产物
+          ### 平台产物(下载)
 
-          - windows-amd64: `linx-agent-<X.Y>.*.exe`(免安装,无平台后缀 = 内置自更新器的规范更新包名)
-          - windows-arm64: `*-windows-arm64.exe`(免安装,交叉编译)
-          - macOS (Apple Silicon): `*-macos-arm64.dmg`;macOS (Intel): `*-macos-x64.dmg`
-          - Linux (amd64): `*-linux-amd64.AppImage` / `*-linux-amd64.deb`;Linux (arm64): `*-linux-arm64.AppImage` / `*-linux-arm64.deb`
-          - CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用)
+          | 架构 | Windows | macOS | Linux |
+          |---|---|---|---|
+          | x86-64 (64 位) | [安装包](__ASSET_URL__-windows-amd64-setup.exe) · [免安装](__ASSET_URL__-windows-amd64.exe) | [Intel](__ASSET_URL__-macos-x64.dmg) | [AppImage](__ASSET_URL__-linux-amd64.AppImage) · [DEB](__ASSET_URL__-linux-amd64.deb) |
+          | AArch64 (ARM64) | [免安装](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
 
+          CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用)
+
+          Windows 安装包 = NSIS;新版安装包**直接覆盖运行即升级**(安装到 `%LOCALAPPDATA%\linx-agent`,免管理员);ARM64 仅免安装(交叉编译,不出安装包)。
           macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
           Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
 
@@ -431,6 +452,11 @@ jobs:
             echo ""
             echo "Built from commit $SHA"
           } > notes.md
+          # 资产直链占位符替换:表格里的下载链接指向本 Release 的资产
+          # (releases/download/<tag>/<文件名>,文件名里带版本号,tag 与资产
+          # 版本号同源)。放在 heredoc 之后统一替换,表内 URL 不写死。
+          asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/linx-agent-${TAG#v}"
+          sed -i "s|__ASSET_URL__|$asset_url|g" notes.md
 
       - name: 创建 Release 并上传产物
         env:

@@ -366,6 +366,7 @@ GUI 的「AI 提供商」页签里,填好**地址**和**密钥**后点「拉取�
 - **启动目录布局**:`linx-agent.exe`(不带版本号)= 启动入口,启动后自搬迁成 `linx-agent-0.0.<编译时间>.exe` 常驻运行,cargo 重编译只写入口、永不碰运行中的文件。
 - **更新来源**(`update` 配置):`url` 下载地址(120 秒超时 + 编译标记校验)+ `local_dir` 额外扫描目录;本地有新产物优先用本地。
 - **入口**:左侧「更新」页(版本/系统/路径信息 + 复制诊断信息)与托盘菜单(发现新版本时「重启」自动变「重启更新版本」)。
+- **Windows 安装包**:每次 Release 另发 `linx-agent-<版本>-windows-amd64-setup.exe`(NSIS,安装到 `%LOCALAPPDATA%\linx-agent`,免管理员);新版安装包直接覆盖运行即升级,`~/.linx-agent/` 用户数据不受影响。安装包只作分发便利,自更新始终走免安装包。
 
 ## 开发
 
@@ -375,6 +376,7 @@ cargo check          # 编译检查(须零警告)
 cargo test           # 单元测试
 npx playwright test --project=chromium   # 前端测试(ui/tests)
 npm run build        # 发布构建(产出 linx-agent.exe + linx-agent-0.0.<编译时间>.exe 更新包)
+npm run build:setup  # 另出 Windows NSIS 安装包(linx-agent-0.0.<编译时间>-setup.exe)
 ```
 
 模块划分见 `src-tauri/src/`:`config.rs`(配置)、`protocol.rs`(归一化表示)、`translate.rs`(协议互转)、`stream.rs`(SSE)、`server.rs`(网关路由)、`plugin.rs`(插件)、`logfile.rs`(日志)、`clientcfg.rs`(客户端配置写入)、`tray.rs`(系统托盘)、`single.rs`(单实例)、`netinfo.rs`(网络探测:客户端 IP / Wi-Fi SSID / 本机局域网地址)、`updater.rs`(自更新:自搬迁/扫描/换文件/清理)、`tray_update.rs`(托盘更新动作)、`main.rs`(CLI/GUI 入口)。前端为纯静态目录 `ui/`(无构建步骤),文案集中在 `ui/i18n.js`。

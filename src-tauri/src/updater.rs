@@ -30,8 +30,9 @@
 //! 读二进制搜该标记,时间戳更大即更新。
 //!
 //! 架构校验:候选包映像头(PE/ELF/Mach-O)的目标机器必须与当前进程一致——
-//! GitHub 发布的无后缀 Windows 规范包曾被 CI 的 windows-arm64 job 同名覆盖成
-//! ARM64,x64 机器装上后 spawn 报 os error 216(ERROR_EXE_MACHINE_TYPE_MISMATCH)。
+//! 早期 CI 两个 Windows job 曾发布同名无后缀规范包,merge-multiple 合并时
+//! windows-arm64 覆盖了 x64 包,x64 机器装上后 spawn 报 os error 216
+//! (ERROR_EXE_MACHINE_TYPE_MISMATCH)。
 //! 本地扫描跳过、下载拒收、应用前兜底取消;识别不了的格式放行(编译标记才是
 //! 身份校验,架构校验只拦「解析得出但架构不同」的交叉包)。
 //!
@@ -99,12 +100,16 @@ fn version_prefix() -> String {
     format!("{}.", crate::version_mm())
 }
 
-/// 文件名是否是带版本号的产物名:`linx-agent-<X>.<Y>.<纯数字>[.exe]`。
+/// 文件名是否是带版本号的产物名:`linx-agent-<X>.<Y>.<纯数字>[-平台后缀][.exe]`。
 ///
 /// X.Y = major.minor,读 Cargo.toml 推导;扩展名按平台——Windows 必带 `.exe`,
 /// macOS/Linux 常驻产物无扩展名(postbuild.mjs 同款约定;带 `.exe` 的历史包也认,
-/// 万一被扫到)。另认两类历史产物(只为按「已消费/过期」清理,不作为更新来源
-/// ——更新来源见 `is_update_candidate_name`):
+/// 万一被扫到)。**平台后缀变体也认**(`-windows-amd64` / `-macos-arm64` /
+/// `-linux-amd64` 等):GitHub 发布资产自 0.0.20261214124239 起统一带平台后缀,
+/// 手工下载的发行包落进扫描目录时要能被识别(运行版本判定/按已消费清理);
+/// 下载临时名(`.download.tmp`)与 `.old` 墓碑本就被后缀规则排除。另认两类
+/// 历史产物(只为按「已消费/过期」清理,不作为更新来源——更新来源见
+/// `is_update_candidate_name`):
 /// - 旧 bin 名:`agent-<X>.<Y>.<数字>.exe`;
 /// - major.minor 已升级后遗留的旧前缀包:`<bin>-<数字>.<数字>.<数字≥8位>.exe`。
 /// bin 名始终校验(新名/旧名之一),别的可执行文件不误判。
@@ -116,14 +121,30 @@ pub fn is_versioned_exe_name(name: &str) -> bool {
     if !ext_ok {
         return false;
     }
+    // 已知安装包/非本机可执行格式不算(平台后缀场景里是别的平台的产物);
+    // NSIS 安装器 `-setup` 名也不算(它没有编译标记,不该出现在带版本号
+    // 产物判定里,统一排除)。
+    if stem.ends_with(".dmg")
+        || stem.ends_with(".deb")
+        || stem.ends_with(".appimage")
+        || stem.ends_with("-setup")
+        || stem.ends_with(".setup")
+    {
+        return false;
+    }
     let mm = version_prefix();
     for bin in [APP_BIN_NAME, LEGACY_BIN_NAME] {
         let Some(rest) = stem.strip_prefix(&format!("{bin}-")) else {
             continue;
         };
-        // 当前 major.minor 前缀:剩余必须全是时间戳数字。
+        // 当前 major.minor 前缀:时间戳后面允许跟平台后缀(-windows-amd64 等)。
         if let Some(ts) = rest.strip_prefix(&mm) {
-            return ts.len() >= 8 && ts.bytes().all(|b| b.is_ascii_digit());
+            let digits_end = ts.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits_end < 8 {
+                return false;
+            }
+            let suffix = &ts[digits_end..];
+            return suffix.is_empty() || is_known_platform_suffix(suffix);
         }
         // 历史前缀兜底(bin 名一致、major.minor 不同):三段数字、第三段 ≥8 位。
         let segs: Vec<&str> = rest.split('.').collect();
@@ -134,8 +155,33 @@ pub fn is_versioned_exe_name(name: &str) -> bool {
     false
 }
 
+/// 平台后缀变体里的平台段(`-windows` / `-macos` / `-linux`,不含架构)。
+/// 与资产命名约定(`asset_matches_platform` 的 platform_asset_tag)同源,
+/// 但不按编译平台收敛——判定要跨平台成立(手工下载的异平台发行包也要能
+/// 按「已消费/过期」清理)。
+fn known_platform_tag(tag: &str) -> bool {
+    matches!(tag, "windows" | "macos" | "linux")
+}
+
+/// 后缀是否是已知平台后缀:`-<平台>-<架构>`(如 -windows-amd64 / -macos-arm64)。
+fn is_known_platform_suffix(suffix: &str) -> bool {
+    let Some(rest) = suffix.strip_prefix('-') else {
+        return false;
+    };
+    let mut seg = rest.splitn(2, '-');
+    match (seg.next(), seg.next()) {
+        (Some(plat), Some(arch)) => known_platform_tag(plat) && !arch.is_empty(),
+        _ => false,
+    }
+}
+
 /// 文件名是否是本应用的更新候选:新名 `linx-agent*` 的可执行文件
-/// (Windows `.exe`;macOS/Linux 产物无扩展名——`linx-agent` / `linx-agent-0.0.<ts>`)。
+/// (Windows `.exe`;macOS/Linux 产物无扩展名——`linx-agent` / `linx-agent-0.0.<ts>`;
+/// 带平台后缀的发行包名 `-windows-amd64.exe` 等同样算——GitHub 资产统一带后缀后,
+/// 手工下载到扫描目录的发行包就是合法更新候选)。
+/// **NSIS 安装器(`*-setup.exe`)不算**——安装包没有编译标记,自更新走
+/// 免安装包,不让 setup 出现在更新候选里(无标记的它本也会被
+/// `read_build_stamp` 拒掉,这里从名字上就排除,更早更明确)。
 /// 旧名 `agent-*.exe` 不算(仅用于清理,不作为更新来源)。
 /// 旧名不带版本号的入口 `agent.exe` 不算(那是旧版 cargo 产物,与新版无关)。
 fn is_update_candidate_name(name: &str) -> bool {
@@ -144,7 +190,8 @@ fn is_update_candidate_name(name: &str) -> bool {
         return false;
     }
     if lower.ends_with(".exe") {
-        return true;
+        // NSIS 安装器 `-setup.exe` 不是更新包(无编译标记,自更新走免安装包)。
+        return !lower.ends_with("-setup.exe") && !lower.ends_with(".setup.exe");
     }
     // 无扩展名可执行文件(macOS/Linux 编译产物):排除 dmg/deb 等安装包后缀。
     !matches!(lower.rsplit('.').next(), Some("dmg") | Some("deb") | Some("appimage"))
@@ -464,8 +511,8 @@ pub fn find_local_update(dirs: &[PathBuf]) -> Option<Candidate> {
             if ts <= cur_ts {
                 continue;
             }
-            // 交叉架构包跳过(CI 曾把无后缀规范包覆盖成 ARM64,x64 机器装上
-            // 报 os error 216):编译标记有效但映像架构不同的产物不当候选。
+            // 交叉架构包跳过(历史上 CI 同名无后缀包被 ARM64 覆盖过,x64 机器
+            // 装上报 os error 216):编译标记有效但映像架构不同的产物不当候选。
             if !arch_matches(&p) {
                 continue;
             }
@@ -559,7 +606,7 @@ pub fn download_update(url: &str, proxy: Option<&str>) -> Result<Candidate, Stri
             "线上版本(编译时间 {ts})不比当前版本({cur_ts})新"
         ));
     }
-    // 架构校验:GitHub 资产挑选按文件名,无后缀规范包可能被交叉架构 job
+    // 架构校验:GitHub 资产挑选按文件名,历史无后缀包可能被交叉架构 job
     // 覆盖(实际发生过:windows-arm64 覆盖 windows-amd64,x64 机器装上后
     // spawn 报 os error 216)。下载后按映像头复核,不匹配拒收并删临时文件。
     if !arch_matches(&tmp) {
@@ -630,8 +677,9 @@ fn rename_download(from: &Path, to: &Path) -> Result<(), String> {
 
 /// 当前平台对应的 GitHub Release 资产名平台标识(不含架构):
 /// 资产命名约定见 release.yml——`<bin>-<mm>.<ts>[-platform].<扩展名>`(mm 读 Cargo.toml)。
-/// Windows 的**规范更新包**(内置自更新器扫描名)没有平台后缀,由
-/// `asset_matches_platform` 的 `stem.is_empty()` 分支单独放行。
+/// Windows 历史发布曾用无后缀规范包(本机本地更新包仍是该格式,由
+/// `asset_matches_platform` 的 `stem.is_empty()` 分支放行);0.0.20261214124239
+/// 起发布资产统一带平台后缀。
 fn platform_asset_tag() -> &'static str {
     match std::env::consts::OS {
         "windows" => "-windows",
@@ -686,8 +734,9 @@ fn github_api_url(page_url: &str) -> String {
 
 /// 从 release 资产名里解析平台后缀是否与当前平台匹配:
 /// `<bin>-<mm>.<ts>[-platform].<ext>`(mm = major.minor,读 Cargo.toml)→
-/// 版本号取**前导数字**,剩下的是平台后缀 + 扩展名。Windows 规范包无后缀;
-/// 其余带 `-macos-arm64` / `-linux-amd64` 等。
+/// 版本号取**前导数字**,剩下的是平台后缀 + 扩展名。带本平台后缀
+/// (`-windows-amd64` / `-macos-arm64` 等)放行;无后缀也放行——历史发布与
+/// 本机本地更新包都是该格式。
 fn asset_matches_platform(name: &str) -> bool {
     let lower = name.to_lowercase();
     let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
@@ -789,7 +838,7 @@ fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
         if !lower.starts_with(&prefix) || !lower.ends_with(ext) {
             return false;
         }
-        // 剥掉版本时间戳(前导数字)后,剩余 = 空(规范包)/ 平台后缀。
+        // 剥掉版本时间戳(前导数字)后,剩余 = 空(无后缀的历史发布/本地包)/ 平台后缀。
         let body = &lower[prefix.len()..lower.len() - ext.len()];
         let digits = body.bytes().take_while(|b| b.is_ascii_digit()).count();
         let stem = &body[digits..];
@@ -801,9 +850,8 @@ fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
 ///
 /// 规则:名字匹配当前平台(`<bin>-<mm>.<数字>[平台后缀].<扩展名>`)且编译时间
 /// 比当前新;多个匹配取时间最新的,**同时间戳优先带本机架构后缀的变体**(如
-/// `-windows-amd64`),无后缀规范包只作兜底——规范包名在 CI 里被多个 Windows
-/// job 共用,曾因 merge-multiple 同名互相覆盖装错架构(下载后的映像头校验
-/// 是第二层防线)。
+/// `-windows-amd64`),无后缀包只作兜底(历史发布/本地包格式;早期 CI 曾因
+/// 同名规范包互相覆盖装错架构,下载后的映像头校验是第二道防线)。
 fn pick_asset<'a>(
     cur_ts: u64,
     assets: &[(&'a str, &'a str)],
@@ -1375,9 +1423,30 @@ mod tests {
         assert!(!is_versioned_exe_name("linx-agent.exe.old.123"));
         // 时间戳段不足 8 位不认(避免把随机名当版本包)。
         assert!(!is_versioned_exe_name("linx-agent-1.2.1234567.exe"));
-        // 平台后缀变体不是规范更新包名(那是发布资产,不落本机启动目录)。
+        // 平台后缀变体:GitHub 发行包统一带平台后缀后,手工下载的发行包
+        // 也按带版本号产物识别(异平台安装包仍不认)。
+        assert!(is_versioned_exe_name(&format!(
+            "linx-agent-{mm}20261213120000-windows-amd64.exe"
+        )));
+        assert!(is_versioned_exe_name(&format!(
+            "linx-agent-{mm}20261213120000-windows-arm64.exe"
+        )));
+        if !cfg!(windows) {
+            // 无扩展名的平台后缀变体(Unix 发行/常驻格式;Windows 上无 .exe 不认)。
+            assert!(is_versioned_exe_name(&format!(
+                "linx-agent-{mm}20261213120000-macos-arm64"
+            )));
+            assert!(is_versioned_exe_name(&format!(
+                "linx-agent-{mm}20261213120000-linux-amd64"
+            )));
+        }
         assert!(!is_versioned_exe_name(&format!(
-            "linx-agent-{mm}20261204133025-macos-arm64.dmg"
+            "linx-agent-{mm}20261213120000-macos-arm64.dmg"
+        )));
+        // NSIS 安装包:带 -setup 名不算带版本号产物(安装包无编译标记,
+        // 不进自更新链)。
+        assert!(!is_versioned_exe_name(&format!(
+            "linx-agent-{mm}20261213120000-windows-amd64-setup.exe"
         )));
         assert!(is_versioned_exe_file(&PathBuf::from(format!("C:/x/{cur}"))));
         assert!(!is_versioned_exe_file(Path::new("C:/x/linx-agent.exe")));
@@ -1412,9 +1481,13 @@ mod tests {
         assert!(!is_update_candidate_name("agent.exe"));
         assert!(!is_update_candidate_name("agent-0.0.20261204133025.exe"));
         assert!(!is_update_candidate_name("notepad.exe"));
-        // macOS/Linux 产物无扩展名:常驻包/入口都算候选,安装包不算。
+        // macOS/Linux 产物无扩展名:常驻包/入口都算候选,安装包不算;
+        // Windows 发行包(带 -windows-amd64 后缀)也算候选。
         assert!(is_update_candidate_name(&format!("linx-agent-{mm}20261204133025")));
         assert!(is_update_candidate_name("linx-agent"));
+        assert!(is_update_candidate_name(&format!(
+            "linx-agent-{mm}20261204133025-windows-amd64.exe"
+        )));
         assert!(!is_update_candidate_name(&format!(
             "linx-agent-{mm}20261204133025-macos-arm64.dmg"
         )));
@@ -1424,6 +1497,11 @@ mod tests {
         assert!(!is_update_candidate_name(&format!(
             "linx-agent-{mm}20261204133025-linux-amd64.AppImage"
         )));
+        // NSIS 安装包不算更新候选(自更新走免安装包,安装包无编译标记)。
+        assert!(!is_update_candidate_name(&format!(
+            "linx-agent-{mm}20261204133025-windows-amd64-setup.exe"
+        )));
+        assert!(!is_update_candidate_name("linx-agent_0.0.1_x64-setup.exe"));
     }
 
     /// 旧名产物识别:旧入口/旧更新包/墓碑都归入改名遗留,启动时清理。
@@ -1529,9 +1607,9 @@ mod tests {
         );
     }
 
-    /// 平台资产匹配:本平台规范包与带平台后缀的包都认,其他平台/其他
-    /// 扩展名/旧 bin 名不认(测试跑在本机平台,逐一对照平台常量断言;
-    /// 版本时间戳用占位数字, major.minor 从 version_prefix() 推导,不写死)。
+    /// 平台资产匹配:本平台带后缀包与无后缀包(历史发布/本地包格式)都认,
+    /// 其他平台/其他扩展名/旧 bin 名不认(测试跑在本机平台,逐一对照平台常量
+    /// 断言;版本时间戳用占位数字, major.minor 从 version_prefix() 推导,不写死)。
     #[test]
     fn platform_asset_matching() {
         let ok = |name: &str| asset_matches_platform(name);
@@ -1539,7 +1617,7 @@ mod tests {
         let arch = arch_asset_tag();
         let other_arch = if arch == "amd64" { "arm64" } else { "amd64" };
         if cfg!(windows) {
-            // 规范更新包(无平台后缀)+ 本机架构包。
+            // 无后缀包(历史发布/本地包格式)+ 本机架构包。
             assert!(ok(&pkg(".exe")));
             assert!(ok(&pkg(&format!("-windows-{arch}.exe"))));
             // 其他架构/其他平台/旧名。
@@ -1662,7 +1740,7 @@ mod tests {
             "macos" => ".dmg",
             _ => ".appimage",
         };
-        // 复现实际事故:无后缀规范包(实为交叉架构产物)与显式架构变体同 ts。
+        // 复现实际事故:无后缀包(实为交叉架构产物)与显式架构变体同 ts。
         let assets: Vec<(String, &str)> = vec![
             (
                 format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"),
@@ -1674,10 +1752,10 @@ mod tests {
         assert_eq!(pick.1, format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"));
         assert_eq!(pick.2, (new, true));
 
-        // 只有规范包时也挑它(兜底)。
+        // 只有无后缀包时也挑它(兜底)。
         let only_plain: Vec<(String, &str)> =
             vec![(format!("linx-agent-{mm}{new}{ext}"), "https://x/plain")];
-        let pick2 = pick_asset(cur, &refs(&only_plain)).expect("规范包兜底也应挑中");
+        let pick2 = pick_asset(cur, &refs(&only_plain)).expect("无后缀包兜底也应挑中");
         assert_eq!(pick2.2, (new, false));
 
         // 异构架构变体(-<plat>-<other-arch>)不挑。
@@ -1692,7 +1770,7 @@ mod tests {
         let old: Vec<(String, &str)> = vec![(format!("linx-agent-{mm}{cur}{ext}"), "https://x/old")];
         assert!(pick_asset(cur, &refs(&old)).is_none());
 
-        // 更新时间戳的规范包 beats 旧时间戳的显式变体(时间优先)。
+        // 更新时间戳的无后缀包 beats 旧时间戳的显式变体(时间优先)。
         let newer_plain: Vec<(String, &str)> = vec![
             (format!("linx-agent-{mm}{new}{ext}"), "https://x/plain"),
             (
@@ -1705,7 +1783,8 @@ mod tests {
     }
 
     /// 平台资产存在性(「已是最新」与「发布不完整」的区分依据):
-    /// 规范包/带平台后缀的变体都算;别的平台、安装包、别的 bin 名不算。
+    /// 无后缀包(历史发布/本地包格式)/带平台后缀的变体都算;别的平台、
+    /// 安装包、别的 bin 名不算。
     #[test]
     fn platform_asset_presence() {
         let mm = version_prefix();
@@ -1716,7 +1795,7 @@ mod tests {
             _ => ".appimage",
         };
         let ok = |n: &str| has_platform_asset(&[(n, "https://x")]);
-        // 无后缀规范包与显式平台变体都算本平台资产。
+        // 无后缀包与显式平台变体都算本平台资产。
         assert!(ok(&format!("linx-agent-{mm}20261213120000{ext}")));
         assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-amd64{ext}")));
         assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-arm64{ext}")));
