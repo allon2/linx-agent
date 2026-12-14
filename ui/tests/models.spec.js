@@ -1,7 +1,8 @@
 // 模型选择器（buildModelsPicker）功能测试。
 //
 // 覆盖：手动添加模型、关键词过滤、全选仅作用于过滤后可见行、
-// 「有效」与「选中」双列同源（meta.valid）、删除所有模型、批量测试红/绿行。
+// 「有效」与「选中」双列同源（meta.valid）、删除所有模型、批量测试红/绿行、
+// 「有效」过滤复选框（勾上只显示有效模型）。
 import { test, expect } from '@playwright/test';
 import { loadPage, setMock, INDEX_URL } from './helpers.js';
 
@@ -134,10 +135,11 @@ test('批量测试：mock ok 则行绿 + 有效勾上；mock fail 则行红 + �
     },
     save_upstream: async () => undefined,
     save_config: async () => undefined,
-    // test_models 返回数组，对应 upstream.models 逐个结果。
+    // test_models 返回数组，对应 upstream.models 逐个结果(带 model 字段,
+    // 与后端 server::test_models 契约一致——前端按 r.model 归位)。
     test_models: async (args) => {
       const models = (args && args.upstream && args.upstream.models) || [];
-      return models.map((m) => ({ ok: m === 'ok-m', error: m === 'bad-m' ? '401 Unauthorized' : undefined }));
+      return models.map((m) => ({ model: m, ok: m === 'ok-m', error: m === 'bad-m' ? '401 Unauthorized' : undefined }));
     },
   });
   await page.locator('.upstream-row .name-text').first().click();
@@ -189,7 +191,7 @@ test('批量测试全失败：必须 alert 弹窗带错误详情(状态栏被弹
     save_config: async () => undefined,
     test_models: async (args) => {
       const models = (args && args.upstream && args.upstream.models) || [];
-      return models.map((m) => ({ ok: false, status: 401, error: '401 Unauthorized: invalid api key' }));
+      return models.map((m) => ({ model: m, ok: false, status: 401, error: '401 Unauthorized: invalid api key' }));
     },
   });
   page.on('dialog', async (d) => {
@@ -208,6 +210,68 @@ test('批量测试全失败：必须 alert 弹窗带错误详情(状态栏被弹
   expect(dialogMessages.length).toBeGreaterThanOrEqual(1);
   expect(dialogMessages[0]).toContain('0/2 个有效');
   expect(dialogMessages[0]).toContain('401 Unauthorized');
+});
+
+test('「有效」过滤复选框：勾上只显示有效模型，批量测试判死的行即时隐藏', async ({ page }) => {
+  // 批量测试把 bad-m 判死 → 勾「有效」过滤 → bad-m 消失、ok-m 保留;
+  // 取消勾选 → bad-m 回来(配置不动)。表格里手改「有效」列也即时显隐。
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [{ name: 'UpA', enabled: true, protocol: 'openai', base_url: 'http://x', api_key: '', models: ['ok-m', 'bad-m'], model_meta: {} }],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null },
+    },
+    save_upstream: async () => undefined,
+    save_config: async () => undefined,
+    test_models: async (args) => {
+      const models = (args && args.upstream && args.upstream.models) || [];
+      return models.map((m) => ({ model: m, ok: m === 'ok-m', error: m === 'bad-m' ? '401 Unauthorized' : undefined }));
+    },
+  });
+  page.on('dialog', (d) => d.accept());
+  await page.locator('.upstream-row .name-text').first().click();
+  const modal = page.locator('.modal.upstream-modal');
+  await expect(modal).toBeVisible();
+  const rows = modal.locator('.model-table tbody tr.model-row');
+  await expect(rows).toHaveCount(2);
+
+  // 批量测试:ok-m 有效、bad-m 判死。
+  await modal.locator('.model-toolbar button:has-text("批量测试")').click();
+  await page.waitForFunction(() => document.getElementById('statusText').textContent.includes('批量测试完成'));
+
+  // 勾「有效」过滤复选框 → 只有 ok-m 可见。
+  const validFilter = modal.locator('.model-toolbar .valid-filter input');
+  await validFilter.check();
+  await expect(rows).toHaveCount(2); // DOM 行不删,只是隐藏
+  const visibleNames = async () => {
+    const out = [];
+    for (const r of await rows.all()) {
+      if ((await r.evaluate((el) => el.style.display)) !== 'none') {
+        out.push(await r.locator('td:first-child input').inputValue());
+      }
+    }
+    return out;
+  };
+  expect(await visibleNames()).toEqual(['ok-m']);
+
+  // 取消勾选 → bad-m 回来。
+  await validFilter.uncheck();
+  expect((await visibleNames()).sort()).toEqual(['bad-m', 'ok-m']);
+
+  // 过滤开着时手改「有效」列:取消 ok-m 的有效 → 该行也隐藏。
+  await validFilter.check();
+  const all = await rows.all();
+  const names = await rows.locator('td:first-child input').evaluateAll(
+    (els) => els.map((e) => e.value)
+  );
+  const okRow = all[names.indexOf('ok-m')];
+  await okRow.locator('td').nth(3).locator('input').uncheck();
+  expect(await visibleNames()).toEqual([]);
 });
 
 test('供应商表单布局：名称独占首行，协议在密钥之后（名称→地址→密钥→协议）', async ({ page }) => {

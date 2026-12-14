@@ -2219,8 +2219,10 @@ pub async fn fetch_upstream_models(
 /// - Gemini: `POST /v1beta/models/{model}:generateContent`,`{contents:[{parts:[{text:"hi"}]}]}`。
 ///
 /// 返回每个模型的 `{model, ok, status, error}`;错误信息截断到 200 字符。
-/// `timeout_secs` 为单模型请求超时(建议 20~30);并发逐个发(模型多时总时长
-/// = N × 超时上限,但上游一般秒回;避免并发轰炸上游)。
+/// `timeout_secs` 为单模型请求超时(建议 20~30)。**有界并发**(一次 8 个):
+/// 串行的话 N 个模型总时长 = N × 超时上限(模型多 + 上游慢时"测试中…"
+/// 卡几分钟),并发 8 后 ≈ N/8 × 上限;探测请求只有 1 token,8 并发对上游
+/// 毫无压力。
 pub async fn test_models(
     protocol: Protocol,
     base_url: &str,
@@ -2242,8 +2244,8 @@ pub async fn test_models(
                 .collect();
         }
     };
-    let mut out = Vec::new();
-    for model in &models {
+    // 单模型的探测请求(url/body/鉴权头按协议拼装)。
+    let probe = |model: &str| {
         let (url, body, auth_kind) = match protocol {
             Protocol::Anthropic => (
                 format!("{base}/v1/messages"),
@@ -2285,28 +2287,53 @@ pub async fn test_models(
                 req = req.header("x-goog-api-key", api_key);
             }
         }
-        let result = match req.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                let ok = (200..300).contains(&status);
-                let error = if ok {
-                    None
-                } else {
-                    Some(truncate_text(&text, 200))
-                };
-                json!({"model": model, "ok": ok, "status": status, "error": error})
-            }
-            Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
-        };
-        out.push(result);
+        req
+    };
+    // 有界并发:逐个 spawn,同时在飞的最多 CONCURRENCY 个。
+    const CONCURRENCY: usize = 8;
+    let mut tasks = Vec::new();
+    for model in &models {
+        let model = model.clone();
+        let req = probe(&model);
+        tasks.push(tokio::spawn(async move {
+            let result = match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let ok = (200..300).contains(&status);
+                    let error = if ok {
+                        None
+                    } else {
+                        Some(truncate_text(&text, 200))
+                    };
+                    json!({"model": model, "ok": ok, "status": status, "error": error})
+                }
+                Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
+            };
+            (model, result)
+        }));
+        if tasks.len() >= CONCURRENCY {
+            // 任一在飞任务落地即可腾位(顺序无所谓,结果按 model 归位)。
+            let _ = tasks.remove(0).await;
+        }
     }
-    out
+    let mut by_model = std::collections::HashMap::new();
+    for t in tasks {
+        if let Ok((m, r)) = t.await {
+            by_model.insert(m, r);
+        }
+    }
+    models
+        .iter()
+        .filter_map(|m| by_model.remove(m))
+        .collect()
 }
 
 /// 批量测试模型是否支持图片解析。
 ///
 /// 对每个模型发一个带 base64 图片的最小多模态请求,返回 `[{model, ok, status, error}]`。
+/// **有界并发**(一次 8 个),与 `test_models` 一致——图片请求体更大(base64
+/// 图),串行时更慢。
 pub async fn test_models_image(
     protocol: Protocol,
     base_url: &str,
@@ -2330,9 +2357,8 @@ pub async fn test_models_image(
                 .collect();
         }
     };
-    let mut out = Vec::new();
-    for model in &models {
-        // 构建带图片的 content 数组。
+    // 单模型探测请求的 content 数组(带图片)。
+    let content_for = |model: &str| {
         let content: Vec<Value> = match protocol {
             Protocol::Anthropic => vec![
                 json!({"type": "text", "text": "What is in this image?"}),
@@ -2381,23 +2407,45 @@ pub async fn test_models_image(
                 req = req.header("x-goog-api-key", api_key);
             }
         }
-        let result = match req.send().await {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                let text = resp.text().await.unwrap_or_default();
-                let ok = (200..300).contains(&status);
-                let error = if ok {
-                    None
-                } else {
-                    Some(truncate_text(&text, 200))
-                };
-                json!({"model": model, "ok": ok, "status": status, "error": error})
-            }
-            Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
-        };
-        out.push(result);
+        req
+    };
+    // 有界并发(与 test_models 同款):一次最多 8 个在飞。
+    const CONCURRENCY: usize = 8;
+    let mut tasks = Vec::new();
+    for model in &models {
+        let model = model.clone();
+        let req = content_for(&model);
+        tasks.push(tokio::spawn(async move {
+            let result = match req.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let ok = (200..300).contains(&status);
+                    let error = if ok {
+                        None
+                    } else {
+                        Some(truncate_text(&text, 200))
+                    };
+                    json!({"model": model, "ok": ok, "status": status, "error": error})
+                }
+                Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
+            };
+            (model, result)
+        }));
+        if tasks.len() >= CONCURRENCY {
+            let _ = tasks.remove(0).await;
+        }
     }
-    out
+    let mut by_model = std::collections::HashMap::new();
+    for t in tasks {
+        if let Ok((m, r)) = t.await {
+            by_model.insert(m, r);
+        }
+    }
+    models
+        .iter()
+        .filter_map(|m| by_model.remove(m))
+        .collect()
 }
 fn normalize_base_url(base_url: &str) -> String {
     let mut base = base_url.trim().to_string();

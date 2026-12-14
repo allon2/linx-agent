@@ -666,6 +666,23 @@ body {
   border-color: var(--accent);
 }
 
+/* 模型表格工具行的「有效」过滤复选框 */
+.valid-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.valid-filter input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin: 0;
+}
+
 .cell-center {
   text-align: center;
 }

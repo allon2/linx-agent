@@ -848,6 +848,23 @@ function buildModelsPicker(u) {
   const tbody = el("tbody");
   const rows = [];
   let filterText = "";
+  let validOnly = false; // 「有效」复选框:勾上只显示有效模型(配合批量测试结果)
+
+  // 统一过滤:关键字(模型名/别名) + 「有效」复选框。
+  // renderRows / 过滤输入 / 全选 / 批量测试后共用,避免三处各写一份漏改。
+  const rowVisible = (m, meta) => {
+    const kwHit =
+      !filterText ||
+      m.toLowerCase().includes(filterText) ||
+      (meta.alias || "").toLowerCase().includes(filterText);
+    const validHit = !validOnly || meta.valid !== false;
+    return kwHit && validHit;
+  };
+  const applyFilter = () => {
+    rows.forEach(({ tr, m, meta }) => {
+      tr.style.display = rowVisible(m, meta) ? "" : "none";
+    });
+  };
 
   const renderRows = () => {
     tbody.innerHTML = "";
@@ -933,6 +950,8 @@ function buildModelsPicker(u) {
         meta.valid = validCb.checked;
         selCb.checked = validCb.checked;
         tr.classList.toggle("model-invalid", !validCb.checked);
+        // 「有效」过滤开着时,取消有效即隐藏该行。
+        applyFilter();
       });
       validTd.append(validCb);
       tr.append(validTd);
@@ -1007,6 +1026,8 @@ function buildModelsPicker(u) {
         meta.valid = selCb.checked;
         validCb.checked = selCb.checked;
         tr.classList.toggle("model-invalid", !selCb.checked);
+        // 「有效」过滤开着时,取消选中即隐藏该行(与「有效」列同源)。
+        applyFilter();
       });
       selTd.append(selCb);
       tr.append(selTd);
@@ -1022,8 +1043,7 @@ function buildModelsPicker(u) {
       tr.append(opTd);
       if (meta.valid === false) tr.classList.add("model-invalid");
       // 过滤。
-      const hit = !filterText || m.toLowerCase().includes(filterText) || (meta.alias || "").toLowerCase().includes(filterText);
-      tr.style.display = hit ? "" : "none";
+      tr.style.display = rowVisible(m, meta) ? "" : "none";
       tbody.append(tr);
       rows.push({ tr, m, meta, validCb, selCb, imgCb });
     });
@@ -1032,32 +1052,35 @@ function buildModelsPicker(u) {
   renderRows();
   table.append(tbody);
 
-  // 过滤输入 + 全选。
+  // 过滤输入 + 「有效」过滤 + 全选。
   const toolRow = el("div", "model-toolbar");
   const filter = el("input", "model-filter inline");
   filter.placeholder = t("models_filter_placeholder");
   filter.addEventListener("input", () => {
     filterText = filter.value.trim().toLowerCase();
-    rows.forEach(({ tr, m, meta }) => {
-      const hit =
-        !filterText ||
-        m.toLowerCase().includes(filterText) ||
-        (meta.alias || "").toLowerCase().includes(filterText);
-      tr.style.display = hit ? "" : "none";
-    });
+    applyFilter();
   });
+  // 「有效」复选框:勾上只显示有效模型(批量测试判死的行隐藏,配置不动)。
+  const validFilterLabel = el("label", "valid-filter");
+  const validFilterCb = el("input");
+  validFilterCb.type = "checkbox";
+  validFilterLabel.title = t("models_valid_filter_hint");
+  validFilterCb.addEventListener("change", () => {
+    validOnly = validFilterCb.checked;
+    applyFilter();
+  });
+  validFilterLabel.append(validFilterCb, el("span", null, t("label_model_valid")));
   const selectAll = el("button", "btn small ghost", t("models_select_all"));
   selectAll.addEventListener("click", () => {
     rows.forEach(({ validCb, m, meta }) => {
-      const hit = !filterText || m.toLowerCase().includes(filterText) || (meta.alias || "").toLowerCase().includes(filterText);
-      if (!hit) return;
+      if (!rowVisible(m, meta)) return;
       meta.valid = true;
       validCb.checked = true;
       validCb.closest("tr").classList.remove("model-invalid");
     });
     renderRows();
   });
-  toolRow.append(filter, selectAll);
+  toolRow.append(filter, validFilterLabel, selectAll);
   // 批量测试:逐个向上游发最小对话请求测试有效性，并同时测试是否支持图片。
   // 有效=绿、无效=红，写回「有效」列；图片支持=绿、不支持=红，写回「图片」列。
   const testBtn = el("button", "btn small ghost", t("btn_test_models"));
@@ -1076,46 +1099,52 @@ function buildModelsPicker(u) {
     const visible = rows.filter(
       ({ tr }) => tr.style.display !== "none"
     );
+    // 一次 invoke 传全部可见模型(后端有界并发 8 个在飞),不再前端逐个
+    // 串行等待——模型多 + 上游慢时"测试中…"要卡 N × 超时上限。
+    const ids = visible.map(({ m }) => (typeof m === "string" ? m : m.id));
+    let byId = {};
+    try {
+      const res = await invoke("test_models", {
+        upstream: { ...u, models: ids },
+      });
+      for (const r of res || []) byId[r.model] = r;
+    } catch (e) {
+      // 整批失败(如地址错):所有模型标无效,title 带原因。
+      ids.forEach((id) => (byId[id] = { ok: false, error: String(e) }));
+    }
+    let imgById = {};
+    try {
+      const res = await invoke("test_models_image", {
+        upstream: { ...u, models: ids },
+      });
+      for (const r of res || []) imgById[r.model] = r;
+    } catch (e) {
+      ids.forEach((id) => (imgById[id] = { ok: false }));
+    }
     let okCount = 0;
     let imgOkCount = 0;
     for (const { tr, m, meta, validCb, imgCb } of visible) {
+      const mid = typeof m === "string" ? m : m.id;
       // 1) 普通有效性测试。
-      try {
-        const res = await invoke("test_models", {
-          upstream: { ...u, models: [m] },
-        });
-        const r = (res && res[0]) || {};
-        const ok = !!r.ok;
-        meta.valid = ok;
-        validCb.checked = ok;
-        tr.classList.toggle("model-test-ok", ok);
-        tr.classList.toggle("model-test-fail", !ok);
-        if (ok) okCount++;
-        else tr.title = r.error || `HTTP ${r.status ?? ""}`;
-      } catch (e) {
-        meta.valid = false;
-        validCb.checked = false;
-        tr.classList.add("model-test-fail");
-        tr.title = String(e);
-      }
+      const r = byId[mid] || {};
+      const ok = !!r.ok;
+      meta.valid = ok;
+      validCb.checked = ok;
+      tr.classList.toggle("model-test-ok", ok);
+      tr.classList.toggle("model-test-fail", !ok);
+      if (ok) okCount++;
+      else tr.title = r.error || `HTTP ${r.status ?? ""}`;
       // 2) 图片解析测试。
-      try {
-        const res = await invoke("test_models_image", {
-          upstream: { ...u, models: [m] },
-        });
-        const r = (res && res[0]) || {};
-        const ok = !!r.ok;
-        meta.image = ok;
-        if (imgCb) imgCb.checked = ok;
-        tr.classList.toggle("model-test-image-ok", ok);
-        tr.classList.toggle("model-test-image-fail", !ok);
-        if (ok) imgOkCount++;
-      } catch (e) {
-        meta.image = false;
-        if (imgCb) imgCb.checked = false;
-        tr.classList.add("model-test-image-fail");
-      }
+      const ir = imgById[mid] || {};
+      const iok = !!ir.ok;
+      meta.image = iok;
+      if (imgCb) imgCb.checked = iok;
+      tr.classList.toggle("model-test-image-ok", iok);
+      tr.classList.toggle("model-test-image-fail", !iok);
+      if (iok) imgOkCount++;
     }
+    // 「有效」过滤开着时,新判死的行立即隐藏(配置不动,取消勾选即回来)。
+    applyFilter();
     testBtn.disabled = false;
     testBtn.textContent = oldText;
     testing = false;
@@ -1243,22 +1272,27 @@ async function fetchAndPickModels(u, btn, onApplied) {
 
   // 拉取成功后自动对每个模型执行有效性测试(最小对话请求),结果写回 meta.valid。
   // 失败的模型不影响后续选择,仅在模型选择对话框里通过行标记体现。
+  // 一次 invoke 传整批模型(后端有界并发 8 个在飞),不再前端逐个串行等待
+  // ——N 个模型 × 上游慢时"测试中…"要卡 N × 超时上限,表现为"没反应"。
   const testedMeta = {}; // modelId -> ok
   const testBtnText = btn.textContent;
   btn.textContent = t("testing_models");
   btn.disabled = true;
   try {
-    for (const m of models) {
-      const mid = typeof m === "string" ? m : m.id;
-      try {
-        const res = await invoke("test_models", {
-          upstream: { ...u, models: [mid] },
-        });
-        const r = (res && res[0]) || {};
-        testedMeta[mid] = !!r.ok;
-      } catch (e) {
-        testedMeta[mid] = false;
+    const ids = models.map((m) => (typeof m === "string" ? m : m.id));
+    try {
+      const res = await invoke("test_models", {
+        upstream: { ...u, models: ids },
+      });
+      for (const r of res || []) testedMeta[r.model] = !!r.ok;
+      // 后端按入参顺序返回,但防御一下:没拿到结果的模型标未测(false 会
+      // 让行变红,未测比误标好;理论上不会走到)。
+      for (const id of ids) {
+        if (!(id in testedMeta)) testedMeta[id] = false;
       }
+    } catch (e) {
+      // 整批失败(如地址错):全部标无效。
+      ids.forEach((id) => (testedMeta[id] = false));
     }
   } finally {
     btn.disabled = false;
