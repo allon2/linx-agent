@@ -1,7 +1,7 @@
 // 更新页「更新包来源」卡片:字段在更新页(不在设置页)、保存落盘、
 // placeholder 正确(回归:下载 URL 的占位键缺失曾显示原始键名)。
 import { test, expect } from '@playwright/test';
-import { loadPage } from './helpers.js';
+import { loadPage, setMock } from './helpers.js';
 
 async function setupUpdate(page, extra = {}) {
   await loadPage(page, {
@@ -70,4 +70,68 @@ test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(�
   expect(urlPh).not.toMatch(/^update_/);
   expect(dirPh).not.toMatch(/^update_/);
   expect(proxyPh).not.toMatch(/^update_/);
+});
+
+// 回归:表单改动未保存时,「检查更新」「更新并重启」必须按**页面当前值**跑,
+// 不能回落配置里上次保存的旧值——用户填过代理后删掉没保存,点检查更新仍走
+// 旧代理(表现为 403 rate limit:旧代理的出口 IP 被限流),删了就该直连。
+test('检查更新/更新并重启带表单当前值:清空代理=传空串(直连),未保存的新值也生效', async ({ page }) => {
+  // mock 函数在页面里 eval,不能引用 Node 侧闭包,记录走 window(与 __SAVED_CFG__ 同式)。
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null, check_interval_hours: 24, proxy: 'http://127.0.0.1:7890' },
+    },
+    save_config: async (args) => {
+      window.__SAVED_CFG__ = args.config;
+    },
+    check_update: async (args) => {
+      window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
+      window.__UPD_CALLS__.push({ cmd: 'check_update', ...args });
+      return { available: false };
+    },
+    apply_update: async (args) => {
+      window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
+      window.__UPD_CALLS__.push({ cmd: 'apply_update', ...args });
+      return null;
+    },
+  });
+  await page.locator('button[data-tab="update"]').click();
+  // 回显配置里的旧代理。
+  await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
+  // 删掉代理(不保存)+ 改 URL(不保存)→ 点「检查更新」。
+  await page.locator('#updateProxyInput').fill('');
+  await page.locator('#updateUrlInput').fill('https://mirror.example.com/rel');
+  await page.locator('#checkUpdateBtn').click();
+  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  // 删除的代理必须显式传空串(直连),不能传 undefined(后端会回落配置旧值)。
+  let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
+  expect(calls[0]).toEqual({ cmd: 'check_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '' });
+  // 「更新并重启」:无更新时不弹确认、不调 apply_update。
+  await page.locator('#updateRestartBtn').click();
+  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
+  expect(calls.filter((c) => c.cmd === 'apply_update')).toHaveLength(0);
+  // 有新版本:setMock 整表替换,两个 handler 都要带上。
+  await setMock(page, {
+    check_update: async () => ({ available: true, version: '0.0.20991231000000', source: 'test' }),
+    apply_update: async (args) => {
+      window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
+      window.__UPD_CALLS__.push({ cmd: 'apply_update', ...args });
+      return null;
+    },
+  });
+  page.once('dialog', (d) => d.accept());
+  await page.locator('#updateRestartBtn').click();
+  await page.waitForFunction(() => (window.__UPD_CALLS__ || []).some((c) => c.cmd === 'apply_update'));
+  calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
+  const apply = calls.filter((c) => c.cmd === 'apply_update');
+  expect(apply).toHaveLength(1);
+  expect(apply[0]).toEqual({ cmd: 'apply_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '' });
 });

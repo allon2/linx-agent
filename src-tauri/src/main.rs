@@ -1134,13 +1134,23 @@ fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
 /// 扫描本地目录(exe 目录 + 启动来源目录 + 配置的 local_dir)与配置的
 /// 下载 URL,取编译时间新的;没有更新 available=false。
 ///
+/// `proxy`/`url`/`local_dir` 覆盖:GUI「更新」页表单改动未保存时,点
+/// 「检查更新」应按**页面当前值**跑(清空 = 直连),不能回落到配置里
+/// 上次保存的旧值(表现为"删了代理没保存,检查更新还是走旧代理")。
+/// 未传(None)时回落配置——托盘菜单没有表单,维持读配置。
+///
 /// async + spawn_blocking:检查里有网络请求(GitHub API,30s 超时)与
 /// 多目录扫描,同步跑在主线程会把 WebView 卡成「未响应」。
 #[tauri::command]
-async fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let url = update_url(&state);
-    let local_dir = update_local_dir(&state);
-    let proxy = update_proxy(&state);
+async fn check_update(
+    state: tauri::State<'_, AppState>,
+    proxy: Option<String>,
+    url: Option<String>,
+    local_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
+    let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
+    let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
         match updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref()) {
@@ -1162,13 +1172,22 @@ async fn check_update(state: tauri::State<'_, AppState>) -> Result<serde_json::V
 ///
 /// 重新检查一遍拿到候选(本地产物或下载),换文件后拉起新版本并退出。
 ///
+/// `proxy`/`url`/`local_dir` 覆盖语义与 `check_update` 相同:表单改动未保存
+/// 也要按页面当前值下载(清空 = 直连),未传回落配置。
+///
 /// async + spawn_blocking:候选检查含网络请求,下载超时 120s,
 /// 同步跑在主线程会把 WebView 卡成「未响应」。
 #[tauri::command]
-async fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
-    let url = update_url(&state);
-    let local_dir = update_local_dir(&state);
-    let proxy = update_proxy(&state);
+async fn apply_update(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    proxy: Option<String>,
+    url: Option<String>,
+    local_dir: Option<String>,
+) -> Result<(), String> {
+    let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
+    let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
+    let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     // AppHandle 可跨线程移动,拿去阻塞线程里用(apply 最后要退进程)。
     let res = tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
@@ -1193,8 +1212,11 @@ async fn apply_update(state: tauri::State<'_, AppState>, app: tauri::AppHandle) 
 /// 行显示;没有则 `downloaded: false`。只扫本地目录(exe 目录 + update 子目录 +
 /// 启动来源目录 + 历史记录目录 + 配置的 local_dir),不发任何网络请求。
 #[tauri::command]
-async fn check_downloaded(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let local_dir = update_local_dir(&state);
+async fn check_downloaded(
+    state: tauri::State<'_, AppState>,
+    local_dir: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
         match updater::find_local_update(&dirs) {
@@ -1216,9 +1238,15 @@ async fn check_downloaded(state: tauri::State<'_, AppState>) -> Result<serde_jso
 /// 与 `apply_update` 的区别:不做网络检查、不下载——只扫本地目录拿候选,
 /// 没有比当前新的包就报错。换文件/刷新入口/重启流程与 `apply_update` 相同。
 #[tauri::command]
-async fn apply_downloaded(app: tauri::AppHandle) -> Result<(), String> {
+async fn apply_downloaded(
+    app: tauri::AppHandle,
+    local_dir: Option<String>,
+) -> Result<(), String> {
+    // 与「已下载」行的 check_downloaded 同参:显示时的目录 = 应用时的目录,
+    // 否则会出现"行里显示已下载,点应用却说没有"。
+    let local_dir = resolve_update_override(local_dir, None, update_local_dir(&app.state::<AppState>()));
     let res = tauri::async_runtime::spawn_blocking(move || {
-        let dirs = updater::scan_dirs(None);
+        let dirs = updater::scan_dirs(local_dir.as_deref());
         let candidate =
             updater::find_local_update(&dirs).ok_or("本机没有已下载的新版本更新包")?;
         eprintln!(
@@ -1238,7 +1266,7 @@ async fn apply_downloaded(app: tauri::AppHandle) -> Result<(), String> {
 ///
 /// 留空时用内置默认(GitHub Releases 页面地址,更新器认这种地址:调 API 查
 /// 最新发布、按平台挑资产、按编译时间戳比对后再下载)。
-fn update_url(state: &tauri::State<'_, AppState>) -> Option<String> {
+fn update_url(state: &AppState) -> Option<String> {
     state
         .gateway
         .config
@@ -1263,7 +1291,7 @@ pub(crate) fn default_update_url() -> &'static str {
 }
 
 /// 更新设置:额外扫描目录(配置的 update.local_dir)。
-fn update_local_dir(state: &tauri::State<'_, AppState>) -> Option<String> {
+fn update_local_dir(state: &AppState) -> Option<String> {
     state
         .gateway
         .config
@@ -1275,7 +1303,7 @@ fn update_local_dir(state: &tauri::State<'_, AppState>) -> Option<String> {
 /// 更新设置:检查更新与下载走的出站代理(配置的 update.proxy)。
 ///
 /// 做 `${ENV}` 插值(如 `${HTTPS_PROXY}`)、trim 后为空视为未配置(直连)。
-fn update_proxy(state: &tauri::State<'_, AppState>) -> Option<String> {
+fn update_proxy(state: &AppState) -> Option<String> {
     let raw = state.gateway.config.lock().ok().and_then(|c| c.update.proxy.clone())?;
     let expanded = config::expand_env_str(raw.trim());
     let t = expanded.trim().to_string();
@@ -1283,6 +1311,26 @@ fn update_proxy(state: &tauri::State<'_, AppState>) -> Option<String> {
         None
     } else {
         Some(t)
+    }
+}
+
+/// GUI 表单覆盖值与配置值的合成:传了覆盖值(Some)就 trim 后采用;trim 后为空
+/// 用 `empty`(proxy/local_dir = None,直连/只扫 exe 目录;url = 内置默认地址,
+/// 与输入框 placeholder「留空」语义一致);未传(None,托盘路径)回落配置解析值。
+///
+/// 注意 `Some("")` 与 `None` 语义不同——前者是"用户把表单清空了",
+/// 后者是"调用方没带表单"。
+fn resolve_update_override(
+    ovr: Option<String>,
+    empty: Option<String>,
+    fallback: Option<String>,
+) -> Option<String> {
+    match ovr {
+        Some(v) => {
+            let t = v.trim().to_string();
+            if t.is_empty() { empty } else { Some(t) }
+        }
+        None => fallback,
     }
 }
 

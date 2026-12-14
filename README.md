@@ -27,6 +27,10 @@ A proxy gateway for large language models: connect to multiple upstream provider
 - **Cross-platform**: Windows / macOS / Linux (Rust + Tauri 2).
 - **Multilingual GUI**: Chinese / English switchable in the top bar (`ui/i18n.js`, extensible); on first run the default follows the **operating system language** (the choice persists in localStorage).
 
+Memory footprint while resident in the tray (measured in Task Manager, ~40 MB):
+
+![linx-agent in Task Manager: 39.4 MB memory](docs/memory-tray.png)
+
 ## Quick Start
 
 ```bash
@@ -330,6 +334,13 @@ The result is written back into the protocol dropdown, and can still be changed 
 ### Theme (skin)
 
 Switch in the **Settings panel**: **Follow system** (default) → Light → Dark. The choice is stored in localStorage; when following the system, theme changes apply in real time.
+
+### Background operation & memory footprint
+
+The gateway is a resident process; both background forms have a small footprint:
+
+- **GUI in tray** (default): clicking the window close button **destroys the WebView** (it is not minimized); the main process stays in the tray and keeps forwarding. Resident memory is about **40 MB** (measured 39.4 MB; it fluctuates slightly with the in-memory log buffer and concurrent requests; an open window additionally has the WebView renderer child process). Left-click the tray icon to recreate the window anytime.
+- **CLI serve mode**: minimal-memory mode — no in-memory log buffer, no admin endpoints (`/v1/gateway/*`); even lighter than the GUI tray form.
 
 ## Plugin protocol (JSON Lines over stdin/stdout)
 

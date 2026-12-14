@@ -296,12 +296,28 @@ async function copyBugInfo() {
   setStatus(ok ? t("bug_info_copied") : t("bug_info_copy_failed"), !ok);
 }
 
+// 「更新包来源」表单的当前值,随检查/应用更新发给后端。
+// 表单改动未保存时点「检查更新」/「更新并重启」必须按页面上的值跑
+// (清空代理 = 直连),不能回落配置里上次保存的旧值。
+// 空串显式传给后端(= 表单留空的语义),undefined 才是"没带表单"。
+function updateSourceOverrides() {
+  const val = (id) => {
+    const elx = document.getElementById(id);
+    return elx ? elx.value : undefined;
+  };
+  return {
+    url: val("updateUrlInput"),
+    localDir: val("updateLocalDirInput"),
+    proxy: val("updateProxyInput"),
+  };
+}
+
 // 检查更新:扫本机目录 + 配置的下载 URL,结果显示在更新页。
 async function checkUpdate() {
   const out = document.getElementById("updateCheckResult");
   out.textContent = t("update_checking");
   try {
-    const r = await invoke("check_update");
+    const r = await invoke("check_update", updateSourceOverrides());
     out.textContent = r.available
       ? t("update_found").replace("{v}", r.version).replace("{src}", r.source)
       : t("update_none");
@@ -320,7 +336,7 @@ async function refreshDownloadedRow() {
   const row = document.getElementById("downloadedRow");
   const verEl = document.getElementById("downloadedVersion");
   try {
-    const r = await invoke("check_downloaded");
+    const r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
     if (r && r.downloaded) {
       verEl.textContent = t("downloaded_ready").replace("{v}", r.version);
       verEl.title = r.path || "";
@@ -337,7 +353,7 @@ async function refreshDownloadedRow() {
 async function applyDownloaded() {
   let r;
   try {
-    r = await invoke("check_downloaded");
+    r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
   } catch (e) {
     setStatus(String(e), true);
     return;
@@ -348,7 +364,7 @@ async function applyDownloaded() {
   }
   if (!confirm(t("apply_downloaded_confirm").replace("{v}", r.version))) return;
   try {
-    await invoke("apply_downloaded");
+    await invoke("apply_downloaded", { localDir: updateSourceOverrides().localDir });
     // 成功时旧进程很快退出;若还在,提示失败。
     setTimeout(() => setStatus(t("restart_failed"), true), 8000);
   } catch (e) {
@@ -363,7 +379,7 @@ async function updateAndRestart() {
   out.textContent = t("update_checking");
   let r;
   try {
-    r = await invoke("check_update");
+    r = await invoke("check_update", updateSourceOverrides());
   } catch (e) {
     out.textContent = t("update_check_failed") + ": " + String(e);
     return;
@@ -376,7 +392,7 @@ async function updateAndRestart() {
   if (!confirm(t("update_confirm").replace("{v}", r.version))) return;
   out.textContent = t("update_applying");
   try {
-    await invoke("apply_update");
+    await invoke("apply_update", updateSourceOverrides());
     // 成功时旧进程很快退出;若还在,提示失败。
     setTimeout(() => setStatus(t("restart_failed"), true), 8000);
   } catch (e) {
