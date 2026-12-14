@@ -2289,13 +2289,19 @@ pub async fn test_models(
         }
         req
     };
-    // 有界并发:逐个 spawn,同时在飞的最多 CONCURRENCY 个。
+    // 有界并发:一次最多 CONCURRENCY 个在飞。用 JoinSet 等任意任务落地就补位
+    // (此前 `tasks.remove(0).await` 等的是队头最老的任务——队头挂满超时的
+    // 死模型会把其余 7 个空位全部卡住,并发塌缩成近似串行,"比串行还慢")。
     const CONCURRENCY: usize = 8;
-    let mut tasks = Vec::new();
-    for model in &models {
+    let mut set = tokio::task::JoinSet::new();
+    let mut pending = models.iter();
+    let mut by_model = std::collections::HashMap::new();
+    // 先铺满并发窗口。
+    for _ in 0..CONCURRENCY {
+        let Some(model) = pending.next() else { break };
         let model = model.clone();
         let req = probe(&model);
-        tasks.push(tokio::spawn(async move {
+        set.spawn(async move {
             let result = match req.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -2311,16 +2317,33 @@ pub async fn test_models(
                 Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
             };
             (model, result)
-        }));
-        if tasks.len() >= CONCURRENCY {
-            // 任一在飞任务落地即可腾位(顺序无所谓,结果按 model 归位)。
-            let _ = tasks.remove(0).await;
-        }
+        });
     }
-    let mut by_model = std::collections::HashMap::new();
-    for t in tasks {
-        if let Ok((m, r)) = t.await {
+    // 任一任务完成立即补下一个,全部完成收尾。
+    while let Some(res) = set.join_next().await {
+        if let Ok((m, r)) = res {
             by_model.insert(m, r);
+        }
+        if let Some(model) = pending.next() {
+            let model = model.clone();
+            let req = probe(&model);
+            set.spawn(async move {
+                let result = match req.send().await {
+                    Ok(resp) => {
+                        let status = resp.status().as_u16();
+                        let text = resp.text().await.unwrap_or_default();
+                        let ok = (200..300).contains(&status);
+                        let error = if ok {
+                            None
+                        } else {
+                            Some(truncate_text(&text, 200))
+                        };
+                        json!({"model": model, "ok": ok, "status": status, "error": error})
+                    }
+                    Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
+                };
+                (model, result)
+            });
         }
     }
     models
@@ -2409,13 +2432,11 @@ pub async fn test_models_image(
         }
         req
     };
-    // 有界并发(与 test_models 同款):一次最多 8 个在飞。
+    // 有界并发(与 test_models 同款,JoinSet 任意落地即补位):一次最多 8 个在飞。
     const CONCURRENCY: usize = 8;
-    let mut tasks = Vec::new();
-    for model in &models {
-        let model = model.clone();
+    let spawn_one = |set: &mut tokio::task::JoinSet<(String, Value)>, model: String| {
         let req = content_for(&model);
-        tasks.push(tokio::spawn(async move {
+        set.spawn(async move {
             let result = match req.send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
@@ -2431,15 +2452,21 @@ pub async fn test_models_image(
                 Err(e) => json!({"model": model, "ok": false, "status": null, "error": truncate_text(&e.to_string(), 200)}),
             };
             (model, result)
-        }));
-        if tasks.len() >= CONCURRENCY {
-            let _ = tasks.remove(0).await;
-        }
-    }
+        });
+    };
+    let mut set = tokio::task::JoinSet::new();
+    let mut pending = models.iter();
     let mut by_model = std::collections::HashMap::new();
-    for t in tasks {
-        if let Ok((m, r)) = t.await {
+    for _ in 0..CONCURRENCY {
+        let Some(model) = pending.next() else { break };
+        spawn_one(&mut set, model.clone());
+    }
+    while let Some(res) = set.join_next().await {
+        if let Ok((m, r)) = res {
             by_model.insert(m, r);
+        }
+        if let Some(model) = pending.next() {
+            spawn_one(&mut set, model.clone());
         }
     }
     models

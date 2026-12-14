@@ -1102,49 +1102,52 @@ function buildModelsPicker(u) {
     // 一次 invoke 传全部可见模型(后端有界并发 8 个在飞),不再前端逐个
     // 串行等待——模型多 + 上游慢时"测试中…"要卡 N × 超时上限。
     const ids = visible.map(({ m }) => (typeof m === "string" ? m : m.id));
-    let byId = {};
-    try {
-      const res = await invoke("test_models", {
-        upstream: { ...u, models: ids },
-      });
-      for (const r of res || []) byId[r.model] = r;
-    } catch (e) {
-      // 整批失败(如地址错):所有模型标无效,title 带原因。
-      ids.forEach((id) => (byId[id] = { ok: false, error: String(e) }));
-    }
-    let imgById = {};
-    try {
-      const res = await invoke("test_models_image", {
-        upstream: { ...u, models: ids },
-      });
-      for (const r of res || []) imgById[r.model] = r;
-    } catch (e) {
-      ids.forEach((id) => (imgById[id] = { ok: false }));
-    }
+    // 行按模型名索引,便于两个测试轮各自落地后独立刷新。
+    const rowById = {};
+    for (const row of visible) rowById[typeof row.m === "string" ? row.m : row.m.id] = row;
     let okCount = 0;
     let imgOkCount = 0;
-    for (const { tr, m, meta, validCb, imgCb } of visible) {
-      const mid = typeof m === "string" ? m : m.id;
-      // 1) 普通有效性测试。
-      const r = byId[mid] || {};
-      const ok = !!r.ok;
-      meta.valid = ok;
-      validCb.checked = ok;
-      tr.classList.toggle("model-test-ok", ok);
-      tr.classList.toggle("model-test-fail", !ok);
-      if (ok) okCount++;
-      else tr.title = r.error || `HTTP ${r.status ?? ""}`;
-      // 2) 图片解析测试。
-      const ir = imgById[mid] || {};
-      const iok = !!ir.ok;
-      meta.image = iok;
-      if (imgCb) imgCb.checked = iok;
-      tr.classList.toggle("model-test-image-ok", iok);
-      tr.classList.toggle("model-test-image-fail", !iok);
-      if (iok) imgOkCount++;
-    }
-    // 「有效」过滤开着时,新判死的行立即隐藏(配置不动,取消勾选即回来)。
-    applyFilter();
+    // 应用单个模型的结果到行(有效列 / 图片列),供两轮测试共用。
+    const applyResult = (mid, r, kind) => {
+      const row = rowById[mid];
+      if (!row) return;
+      if (kind === "valid") {
+        const ok = !!r.ok;
+        row.meta.valid = ok;
+        row.validCb.checked = ok;
+        row.tr.classList.toggle("model-test-ok", ok);
+        row.tr.classList.toggle("model-test-fail", !ok);
+        if (ok) okCount++;
+        else row.tr.title = r.error || `HTTP ${r.status ?? ""}`;
+      } else {
+        const iok = !!r.ok;
+        row.meta.image = iok;
+        if (row.imgCb) row.imgCb.checked = iok;
+        row.tr.classList.toggle("model-test-image-ok", iok);
+        row.tr.classList.toggle("model-test-image-fail", !iok);
+        if (iok) imgOkCount++;
+      }
+    };
+    // 单轮测试:发起整批 invoke,结果按 model 归位并逐个刷行(渐进反馈,
+    // 不再等全部结束才动——之前两轮串行 + 全零反馈,按钮卡"测试中…"几分钟)。
+    const runRound = async (cmd, kind) => {
+      let byId = {};
+      try {
+        const res = await invoke(cmd, { upstream: { ...u, models: ids } });
+        for (const r of res || []) byId[r.model] = r;
+      } catch (e) {
+        // 整批失败(如地址错):所有模型按失败处理,title 带原因。
+        ids.forEach((id) => (byId[id] = { ok: false, error: String(e) }));
+      }
+      for (const id of ids) applyResult(id, byId[id] || {}, kind);
+      // 「有效」过滤开着时,新判死的行立即隐藏(配置不动,取消勾选即回来)。
+      if (kind === "valid") applyFilter();
+    };
+    // 两轮并行:有效性 + 图片同时测(此前串行,总时长 = 两轮之和,慢一倍)。
+    await Promise.all([
+      runRound("test_models", "valid"),
+      runRound("test_models_image", "image"),
+    ]);
     testBtn.disabled = false;
     testBtn.textContent = oldText;
     testing = false;

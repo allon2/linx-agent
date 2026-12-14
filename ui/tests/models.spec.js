@@ -296,3 +296,69 @@ test('供应商表单布局：名称独占首行，协议在密钥之后（名�
   const saved = await page.evaluate(() => window.__LAST_SAVE_UPSTREAM__ || null);
   expect(saved && saved.name).toBe('Renamed');
 });
+
+test('批量测试两轮并行：有效性 + 图片测试同时发起(串行实现的总时长是两轮之和,会超时)', async ({ page }) => {
+  // 回归(事故 2026-12-14):并发化后用户反馈"比串行批量测试还慢"。
+  // 前端此前先 await 有效性整批、再 await 图片整批,总时长 = 两轮之和;
+  // 修复后 Promise.all 并行。两个 mock 各 sleep 1200ms,若串行总时长 >2s,
+  // 本测试默认超时(Playwright action 超时 5s?整体 30s)会挂——用计时断言更直观。
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [{ name: 'UpA', enabled: true, protocol: 'openai', base_url: 'http://x', api_key: '', models: ['m1', 'm2'], model_meta: {} }],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null },
+    },
+    save_upstream: async () => undefined,
+    save_config: async () => undefined,
+    test_models: async (args) => {
+      const models = (args && args.upstream && args.upstream.models) || [];
+      await new Promise((r) => setTimeout(r, 1200));
+      return models.map((m) => ({ model: m, ok: true }));
+    },
+    test_models_image: async (args) => {
+      const models = (args && args.upstream && args.upstream.models) || [];
+      await new Promise((r) => setTimeout(r, 1200));
+      return models.map((m) => ({ model: m, ok: m === 'm1' }));
+    },
+  });
+  await page.locator('.upstream-row .name-text').first().click();
+  const modal = page.locator('.modal.upstream-modal');
+  await expect(modal).toBeVisible();
+
+  // 记录两个 invoke 的发起时间:并行则间隔接近 0,串行则间隔 ≥1200ms。
+  await page.evaluate(() => {
+    window.__INVOKE_TIMES__ = [];
+    for (const cmd of ['test_models', 'test_models_image']) {
+      const orig = window.__TAURI_MOCK__[cmd];
+      window.__TAURI_MOCK__[cmd] = async (args) => {
+        window.__INVOKE_TIMES__.push({ cmd, at: Date.now() });
+        return orig(args);
+      };
+    }
+  });
+  await modal.locator('.model-toolbar button:has-text("批量测试")').click();
+  await page.waitForFunction(() => document.getElementById('statusText').textContent.includes('批量测试完成'));
+  const times = await page.evaluate(() => window.__INVOKE_TIMES__);
+  expect(times.map((x) => x.cmd).sort()).toEqual(['test_models', 'test_models_image']);
+  const gap = Math.abs(times[0].at - times[1].at);
+  // 串行实现里第二次发起要等第一轮完成(1200ms),并行实现间隔应在几十 ms 内。
+  expect(gap).toBeLessThan(600);
+
+  // 两轮结果都正确落列:m1 全绿,m2 有效但图片列未勾。
+  const rows = modal.locator('.model-table tbody tr.model-row');
+  const all = await rows.all();
+  const names = await rows.locator('td:first-child input').evaluateAll((els) => els.map((e) => e.value));
+  const m1 = all[names.indexOf('m1')];
+  const m2 = all[names.indexOf('m2')];
+  await expect(m1).toHaveClass(/model-test-ok/);
+  await expect(m1).toHaveClass(/model-test-image-ok/);
+  await expect(m1.locator('td').nth(7).locator('input')).toBeChecked();
+  await expect(m2).toHaveClass(/model-test-ok/);
+  await expect(m2).toHaveClass(/model-test-image-fail/);
+  await expect(m2.locator('td').nth(7).locator('input')).not.toBeChecked();
+});
