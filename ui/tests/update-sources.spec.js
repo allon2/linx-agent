@@ -88,8 +88,10 @@ test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(�
   const urlPh = await page.locator('#updateUrlInput').getAttribute('placeholder');
   const dirPh = await page.locator('#updateLocalDirInput').getAttribute('placeholder');
   const proxyPh = await page.locator('#updateProxyInput').getAttribute('placeholder');
-  // URL 占位 = GitHub Releases 提示;目录占位 = 路径示例;代理占位 = 地址示例,互不串。
+  // URL 占位 = 自动模式提示(GitHub 优先、失败转 CNB);目录占位 = 路径示例;
+  // 代理占位 = 地址示例,互不串。
   expect(urlPh).toContain('https://github.com/allon2/linx-agent/releases');
+  expect(urlPh).toContain('自动模式');
   expect(dirPh.replace(/\\/g, '/')).toContain('target/release');
   expect(proxyPh).toContain('http://127.0.0.1:7890');
   // 不应出现未翻译的键名。

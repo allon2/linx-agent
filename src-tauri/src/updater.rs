@@ -988,16 +988,37 @@ pub fn resolve_update_from_url(
     }
 }
 
+/// CNB 镜像更新源(GitHub 失败时自动模式的兜底;与内置 GitHub 默认源是
+/// 同一项目,CI 把 main/tags/产物同步过去,见 .github/workflows/sync-cnb.yml
+/// 与 release.yml 的 sync-cnb job)。
+pub(crate) fn default_cnb_update_url() -> &'static str {
+    "https://cnb.cool/allon2-2026/linx-agent/-/releases"
+}
+
+/// 自动模式判定:该 URL 失败后是否应转 CNB 镜像重试。
+/// GitHub Releases 地址(含留空 = 内置默认的语义,由调用方先补默认)→ 是;
+/// 显式 CNB 地址(已在镜像上,没有第二跳)与普通直链 → 否。
+fn should_fallback_to_cnb(url: &str) -> bool {
+    is_github_releases_url(url)
+}
+
 /// 检查更新:先查本地目录,再试配置的 URL,返回比当前新的候选。
 ///
 /// 本地有更新的编译产物时优先用本地(不依赖网络);否则试 URL。
 /// URL 支持三种形态:
-/// - GitHub Releases 页面地址(如 `https://github.com/allon2/linx-agent/releases`)
+/// - GitHub Releases 页面地址(如 `https://github.com/allon2/linx-agent/releases`,
+///   留空时 GUI/托盘路径会补内置默认,语义同此)
 ///   —— 调 API 查最新发布、按平台挑资产、按资产名里的编译时间预筛再下载;
 /// - CNB Releases 页面地址(如 `https://cnb.cool/allon2-2026/linx-agent/-/releases`)
 ///   —— 国内镜像源,同上(API 兼容 GitHub),但**必须**在设置里配 CNB 访问令牌;
 /// - 普通直链 —— 直接下载(仅 CNB 域名会附带令牌)。
 /// `url` 为空/下载失败不影响本地检测。
+///
+/// **自动模式(GitHub → CNB 容灾)**:URL 留空(= 内置 GitHub 地址)或显式填
+/// GitHub Releases 地址时,GitHub 查询/下载失败(网络不通/限流/5xx/下载损坏)
+/// 自动转 CNB 镜像重试一遍;GitHub 返回「已是最新」(NO_NEWER)不转——那是源
+/// 的正常结论,没有新版本,转 CNB 只会白等一次超时。CNB 也失败时两边错误一起
+/// 报(用户能看到 GitHub 挂了之外的真实原因,比如 CNB 没配令牌)。
 ///
 /// `proxy` 为检查/下载走的出站代理(http/https/socks5,已做 `${ENV}` 插值;
 /// 留空直连)——GitHub 在部分网络环境直连不通,由用户在设置里配置。
@@ -1017,7 +1038,22 @@ pub fn check_for_update(
             Ok(c) => return Ok(c),
             // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
             Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
-            Err(e) => errors.push(e),
+            Err(e) => {
+                // 自动容灾:GitHub 源失败 → 转 CNB 镜像重试(见函数注释)。
+                if should_fallback_to_cnb(u) {
+                    errors.push(format!("GitHub: {e}"));
+                    match resolve_update_from_url(default_cnb_update_url(), proxy, token) {
+                        // CNB 可达且无新版 → 同样视为「已是最新」(CI 同步延迟
+                        // 只有分钟级;此时 GitHub 挂了而 CNB 正常,这个结论
+                        // 比"检查失败"更接近事实)。
+                        Ok(c) => return Ok(c),
+                        Err(e2) if e2.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
+                        Err(e2) => errors.push(format!("CNB 镜像: {e2}")),
+                    }
+                } else {
+                    errors.push(e);
+                }
+            }
         }
     }
     if errors.is_empty() {
@@ -1769,6 +1805,20 @@ mod tests {
         // 空白/空令牌不附带。
         assert_eq!(attach_bearer("https://cnb.cool/a/b", Some("  ")), None);
         assert_eq!(attach_bearer("https://cnb.cool/a/b", None), None);
+    }
+
+    /// 自动模式(GitHub → CNB 容灾)的回退判定:GitHub Releases 地址(含
+    /// 带 latest/尾斜杠变体)要回退;CNB 地址自身与普通直链不回退(没有第二跳)。
+    #[test]
+    fn auto_fallback_decision() {
+        assert!(should_fallback_to_cnb(
+            "https://github.com/allon2/linx-agent/releases"
+        ));
+        assert!(should_fallback_to_cnb(
+            "https://github.com/allon2/linx-agent/releases/latest/"
+        ));
+        assert!(!should_fallback_to_cnb(default_cnb_update_url()));
+        assert!(!should_fallback_to_cnb("https://example.com/pkg.exe"));
     }
 
     /// 平台资产匹配:本平台带后缀包与无后缀包(历史发布/本地包格式)都认,
