@@ -8,8 +8,10 @@
 #                      历史包由兼容分支识别)
 #                      + linx-agent-X.Y.<ts>-windows-amd64-setup.exe (NSIS 安装包,
 #                      覆盖运行即升级;安装到 %LOCALAPPDATA%\linx-agent 免管理员)
-#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装;
-#                      NSIS 交叉编译不出包,ARM64 只有免安装)
+#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装)
+#                      + linx-agent-X.Y.<ts>-windows-arm64-setup.exe (NSIS 安装包:
+#                      安装器进程 x86-unicode(ARM64 Windows 仿真运行),应用目标
+#                      arm64;2026-12-15 起在 CI 验证出包)
 #   - macos-arm64:    linx-agent-X.Y.<ts>-macos-arm64.dmg     (Apple Silicon)
 #   - macos-x64:      linx-agent-X.Y.<ts>-macos-x64.dmg       (Intel,交叉编译)
 #   - linux-amd64:    linx-agent-X.Y.<ts>-linux-amd64.AppImage / .deb
@@ -29,8 +31,8 @@
 #    (aarch64-pc-windows-msvc);macos-x64 在 Apple Silicon runner 上交叉编译
 #    (x86_64-apple-darwin);linux-arm64 在 x86 runner 上交叉编译
 #    (aarch64-unknown-linux-gnu,arm64 系统库走 multiarch,AppImage 打包靠 qemu binfmt)。
-#    Windows 交叉(windows-arm64)走 --no-bundle(WiX 不支持 ARM 打 MSI,NSIS 交叉
-#    也未验证,免安装兜底);windows-amd64 原生编译加出 NSIS 安装包;Linux/macOS 交叉可正常出安装包。
+#    Windows 交叉(windows-arm64)单遍编译+NSIS 打包(安装器 target 是 x86-unicode,
+#    与应用目标无关,可交叉);windows-amd64 原生编译同样单遍;Linux/macOS 交叉可正常出安装包。
 # Release 标签取各平台编译时间戳的最大值: v<major.minor>.<ts>。
 
 name: Release
@@ -245,22 +247,34 @@ jobs:
         # invalid value '{\' ),显式走 runner 自带的 Git Bash。
         shell: bash
         run: |
-          npx tauri build --no-bundle
-          node scripts/postbuild.mjs
-          # NSIS 安装包:--config 注入真实版本(tauri.conf.json 里 version 是
-          # 0.0.0 占位,不注入则安装包元数据/资源版本全错)。installMode=currentUser
-          # (tauri.conf.json),覆盖运行即升级,配置在 ~/.linx-agent 不受影响。
-          # 两遍都吃同一个 AGENT_BUILD_TS_OVERRIDE(env 已设,build.rs 优先读它),
-          # 第二遍重编出的 exe 编译标记仍是同一时间戳——安装包版本 = exe 标记
-          # 严格同值(本地打版没有全局 env,scripts/build-setup.mjs 里显式钉)。
+          # 单遍编译+打包:--bundles nsis 一边编译一边出安装包,免安装 exe 是
+          # 同一次编译的产物(target/release/linx-agent.exe),不必先 --no-bundle
+          # 再重编一遍。--config 注入真实版本:tauri.conf.json 里 version 是
+          # 0.0.0 占位,build.rs 的 TAURI_CONFIG 合并只影响 exe 资源编译,CLI 侧
+          # bundler 读的是 --config——不注入则安装包元数据/文件名版本全错。
+          # installMode=currentUser(tauri.conf.json),覆盖运行即升级,配置在
+          # ~/.linx-agent 不受影响。AGENT_BUILD_TS_OVERRIDE 已设,build.rs 优先
+          # 读它 → exe 编译标记与安装包版本严格同值。
           npx tauri build --bundles nsis --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
-          node scripts/postbuild.mjs --setup "src-tauri/target/release/bundle/nsis/linx-agent_${APP_VERSION_MM}.${AGENT_BUILD_TS_OVERRIDE}_x64-setup.exe"
+          node scripts/postbuild.mjs
+          node scripts/postbuild.mjs --setup \
+            "src-tauri/target/release/bundle/nsis/linx-agent_${APP_VERSION_MM}.${AGENT_BUILD_TS_OVERRIDE}_x64-setup.exe" \
+            "src-tauri/target/release/linx-agent.exe"
 
-      - name: 打版(windows-arm64,x64 交叉编译,免安装 exe)
+      - name: 打版(windows-arm64,x64 交叉编译,免安装 exe + NSIS 安装包)
         if: matrix.platform == 'windows-arm64'
+        shell: bash
         run: |
-          npx tauri build --no-bundle --target aarch64-pc-windows-msvc
+          # 单遍编译+打包(与 windows-amd64 同式):交叉编译 ARM64 应用后照常出
+          # NSIS 包——安装器 target 固定 x86-unicode(默认,ARM64 Windows 上经
+          # 仿真运行没问题),${ARCH} 取应用目标架构,模板按 arm64 走 SetRegView
+          # 64 / ProgramFiles64 → 产物 linx-agent_<ver>_arm64-setup.exe。
+          # postbuild --setup 的版本来源(编译标记)在 target/<triple>/release。
+          npx tauri build --bundles nsis --target aarch64-pc-windows-msvc --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
           node scripts/postbuild.mjs src-tauri/target/aarch64-pc-windows-msvc/release/linx-agent.exe
+          node scripts/postbuild.mjs --setup \
+            "src-tauri/target/aarch64-pc-windows-msvc/release/bundle/nsis/linx-agent_${APP_VERSION_MM}.${AGENT_BUILD_TS_OVERRIDE}_arm64-setup.exe" \
+            "src-tauri/target/aarch64-pc-windows-msvc/release/linx-agent.exe"
 
       - name: 打版(macos-arm64,出 .app + .dmg)
         if: matrix.platform == 'macos-arm64'
@@ -314,8 +328,9 @@ jobs:
             # 覆盖问题从根上消除。本机本地更新包(自搬迁/下载落盘名)仍是无
             # 后缀格式,由更新器兼容分支识别,不受影响。
             cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"
-            # NSIS 安装包(windows-amd64 才出;postbuild --setup 已重排为
-            # <bin>-<mm>.<ts>-setup.exe,重排回带平台后缀的发布名)。
+            # NSIS 安装包(windows-amd64 原生 + windows-arm64 交叉都出;
+            # postbuild --setup 已重排为 <bin>-<mm>.<ts>-setup.exe,重排回
+            # 带平台后缀的发布名——SUFFIX 含平台,两平台产物名不冲突)。
             if ls "$td/bundle/nsis/"*-setup.exe >/dev/null 2>&1; then
               cp "$td/bundle/nsis/"linx-agent-*.exe "dist/linx-agent-$MM.$ts$SUFFIX-setup.exe"
             fi
@@ -408,11 +423,11 @@ jobs:
           | Architecture | Windows | macOS | Linux |
           |---|---|---|---|
           | x86-64 (64-bit) | [Setup](__ASSET_URL__-windows-amd64-setup.exe) · [Portable](__ASSET_URL__-windows-amd64.exe) | [Intel](__ASSET_URL__-macos-x64.dmg) | [AppImage](__ASSET_URL__-linux-amd64.AppImage) · [DEB](__ASSET_URL__-linux-amd64.deb) |
-          | AArch64 (ARM64) | [Portable](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
+          | AArch64 (ARM64) | [Setup](__ASSET_URL__-windows-arm64-setup.exe) · [Portable](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
 
           Pinned name: `linx-agent-latest-linux-amd64.AppImage` (overwritten each release; referenced as `releases/latest/download/<name>` by other workflows)
 
-          Windows Setup = NSIS installer; run a newer one again to upgrade in place (installs to `%LOCALAPPDATA%\linx-agent`, no admin required). Windows ARM64 is portable-only (cross-compiled, no installer).
+          Windows Setup = NSIS installer; run a newer one again to upgrade in place (installs to `%LOCALAPPDATA%\linx-agent`, no admin required). Windows ARM64 setup is cross-compiled on an x64 runner (installer process runs emulated on ARM64 Windows).
           macOS builds are unsigned: right-click → Open on first launch, or run `xattr -cr <app path>`.
           Linux AppImage (arm64) needs webkit2gtk-4.1 on the target machine (the .deb pulls it in automatically); the amd64 AppImage is self-contained.
 
@@ -440,11 +455,11 @@ jobs:
           | 架构 | Windows | macOS | Linux |
           |---|---|---|---|
           | x86-64 (64 位) | [安装包](__ASSET_URL__-windows-amd64-setup.exe) · [免安装](__ASSET_URL__-windows-amd64.exe) | [Intel](__ASSET_URL__-macos-x64.dmg) | [AppImage](__ASSET_URL__-linux-amd64.AppImage) · [DEB](__ASSET_URL__-linux-amd64.deb) |
-          | AArch64 (ARM64) | [免安装](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
+          | AArch64 (ARM64) | [安装包](__ASSET_URL__-windows-arm64-setup.exe) · [免安装](__ASSET_URL__-windows-arm64.exe) | [Apple Silicon](__ASSET_URL__-macos-arm64.dmg) | [AppImage](__ASSET_URL__-linux-arm64.AppImage) · [DEB](__ASSET_URL__-linux-arm64.deb) |
 
           CI 固定名: `linx-agent-latest-linux-amd64.AppImage`(每次打版覆盖,供其他 workflow 以 `releases/latest/download/<固定名>` 引用)
 
-          Windows 安装包 = NSIS;新版安装包**直接覆盖运行即升级**(安装到 `%LOCALAPPDATA%\linx-agent`,免管理员);ARM64 仅免安装(交叉编译,不出安装包)。
+          Windows 安装包 = NSIS;新版安装包**直接覆盖运行即升级**(安装到 `%LOCALAPPDATA%\linx-agent`,免管理员);ARM64 同样有安装包(x64 runner 交叉编译,安装器进程在 ARM64 Windows 上仿真运行)。
           macOS 未签名:首次打开右键→「打开」,或执行 `xattr -cr` 应用路径。
           Linux AppImage(arm64)依赖目标机器装有 webkit2gtk-4.1(deb 安装自动带齐);AppImage(amd64)自包含。
 

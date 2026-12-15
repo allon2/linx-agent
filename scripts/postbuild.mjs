@@ -10,9 +10,11 @@
 //
 // 用法:
 //   node scripts/postbuild.mjs [exe路径,默认 target/release/linx-agent.exe]
-//   node scripts/postbuild.mjs --setup <nsis-setup.exe 路径>
+//   node scripts/postbuild.mjs --setup <nsis-setup.exe 路径> [版本来源exe路径]
 //     (--setup:重命名 NSIS 安装包为规范名 <bin>-<mm>.<ts>-setup.exe,
-//      版本号与免安装包同源——安装包里没有编译标记,版本从免安装包 exe 读)
+//      版本号与免安装包同源——安装包里没有编译标记,版本从免安装包 exe 读;
+//      第二参数指定版本来源 exe,交叉编译(windows-arm64)时产物在
+//      target/<triple>/release,默认路径 target/release 下没有,必须显式传)
 
 import { readFileSync, copyFileSync, renameSync, existsSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
@@ -66,12 +68,15 @@ function versionMM() {
 // 用法:node scripts/postbuild.mjs --setup <tauri 生成的 setup 路径>
 if (process.argv[2] === "--setup") {
   const setupPath = process.argv[3];
+  // 版本来源 exe:默认原生 target/release/linx-agent(.exe);交叉编译
+  // (arm64 setup 在 x64 runner 上产出)传第 4 参指定 target/<triple>/ 下的
+  // 免安装包——安装包内无编译标记,版本必须从同一次编译的免安装包 exe 读。
+  const mainExe = process.argv[4] || join(here, "..", "src-tauri", "target", "release", `linx-agent${binExt}`);
   if (!setupPath || !existsSync(setupPath)) {
     console.error(`[postbuild] --setup:找不到 NSIS 安装包: ${setupPath ?? "(未指定)"}`);
     process.exit(1);
   }
   // 版本号来源:免安装包 exe(编译标记)→ .build-ts 文件兜底。
-  const mainExe = join(here, "..", "src-tauri", "target", "release", `linx-agent${binExt}`);
   const ts = (existsSync(mainExe) && stampFromBinary(mainExe)) || stampFromFile(mainExe);
   if (!ts) {
     console.error("[postbuild] --setup:取不到编译时间戳(免安装包 exe 缺 agent-build-ts= 标记且无 .build-ts 文件)");

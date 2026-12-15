@@ -81,6 +81,7 @@
 - Anthropic 新模型上强制 `tool_choice: any/tool` 会 400，需按配置降级为 auto。
 - 模块划分：`config.rs`（配置/上游/路由/插件定义）、`protocol.rs`（协议枚举 + 归一化表示）、`translate.rs`（四协议 ↔ 归一化互转）、`stream.rs`（SSE 解析与渲染）、`server.rs`（axum 路由 + 透传/翻译）、`plugin.rs`（插件进程管理）、`logfile.rs`（按天切分日志 + 保留 10 天）、`clientcfg.rs`（客户端配置文件写入/备份/还原）、`tray.rs`（系统托盘图标 + 关闭窗口隐藏到托盘）、`single.rs`（单实例互斥体 + 唤起事件）、`netinfo.rs`（客户端 IP / SSID 探测）、`updater.rs`（自更新：自搬迁/扫描/换文件/清理）、`tray_update.rs`（托盘更新动作）、`main.rs`（CLI/GUI 入口）。
 - 每次改完必须 `cargo check` 清零警告，再 `cargo test`、`npm run build` 验证。
+- **windows-arm64 安装包只能在 CI 出**（本地装不了 VS ARM64 组件——静默安装要求提权且本机装不上，1603）：x64 runner 交叉编译应用后直接 `--bundles nsis --target aarch64-pc-windows-msvc` 出包——NSIS 安装器 target 固定 x86-unicode（与应用目标无关，ARM64 Windows 上仿真运行），模板 `${ARCH}` 取**应用目标架构**（arm64 → SetRegView 64 / ProgramFiles64），产物 `linx-agent_<ver>_arm64-setup.exe`。`postbuild.mjs --setup <setup路径> [版本来源exe]`——交叉编译时必须显式传版本来源（免安装包在 `target/<triple>/release/`，默认只找 `target/release/`）。
 
 ## 工作规则
 
