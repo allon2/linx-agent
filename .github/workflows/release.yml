@@ -480,9 +480,9 @@ jobs:
   # 同步 Release 产物到 CNB(cnb.cool)国内镜像:
   # GitHub Release 发布成功后,把同一批 dist 产物传到 CNB 同名 tag 的 release。
   # 附件直传走 CNB 官方三步 API(拿预签名 URL → PUT → 确认),零 docker 依赖;
-  # stub main 与标签本体由最后的 sync-cnb-mirror job 调 gh workflow run 触发
-  # sync-cnb.yml 补同步(见该 job 注释)。令牌 CNB_TOKEN(GitHub repo secret,
-  # = CNB 个人访问令牌,勾 repo-release 读写)。
+  # stub main 与标签本体由最后的 sync-cnb-mirror job 以 uses: 调 sync-cnb.yml
+  # (reusable workflow)补同步(见该 job 注释)。令牌 CNB_TOKEN(GitHub repo
+  # secret,= CNB 个人访问令牌,勾 repo-release 读写 + repo-code 读写)。
   sync-cnb:
     name: 同步产物到 CNB 镜像
     needs: release
@@ -569,67 +569,14 @@ jobs:
           echo "CNB 镜像同步完成: $CNB_WEB/$CNB_REPO/-/releases/tag/$TAG"
 
   # stub main(仅 README 占位)与全部标签镜像到 CNB——整条流水线的最后一棒。
-  # 脚本内联在本 job(源自 sync-cnb.yml):gh workflow run / workflow_run 都会
-  # 在 Actions 页多出一条独立 run 记录(用户要求一次推送只显示一条),内联是
-  # 唯一不产生第二条记录的方式。sync-cnb.yml 仅保留手动补同步(workflow_dispatch)。
-  # 推送凭据:CNB_TOKEN(repo secret,git 认证 username=cnb/password=令牌),
-  # 不占 GITHUB_TOKEN 权限。与产物直传分两个 job:权限最小化、失败互不牵连。
+  # 以 reusable workflow(workflow_call)调 sync-cnb.yml:uses: 调用展开为
+  # **本 run 内的 job**,不产生独立 run 记录(gh workflow run / workflow_run
+  # 都会多出一条,此前试过两版均被否);镜像逻辑留在独立文件里便于手动补同步。
+  # secrets: inherit 把 CNB_TOKEN 传进去(调用 job 不能设 env,凭据只能走
+  # secrets);超时/权限由被调 workflow 自带。与产物直传分两个 job:失败互不牵连。
   sync-cnb-mirror:
     name: 镜像 stub/tags 到 CNB
     needs: [release, sync-cnb]
     if: ${{ github.repository == 'allon2/linx-agent' && success() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    env:
-      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
-      CNB_URL: https://cnb.cool/allon2-2026/linx-agent.git
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # 全量历史 + 全部 tag:标签清单必须完整(含本次刚发布的 tag)
-
-      - name: 重建 stub main 并推送全部标签到 CNB
-        run: |
-          set -e
-          # CNB git over HTTP 的认证:username=cnb(固定,令牌页展示的
-          # "Git Username: cnb"),password=访问令牌。
-          git config --global credential.helper ''
-          git remote add cnb "https://cnb:${CNB_TOKEN}@${CNB_URL#https://}"
-
-          # 1) stub main:仅含一份 README 说明页的孤儿提交(无父提交、不含
-          #    任何源代码)。用 hash-object + 临时 index + commit-tree 直接造
-          #    提交,不碰工作区与真实 index;作者与日期固定 → stub SHA 确定,
-          #    重复强推幂等,还能自动清掉任何误推到 CNB main 的代码。
-          #    说明页写法参照 openidea 镜像仓库。
-          cat > /tmp/README.md <<'EOF'
-          # Linx Agent — Release Mirror
-
-          Release mirror of <https://github.com/allon2/linx-agent> for faster
-          updates in China. Source code, issues and pull requests live on
-          GitHub — this repository only mirrors release tags and release
-          packages for the self-updater's CNB (cnb.cool) update source.
-
-          Linx Agent(大模型代理网关)的**发布镜像**:只同步 tag 与 release
-          产物供国内下载,源代码与 issue 在 GitHub 仓库。
-          EOF
-          export GIT_AUTHOR_NAME=linx-agent-ci GIT_AUTHOR_EMAIL=ci@linx-agent.local
-          export GIT_COMMITTER_NAME=linx-agent-ci GIT_COMMITTER_EMAIL=ci@linx-agent.local
-          export GIT_AUTHOR_DATE="2026-12-15T00:00:00+08:00"
-          export GIT_COMMITTER_DATE="2026-12-15T00:00:00+08:00"
-          blob=$(git hash-object -w /tmp/README.md)
-          export GIT_INDEX_FILE=/tmp/stub_index
-          git read-tree --empty
-          git update-index --add --cacheinfo 100644,"$blob",README.md
-          tree=$(git write-tree)
-          unset GIT_INDEX_FILE
-          stub=$(git commit-tree "$tree" -m "Release mirror stub — code lives on GitHub")
-          git push cnb --force "$stub:refs/heads/main"
-          echo "stub main 已重建(仅 README,孤儿提交 $stub);历史代码已从 CNB 删除"
-
-          # 2) 全部 v*/build-* 标签强推(--force 覆盖 CNB 侧同名校签)——
-          #    包含本次 Release 刚创建的 tag。
-          git tag --list 'v*' 'build-*' --format='%(refname)' | while read -r ref; do
-            git push cnb --force "$ref:$ref" || echo "推送 $ref 失败(继续)"
-          done
-          git remote remove cnb
-          echo "CNB 镜像已同步: stub main(仅 README)+ $(git tag --list 'v*' 'build-*' | wc -l) 个标签"
+    uses: ./.github/workflows/sync-cnb.yml
+    secrets: inherit

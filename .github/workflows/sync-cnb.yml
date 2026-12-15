@@ -6,16 +6,17 @@
 # 孤儿提交,源码与 issue 都在 GitHub。release 产物由 release.yml 的
 # sync-cnb job 直传(三步 REST API)。
 #
-# 本 workflow(仅手动触发):把一个仅含 README.md 的孤儿提交强推为 CNB 的
-# main——覆盖并**删除**历史上同步过的完整代码历史;stub 每次重建(内容+
-# 作者+日期固定,SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main
-# 的代码;再把全部 v*/build-* 标签强推到 CNB(含最新 Release 刚创建的 tag)。
+# 本 workflow 把一个仅含 README.md 的孤儿提交强推为 CNB 的 main——覆盖并
+# **删除**历史上同步过的完整代码历史;stub 每次重建(内容+作者+日期固定,
+# SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main 的代码;再把
+# 全部 v*/build-* 标签强推到 CNB(含最新 Release 刚创建的 tag)。
 #
-# —— 常规同步不走这里:gh workflow run / workflow_run 触发都会在 Actions 页
-# 多出一条独立 run 记录(用户要求一次推送只显示一条),所以 stub/tags 镜像
-# 脚本已**内联**进 release.yml 的 sync-cnb-mirror 尾棒 job(每轮打版自动跑)。
-# 本文件仅作手动补同步入口:CNB 侧被手动动过、或从旧版迁移时在
-# Actions 页 → Sync CNB mirror → Run workflow。
+# 两条触发路径:
+# - workflow_call:release.yml 尾棒 job 以 uses: 调用,每轮打版自动跑。
+#   uses: 调用展开为调用方 run 内的 job,**不产生独立 run 记录**(gh
+#   workflow run / workflow_run 都会多出一条,故弃用,见 release.yml 注释)。
+# - workflow_dispatch:手动补同步入口(CNB 侧被手动动过、或从旧版迁移时在
+#   Actions 页 → Sync CNB mirror → Run workflow)。
 #
 # 前置:GitHub repo secret CNB_TOKEN = CNB 个人设置→访问令牌 令牌值,
 #       勾 repo-code 读写(git push 需要)、repo-release 读写(release.yml 直传产物用)。
@@ -25,18 +26,21 @@
 
 name: Sync CNB mirror
 
+# 双触发:
+# - workflow_call:被 release.yml 尾棒 job 以 uses: 调用(reusable workflow)。
+#   与 gh workflow_run/workflow_dispatch 不同,workflow_call **不产生独立 run
+#   记录**——它展开为调用方 Release run 内的 job(显示「sync-cnb-mirror /
+#   镜像 tags 到 CNB」),一次打版在 Actions 页仍只有一条 Release 记录
+#   (openidea 的 cnb-mirror.yml 同款方案)。
+# - workflow_dispatch:手动补同步入口(CNB 侧被手动动过、或从旧版迁移时在
+#   Actions 页 → Sync CNB mirror → Run workflow)。
 on:
+  workflow_call:
   workflow_dispatch:
-    inputs:
-      via:
-        description: 触发来源(release.yml 自动触发填 release,手动留空)
-        required: false
-        default: ''
 
-concurrency:
-  group: sync-cnb
-  cancel-in-progress: true
-
+# concurrency 放 job 级(不放 workflow 级):workflow_call 时 workflow 级
+# concurrency 会作用到**调用方整条 run**——手动 dispatch 本文件可能把正在跑
+# 的 Release 打版整个取消。job 级只约束本 job 自身。
 permissions:
   contents: read
 
@@ -46,6 +50,9 @@ jobs:
     if: ${{ github.repository == 'allon2/linx-agent' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: sync-cnb
+      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
         with:
