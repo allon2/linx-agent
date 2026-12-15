@@ -742,8 +742,9 @@ fn github_api_url(page_url: &str) -> String {
 
 /// 判断 URL 是否是 CNB Releases 页面地址(国内镜像源,cnb.cool):
 /// `https://cnb.cool/<owner>/<repo>[/-/releases[/latest]]`(允许尾随斜杠)。
-/// CNB 的 release API 一律要求 Bearer 令牌(公开仓库匿名也 401),所以走
-/// 这条路必须配合 `update.token` 使用。
+/// CNB 的 REST API(api.cnb.cool)一律要求 Bearer 令牌(公开仓库匿名也 401),
+/// 但 release 页面数据(页面内嵌 `__NEXT_DATA__`)与发布资产下载匿名可用——
+/// 无令牌走网页通道(`cnb_web_latest_asset`),令牌只作 API 通道/私有仓库用。
 pub fn is_cnb_releases_url(url: &str) -> bool {
     let u = url.trim().trim_end_matches('/');
     let Some(rest) = u.strip_prefix("https://cnb.cool/") else {
@@ -765,9 +766,11 @@ pub fn is_cnb_releases_url(url: &str) -> bool {
     }
 }
 
-/// 从 CNB Releases 页面地址推导 API 地址(`cnb.cool/<owner>/<repo>[/-/releases[/latest]]`
+/// 从 CNB Releases 页面地址推导 REST API 地址(`cnb.cool/<owner>/<repo>[/-/releases[/latest]]`
 /// → `api.cnb.cool/<owner>/<repo>/-/releases/latest`)。响应结构与 GitHub API
 /// 兼容(assets[].name / assets[].browser_download_url),资产挑选逻辑复用。
+/// 注意:该 API 匿名访问一律 401(公开仓库也一样)——只在配了令牌时用,
+/// 无令牌走 `cnb_web_latest_asset` 的网页数据通道。
 fn cnb_api_url(page_url: &str) -> String {
     let u = page_url.trim().trim_end_matches('/');
     let rest = u.strip_prefix("https://cnb.cool/").unwrap_or(u);
@@ -779,6 +782,7 @@ fn cnb_api_url(page_url: &str) -> String {
 
 /// 更新源访问令牌是否应对该 URL 生效:只对 CNB 域名附带 Bearer——GitHub
 /// 无需令牌,也不该把配置里的 CNB 令牌发给别处(防止令牌随请求泄漏到第三方)。
+/// CNB 下载链本身匿名可用,令牌只用于 API 查询通道(私有仓库必需)。
 fn attach_bearer(url: &str, token: Option<&str>) -> Option<String> {
     let t = token.map(str::trim).filter(|s| !s.is_empty())?;
     if is_cnb_releases_url(url) || url.trim().starts_with("https://api.cnb.cool/") || url.trim().starts_with("https://cnb.cool/") {
@@ -863,8 +867,9 @@ fn latest_asset(
         .get(api_url)
         .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
         .header("Accept", accept);
-    // CNB API 一律要求认证(公开仓库匿名也 401);attach_bearer 内部已按
-    // 域名过滤,令牌不会发给 GitHub 等其他源。
+    // CNB API 一律要求认证(公开仓库匿名也 401)——无令牌时该头不加,
+    // 由 cnb_web_latest_asset 走网页通道;attach_bearer 内部已按域名过滤,
+    // 令牌不会发给 GitHub 等其他源。
     if let Some(v) = attach_bearer(api_url, token) {
         req = req.header("Authorization", v);
     }
@@ -969,8 +974,8 @@ fn pick_asset<'a>(
     best
 }
 
-/// 处理配置的更新地址:GitHub Releases / CNB Releases 页面地址 → 查 API 挑
-/// 当前平台最新资产下载;普通 URL → 直接下载。返回候选(无新版返回 Ok(None))。
+/// 处理配置的更新地址:GitHub Releases / CNB Releases 页面地址 → 查最新发布
+/// 挑当前平台资产下载;普通 URL → 直接下载。返回候选(无新版返回 Ok(None))。
 ///
 /// GitHub 路径允许「暂时查不到(API 限流/断网)」降级为 Ok(None)还是报错?
 /// —— 报错:用户显式点了「检查更新」,静默的 None 会显示「已是最新版本」,
@@ -989,20 +994,127 @@ pub fn resolve_update_from_url(
         c.source = format!("GitHub Release: {asset_name}");
         Ok(Some(c))
     } else if is_cnb_releases_url(url) {
-        if token.map(str::trim).filter(|s| !s.is_empty()).is_none() {
-            return Err(
-                "CNB 更新源需要访问令牌:请在「更新」页填入 CNB 令牌(公开仓库也要求认证)"
-                    .to_string(),
-            );
-        }
-        let api = cnb_api_url(url);
-        let (asset_url, asset_name, _pick) = latest_asset(&api, proxy, token)?;
+        // 令牌可选:公开仓库的页面数据与资产下载都匿名可用(实测 307→200
+        // 拿全量 release JSON、`/-/releases/download/...` 直接 200/206)。
+        // 配了令牌优先走 api.cnb.cool(私有仓库只有这条路),失败退回网页
+        // 通道;没配令牌直接走网页通道,不再报「需要访问令牌」。
+        let (asset_url, asset_name) = cnb_resolve_with_fallback(url, proxy, token)?;
         let mut c = download_update(&asset_url, proxy, token)?;
         c.source = format!("CNB Release: {asset_name}");
         Ok(Some(c))
     } else {
         download_update(url, proxy, token).map(Some)
     }
+}
+
+/// CNB 最新版本解析:配了令牌先走 REST API(私有仓库只有这条路),API 失败
+/// (401/网络/无资产)再退网页通道;没配令牌直接走网页通道。
+fn cnb_resolve_with_fallback(
+    page_url: &str,
+    proxy: Option<&str>,
+    token: Option<&str>,
+) -> Result<(String, String), String> {
+    let has_token = token.map(str::trim).filter(|s| !s.is_empty()).is_some();
+    if has_token {
+        let api = cnb_api_url(page_url);
+        match latest_asset(&api, proxy, token) {
+            Ok((url, name, _pick)) => return Ok((url, name)),
+            Err(api_err) => {
+                // API 通道失败(私有仓库令牌失效/网络问题),退网页通道兜底;
+                // 网页也失败时两边错误一起报。
+                if let Ok(pair) = cnb_web_latest_asset(page_url, proxy) {
+                    return Ok(pair);
+                }
+                return Err(api_err);
+            }
+        }
+    }
+    cnb_web_latest_asset(page_url, proxy)
+}
+
+/// CNB 网页数据通道解析最新 release(匿名可用,无需令牌):
+/// 请求 release 页面 HTML(307 跟到具体 tag 页),页面里内嵌
+/// `<script id="__NEXT_DATA__" type="application/json">` 的 SSR 数据,其中
+/// `props.pageProps.releasesDetailData.release` = {tagRef, isLatest, assets[]},
+/// 每个资产带 `path`(`/owner/repo/-/releases/download/<tag>/<文件>`)与
+/// `name`——下载 URL 直接拼 `https://cnb.cool<path>`(该下载链匿名可用,
+/// 实测 307 → asset.cnb.cool 预签名地址)。
+///
+/// 走这条路的理由:CNB 的 REST API(api.cnb.cool)对匿名请求一律 401
+/// (公开仓库也如此),而页面/下载链不设卡;页面被改版时 API 通道
+/// (配令牌)仍是兜底。响应结构与 `latest_asset` 对齐(assets[].name),
+/// 资产挑选/NO_NEWER 逻辑复用。
+fn cnb_web_latest_asset(
+    page_url: &str,
+    proxy: Option<&str>,
+) -> Result<(String, String), String> {
+    let cur_ts = current_build_ts();
+    // 拿 release 页 HTML:`.../releases` 补 `/latest`,跟随 307 到具体 tag 页。
+    let u = page_url.trim().trim_end_matches('/');
+    let html_url = if u.ends_with("/-/releases") {
+        format!("{u}/latest")
+    } else if u.ends_with("/-/releases/latest") {
+        u.to_string()
+    } else {
+        // owner/repo 裸仓库地址同样指向默认 release 列表页。
+        format!("{u}/-/releases/latest")
+    };
+    let client = proxy_blocking_client(30, proxy)?;
+    let resp = client
+        .get(&html_url)
+        .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
+        .header("Accept", "text/html")
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("访问 CNB release 页面失败: {e}"))?;
+    let html = resp
+        .text()
+        .map_err(|e| format!("读取 CNB release 页面失败: {e}"))?;
+    let data = cnb_next_data(&html)
+        .ok_or_else(|| "CNB release 页面里没有 __NEXT_DATA__ 数据(页面可能改版)".to_string())?;
+    let rel = data
+        .pointer("/props/pageProps/releasesDetailData/release")
+        .ok_or_else(|| "CNB 页面数据里没有 release 字段(页面可能改版)".to_string())?;
+    let assets = rel
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .ok_or_else(|| "CNB 页面数据里没有资产列表".to_string())?;
+    let list: Vec<(&str, &str)> = assets
+        .iter()
+        .filter_map(|a| {
+            let name = a.get("name").and_then(|v| v.as_str())?;
+            let path = a.get("path").and_then(|v| v.as_str())?;
+            // path 是站点绝对路径(/owner/repo/-/releases/download/...),拼站点根。
+            if !path.starts_with('/') {
+                return None;
+            }
+            Some((name, path))
+        })
+        .collect();
+    match pick_asset(cur_ts, &list) {
+        Some((path, name, _pick)) => Ok((format!("https://cnb.cool{path}"), name.to_string())),
+        None => {
+            // 同 latest_asset 的语义:有平台资产但都不比当前新 = 已是最新。
+            if has_platform_asset(&list) {
+                Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"))
+            } else {
+                Err("线上没有当前平台的更新产物".to_string())
+            }
+        }
+    }
+}
+
+/// 从 CNB 页面 HTML 里提取 `__NEXT_DATA__` 的 JSON(SSR 数据通道)。
+/// 定位含 `id="__NEXT_DATA__"` 的 script 标签体(属性顺序可能有出入,直接搜
+/// id 值再取其后第一个 `>` 与 `</script>` 之间),解析失败返回 None。
+fn cnb_next_data(html: &str) -> Option<serde_json::Value> {
+    let marker = "__NEXT_DATA__";
+    let start = html.find(marker)? + marker.len();
+    let rest = &html[start..];
+    let gt = rest.find('>')?;
+    let body = &rest[gt + 1..];
+    let end = body.find("</script>")?;
+    serde_json::from_str(body[..end].trim()).ok()
 }
 
 /// CNB 镜像更新源(GitHub 失败时自动模式的兜底;与内置 GitHub 默认源是
@@ -1023,7 +1135,7 @@ pub(crate) fn default_github_update_url() -> &'static str {
 ///   CNB 镜像;显式填了 URL 时以 URL 为准(是 GitHub Releases 地址则保留
 ///   回退,其余不回退)——与「下拉框出现之前只有 url 字段」的老配置完全兼容。
 /// - `Github`:只用内置 GitHub Releases 地址,失败不回退(排除 CNB 因素排查)。
-/// - `Cnb`:只用内置 CNB 镜像地址(需配令牌),没有第二跳。
+/// - `Cnb`:只用内置 CNB 镜像地址(匿名即可用,令牌可选),没有第二跳。
 /// - `Custom`:用「下载 URL」字段的原值(任意 Releases 页/直链);GitHub
 ///   地址保留自动回退,其余不回退;留空退化为自动模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1055,8 +1167,7 @@ fn resolve_source(source: UpdateSource, url: Option<&str>) -> (String, bool) {
     match source {
         // GitHub 模式:忽略 URL 字段,固定内置地址,不回退。
         UpdateSource::Github => (default_github_update_url().to_string(), false),
-        // CNB 模式:同上,固定内置镜像(缺令牌时 resolve_update_from_url
-        // 报明确的「需要访问令牌」错误)。
+        // CNB 模式:同上,固定内置镜像(匿名网页通道可用,令牌可选)。
         UpdateSource::Cnb => (default_cnb_update_url().to_string(), false),
         // 自定义模式:URL 原样使用(GitHub 地址保留回退,与老行为一致);
         // 留空没有自定义对象,退化为自动模式。
@@ -1085,8 +1196,8 @@ fn should_fallback_to_cnb(url: &str) -> bool {
 /// 实际地址(`resolve_source`):
 /// - `Auto`(缺省)/`Custom`:URL 字段原值(留空 = 内置 GitHub 地址)——
 ///   GitHub Releases 页面地址调 API 查最新发布、按平台挑资产、按资产名里的
-///   编译时间预筛再下载;CNB Releases 页面地址同上(必须配 CNB 访问令牌);
-///   普通直链直接下载(仅 CNB 域名附带令牌)。
+///   编译时间预筛再下载;CNB Releases 页面地址走 CNB 通道(配令牌走 REST API,
+///   无令牌走匿名网页数据通道);普通直链直接下载(仅 CNB 域名附带令牌)。
 /// - `Github`/`Cnb`:忽略 URL 字段,固定内置地址(GitHub / CNB 镜像)。
 /// `url` 为空/下载失败不影响本地检测。
 ///
@@ -1094,12 +1205,13 @@ fn should_fallback_to_cnb(url: &str) -> bool {
 /// GitHub Releases 地址时,GitHub 查询/下载失败(网络不通/限流/5xx/下载损坏)
 /// 自动转 CNB 镜像重试一遍;GitHub 返回「已是最新」(NO_NEWER)不转——那是源
 /// 的正常结论,没有新版本,转 CNB 只会白等一次超时。CNB 也失败时两边错误一起
-/// 报(用户能看到 GitHub 挂了之外的真实原因,比如 CNB 没配令牌)。`Github`
+/// 报(用户能看到 GitHub 挂了之外的真实原因)。`Github`
 /// 模式不回退(排除 CNB 因素排查);`Cnb` 模式本身就在镜像上,没有第二跳。
 ///
 /// `proxy` 为检查/下载走的出站代理(http/https/socks5,已做 `${ENV}` 插值;
 /// 留空直连)——GitHub 在部分网络环境直连不通,由用户在设置里配置。
-/// `token` 为更新源访问令牌(仅 CNB 源需要,支持 `${ENV}` 插值)。
+/// `token` 为更新源访问令牌(可选:CNB 公开仓库匿名可用,令牌只用于私有
+/// 仓库或 API 通道优先;支持 `${ENV}` 插值)。
 pub fn check_for_update(
     source: UpdateSource,
     url: Option<&str>,
@@ -1865,8 +1977,34 @@ mod tests {
         assert!(!is_cnb_url("https://example.com/pkg.exe"));
     }
 
-    /// 令牌只在 CNB 域名附带(仓库页/releases 页/下载直链/API 直链),GitHub
-    /// 与其他域名绝不带——防止 CNB 令牌随请求发往第三方。
+    /// CNB 页面 `__NEXT_DATA__` 提取:标准属性顺序、属性换序、前后噪声都认;
+    /// 没有该 script 时返回 None。
+    #[test]
+    fn cnb_next_data_extraction() {
+        let payload = r#"{"props":{"pageProps":{"releasesDetailData":{"release":{"tagRef":"v1","assets":[]}}}}}"#;
+        // 标准属性顺序。
+        let html1 = format!(
+            r#"<html><body><div>x</div><script id="__NEXT_DATA__" type="application/json">{payload}</script></body></html>"#
+        );
+        let v1 = cnb_next_data(&html1).expect("标准页面应能提取");
+        assert_eq!(
+            v1.pointer("/props/pageProps/releasesDetailData/release/tagRef")
+                .and_then(|s| s.as_str()),
+            Some("v1")
+        );
+        // 属性换序(type 在前)+ 前后内容。
+        let html2 = format!(
+            r#"<script type="application/json" id="__NEXT_DATA__">{payload}</script><script>other()</script>"#
+        );
+        assert!(cnb_next_data(&html2).is_some(), "属性换序也应能提取");
+        assert!(cnb_next_data("<html>没有数据</html>").is_none());
+        // script 体不是合法 JSON → None(不 panic)。
+        assert!(cnb_next_data(
+            r#"<script id="__NEXT_DATA__" type="application/json">{broken</script>"#
+        )
+        .is_none());
+    }
+
     #[test]
     fn bearer_only_for_cnb() {
         let t = Some("tok-123");

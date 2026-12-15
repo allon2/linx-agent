@@ -1330,7 +1330,8 @@ fn update_proxy(state: &AppState) -> Option<String> {
     }
 }
 
-/// 更新设置:更新源访问令牌(配置的 update.token,CNB 源必需)。
+/// 更新设置:更新源访问令牌(配置的 update.token,可选——CNB 公开仓库
+/// 匿名可用,令牌只用于私有仓库/API 通道)。
 ///
 /// 做 `${ENV}` 插值(如 `${CNB_TOKEN}`,令牌也可只存环境变量名不落配置文件)、
 /// trim 后为空视为未配置。
