@@ -1012,6 +1012,66 @@ pub(crate) fn default_cnb_update_url() -> &'static str {
     "https://cnb.cool/allon2-2026/linx-agent/-/releases"
 }
 
+/// 内置默认 GitHub 更新源(自动模式的默认/GitHub 模式/自定义留空的兜底)。
+pub(crate) fn default_github_update_url() -> &'static str {
+    "https://github.com/allon2/linx-agent/releases"
+}
+
+/// 更新源模式(配置 `update.source` / GUI「更新源」下拉)。
+///
+/// - `Auto`(缺省:`None`/空/未识别值):GitHub 优先,查询/下载失败自动转
+///   CNB 镜像;显式填了 URL 时以 URL 为准(是 GitHub Releases 地址则保留
+///   回退,其余不回退)——与「下拉框出现之前只有 url 字段」的老配置完全兼容。
+/// - `Github`:只用内置 GitHub Releases 地址,失败不回退(排除 CNB 因素排查)。
+/// - `Cnb`:只用内置 CNB 镜像地址(需配令牌),没有第二跳。
+/// - `Custom`:用「下载 URL」字段的原值(任意 Releases 页/直链);GitHub
+///   地址保留自动回退,其余不回退;留空退化为自动模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateSource {
+    Auto,
+    Github,
+    Cnb,
+    Custom,
+}
+
+impl UpdateSource {
+    /// 从配置/表单字符串解析;`None`/空/未识别值都回退 `Auto`(老配置无
+    /// `source` 字段 = 自动模式)。大小写不敏感,容忍首尾空白。
+    pub fn parse(s: Option<&str>) -> Self {
+        match s.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) if v.eq_ignore_ascii_case("github") => Self::Github,
+            Some(v) if v.eq_ignore_ascii_case("cnb") => Self::Cnb,
+            Some(v) if v.eq_ignore_ascii_case("custom") => Self::Custom,
+            _ => Self::Auto,
+        }
+    }
+}
+
+/// 按模式解析出实际使用的下载地址与「失败后是否回退 CNB 镜像」。
+/// 返回 `(url, allow_fallback)`;`check_for_update` 据此发起请求与容灾。
+fn resolve_source(source: UpdateSource, url: Option<&str>) -> (String, bool) {
+    // 自定义地址:trim 后非空才算填了(表单空串与 None 同义)。
+    let custom = url.map(str::trim).filter(|s| !s.is_empty());
+    match source {
+        // GitHub 模式:忽略 URL 字段,固定内置地址,不回退。
+        UpdateSource::Github => (default_github_update_url().to_string(), false),
+        // CNB 模式:同上,固定内置镜像(缺令牌时 resolve_update_from_url
+        // 报明确的「需要访问令牌」错误)。
+        UpdateSource::Cnb => (default_cnb_update_url().to_string(), false),
+        // 自定义模式:URL 原样使用(GitHub 地址保留回退,与老行为一致);
+        // 留空没有自定义对象,退化为自动模式。
+        UpdateSource::Custom => match custom {
+            Some(u) => (u.to_string(), should_fallback_to_cnb(u)),
+            None => (default_github_update_url().to_string(), true),
+        },
+        // 自动模式:填了 URL 以 URL 为准,否则内置 GitHub + 回退。
+        UpdateSource::Auto => match custom {
+            Some(u) => (u.to_string(), should_fallback_to_cnb(u)),
+            None => (default_github_update_url().to_string(), true),
+        },
+    }
+}
+
 /// 自动模式判定:该 URL 失败后是否应转 CNB 镜像重试。
 /// GitHub Releases 地址(含留空 = 内置默认的语义,由调用方先补默认)→ 是;
 /// 显式 CNB 地址(已在镜像上,没有第二跳)与普通直链 → 否。
@@ -1019,28 +1079,29 @@ fn should_fallback_to_cnb(url: &str) -> bool {
     is_github_releases_url(url)
 }
 
-/// 检查更新:先查本地目录,再试配置的 URL,返回比当前新的候选。
+/// 检查更新:先查本地目录,再按更新源模式请求,返回比当前新的候选。
 ///
-/// 本地有更新的编译产物时优先用本地(不依赖网络);否则试 URL。
-/// URL 支持三种形态:
-/// - GitHub Releases 页面地址(如 `https://github.com/allon2/linx-agent/releases`,
-///   留空时 GUI/托盘路径会补内置默认,语义同此)
-///   —— 调 API 查最新发布、按平台挑资产、按资产名里的编译时间预筛再下载;
-/// - CNB Releases 页面地址(如 `https://cnb.cool/allon2-2026/linx-agent/-/releases`)
-///   —— 国内镜像源,同上(API 兼容 GitHub),但**必须**在设置里配 CNB 访问令牌;
-/// - 普通直链 —— 直接下载(仅 CNB 域名会附带令牌)。
+/// 本地有更新的编译产物时优先用本地(不依赖网络);否则按 `source` 模式解析
+/// 实际地址(`resolve_source`):
+/// - `Auto`(缺省)/`Custom`:URL 字段原值(留空 = 内置 GitHub 地址)——
+///   GitHub Releases 页面地址调 API 查最新发布、按平台挑资产、按资产名里的
+///   编译时间预筛再下载;CNB Releases 页面地址同上(必须配 CNB 访问令牌);
+///   普通直链直接下载(仅 CNB 域名附带令牌)。
+/// - `Github`/`Cnb`:忽略 URL 字段,固定内置地址(GitHub / CNB 镜像)。
 /// `url` 为空/下载失败不影响本地检测。
 ///
-/// **自动模式(GitHub → CNB 容灾)**:URL 留空(= 内置 GitHub 地址)或显式填
+/// **自动回退(GitHub → CNB 容灾)**:`Auto`/`Custom` 模式下 URL 解析为
 /// GitHub Releases 地址时,GitHub 查询/下载失败(网络不通/限流/5xx/下载损坏)
 /// 自动转 CNB 镜像重试一遍;GitHub 返回「已是最新」(NO_NEWER)不转——那是源
 /// 的正常结论,没有新版本,转 CNB 只会白等一次超时。CNB 也失败时两边错误一起
-/// 报(用户能看到 GitHub 挂了之外的真实原因,比如 CNB 没配令牌)。
+/// 报(用户能看到 GitHub 挂了之外的真实原因,比如 CNB 没配令牌)。`Github`
+/// 模式不回退(排除 CNB 因素排查);`Cnb` 模式本身就在镜像上,没有第二跳。
 ///
 /// `proxy` 为检查/下载走的出站代理(http/https/socks5,已做 `${ENV}` 插值;
 /// 留空直连)——GitHub 在部分网络环境直连不通,由用户在设置里配置。
 /// `token` 为更新源访问令牌(仅 CNB 源需要,支持 `${ENV}` 插值)。
 pub fn check_for_update(
+    source: UpdateSource,
     url: Option<&str>,
     dirs: &[PathBuf],
     proxy: Option<&str>,
@@ -1050,26 +1111,25 @@ pub fn check_for_update(
     if let Some(c) = find_local_update(dirs) {
         return Ok(Some(c));
     }
-    if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-        match resolve_update_from_url(u, proxy, token) {
-            Ok(c) => return Ok(c),
-            // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
-            Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
-            Err(e) => {
-                // 自动容灾:GitHub 源失败 → 转 CNB 镜像重试(见函数注释)。
-                if should_fallback_to_cnb(u) {
-                    errors.push(format!("GitHub: {e}"));
-                    match resolve_update_from_url(default_cnb_update_url(), proxy, token) {
-                        // CNB 可达且无新版 → 同样视为「已是最新」(CI 同步延迟
-                        // 只有分钟级;此时 GitHub 挂了而 CNB 正常,这个结论
-                        // 比"检查失败"更接近事实)。
-                        Ok(c) => return Ok(c),
-                        Err(e2) if e2.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
-                        Err(e2) => errors.push(format!("CNB 镜像: {e2}")),
-                    }
-                } else {
-                    errors.push(e);
+    let (u, allow_fallback) = resolve_source(source, url);
+    match resolve_update_from_url(&u, proxy, token) {
+        Ok(c) => return Ok(c),
+        // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
+        Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
+        Err(e) => {
+            // 自动容灾:GitHub 源失败 → 转 CNB 镜像重试(见函数注释)。
+            if allow_fallback {
+                errors.push(format!("GitHub: {e}"));
+                match resolve_update_from_url(default_cnb_update_url(), proxy, token) {
+                    // CNB 可达且无新版 → 同样视为「已是最新」(CI 同步延迟
+                    // 只有分钟级;此时 GitHub 挂了而 CNB 正常,这个结论
+                    // 比"检查失败"更接近事实)。
+                    Ok(c) => return Ok(c),
+                    Err(e2) if e2.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
+                    Err(e2) => errors.push(format!("CNB 镜像: {e2}")),
                 }
+            } else {
+                errors.push(e);
             }
         }
     }
@@ -1848,6 +1908,67 @@ mod tests {
         ));
         assert!(!should_fallback_to_cnb(default_cnb_update_url()));
         assert!(!should_fallback_to_cnb("https://example.com/pkg.exe"));
+    }
+
+    /// 更新源模式解析:大小写/空白容忍,空/None/未识别回退 Auto(老配置
+    /// 无 source 字段 = 自动模式)。
+    #[test]
+    fn update_source_parse() {
+        assert_eq!(UpdateSource::parse(None), UpdateSource::Auto);
+        assert_eq!(UpdateSource::parse(Some("")), UpdateSource::Auto);
+        assert_eq!(UpdateSource::parse(Some("  ")), UpdateSource::Auto);
+        assert_eq!(UpdateSource::parse(Some("nonsense")), UpdateSource::Auto);
+        assert_eq!(UpdateSource::parse(Some("auto")), UpdateSource::Auto);
+        assert_eq!(UpdateSource::parse(Some(" GitHub ")), UpdateSource::Github);
+        assert_eq!(UpdateSource::parse(Some("CNB")), UpdateSource::Cnb);
+        assert_eq!(UpdateSource::parse(Some("Custom")), UpdateSource::Custom);
+    }
+
+    /// 按模式解析实际地址与回退开关:Github/Cnb 忽略 URL 字段固定内置地址、
+    /// 不回退;Custom 用 URL 原值(GitHub 地址保留回退);Custom/Auto 留空 =
+    /// 内置 GitHub + 回退;Auto 填了 URL 以 URL 为准(回退按地址形态)。
+    #[test]
+    fn resolve_source_by_mode() {
+        // GitHub 模式:URL 字段被忽略,固定内置地址,不回退。
+        assert_eq!(
+            resolve_source(UpdateSource::Github, Some("https://example.com/x")),
+            (default_github_update_url().to_string(), false)
+        );
+        // CNB 模式:同上。
+        assert_eq!(
+            resolve_source(UpdateSource::Cnb, None),
+            (default_cnb_update_url().to_string(), false)
+        );
+        // Custom:URL 原样;GitHub 地址保留回退,直链/CNB 地址不回退。
+        assert_eq!(
+            resolve_source(UpdateSource::Custom, Some("https://github.com/a/b/releases")),
+            (
+                "https://github.com/a/b/releases".to_string(),
+                true
+            )
+        );
+        assert_eq!(
+            resolve_source(UpdateSource::Custom, Some(" https://example.com/pkg.exe ")),
+            ("https://example.com/pkg.exe".to_string(), false)
+        );
+        // Custom 留空(None/空串):退化为自动模式(内置 GitHub + 回退)。
+        assert_eq!(
+            resolve_source(UpdateSource::Custom, None),
+            (default_github_update_url().to_string(), true)
+        );
+        assert_eq!(
+            resolve_source(UpdateSource::Custom, Some("  ")),
+            (default_github_update_url().to_string(), true)
+        );
+        // Auto:填了 URL 以 URL 为准(回退按地址形态);留空 = 内置 GitHub + 回退。
+        assert_eq!(
+            resolve_source(UpdateSource::Auto, Some(default_cnb_update_url())),
+            (default_cnb_update_url().to_string(), false)
+        );
+        assert_eq!(
+            resolve_source(UpdateSource::Auto, None),
+            (default_github_update_url().to_string(), true)
+        );
     }
 
     /// 平台资产匹配:本平台带后缀包与无后缀包(历史发布/本地包格式)都认,

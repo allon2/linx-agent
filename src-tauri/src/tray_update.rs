@@ -10,13 +10,18 @@ use tauri::AppHandle;
 pub fn download_and_restart(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let Some((url, local_dir, proxy, token, _interval)) = read_update_settings(&app) else {
+        let Some((source, url, local_dir, proxy, token, _interval)) = read_update_settings(&app) else {
             message_box("更新", "网关未就绪,请稍后再试。");
             return;
         };
         let dirs = crate::updater::scan_dirs(local_dir.as_deref());
-        match crate::updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref(), token.as_deref())
-        {
+        match crate::updater::check_for_update(
+            source,
+            url.as_deref(),
+            &dirs,
+            proxy.as_deref(),
+            token.as_deref(),
+        ) {
             Ok(Some(c)) => {
                 if let Err(e) = crate::updater::apply_update_and_restart(&c, Some(&app)) {
                     message_box("更新失败", &e);
@@ -29,32 +34,23 @@ pub fn download_and_restart(app: &AppHandle) {
     });
 }
 
-/// 读更新设置(下载 URL / 额外扫描目录 / 出站代理 / 更新源令牌 / 自动检查周期秒数);状态未就绪返回 None。
+/// 读更新设置(更新源模式 / 下载 URL / 额外扫描目录 / 出站代理 / 更新源令牌 / 自动检查周期秒数);状态未就绪返回 None。
 ///
-/// URL 回退与 GUI 命令(update_url)一致:配置为空/空白时用内置默认 GitHub
-/// Releases 地址——托盘「检查更新」报「已是最新」却放过线上新版,就是这里
-/// 原样返回 None、check_for_update 只扫了本地目录造成的。
+/// 模式解析与 GUI 命令(resolve_update_source)一致:配置空/未识别 = auto。
+/// URL 不再在读取侧补默认——空 URL 的「用内置 GitHub 地址」回退在
+/// `updater::resolve_source`(check_for_update 内)按模式统一处理,托盘与
+/// GUI 命令共用同一兜底,不会再出现两处语义漂移。
 ///
 /// 代理与令牌的 `${ENV}` 插值与空值清理与 GUI 命令(update_proxy/update_token)一致。
 pub fn read_update_settings(
     app: &AppHandle,
-) -> Option<(Option<String>, Option<String>, Option<String>, Option<String>, u64)> {
+) -> Option<(crate::updater::UpdateSource, Option<String>, Option<String>, Option<String>, Option<String>, u64)> {
     use tauri::Manager;
     let state: tauri::State<crate::AppState> = app.state();
     let cfg = state.gateway.config.lock().ok()?;
-    let url = cfg
-        .update
-        .url
-        .clone()
-        .map(|u| {
-            let t = u.trim().to_string();
-            if t.is_empty() {
-                crate::default_update_url().to_string()
-            } else {
-                t
-            }
-        })
-        .or_else(|| Some(crate::default_update_url().to_string()));
+    let source = crate::updater::UpdateSource::parse(
+        cfg.update.source.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    );
     let proxy = cfg
         .update
         .proxy
@@ -67,7 +63,14 @@ pub fn read_update_settings(
         .clone()
         .map(|t| crate::config::expand_env_str(t.trim()).trim().to_string())
         .filter(|t| !t.is_empty());
-    Some((url, cfg.update.local_dir.clone(), proxy, token, cfg.update.check_interval_secs()))
+    Some((
+        source,
+        cfg.update.url.clone(),
+        cfg.update.local_dir.clone(),
+        proxy,
+        token,
+        cfg.update.check_interval_secs(),
+    ))
 }
 
 /// Windows 消息框(托盘场景提示用;非 Windows 打日志)。

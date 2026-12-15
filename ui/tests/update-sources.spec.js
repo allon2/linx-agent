@@ -26,20 +26,50 @@ async function setupUpdate(page, extra = {}) {
 test('更新包来源卡片在更新页且不在设置页', async ({ page }) => {
   await setupUpdate(page);
   await expect(page.locator('#updateSourcesCard')).toBeVisible();
+  await expect(page.locator('#updateSourceSelect')).toBeVisible();
   await expect(page.locator('#updateUrlInput')).toBeVisible();
   await expect(page.locator('#updateLocalDirInput')).toBeVisible();
   await expect(page.locator('#updateIntervalInput')).toBeVisible();
   await expect(page.locator('#updateProxyInput')).toBeVisible();
   await expect(page.locator('#updateSaveBtn')).toBeVisible();
+  // 更新源下拉:四个选项 = 自动模式(默认)/ GitHub / CNB / 自定义 URL。
+  const opts = await page.locator('#updateSourceSelect option').allTextContents();
+  expect(opts).toHaveLength(4);
+  expect(opts[0]).toContain('自动');
+  expect(opts[1]).toContain('GitHub');
+  expect(opts[2]).toContain('CNB');
+  expect(opts[3]).toContain('自定义');
   // 设置页没有更新包来源卡片(挪走后不重复)。
   await page.locator('button[data-tab="settings"]').click();
   await expect(page.locator('#settingsForm')).not.toContainText('更新包来源');
 });
 
+// 更新源下拉:缺省 = 自动模式回显;选 GitHub/CNB 置灰 URL;保存后配置里
+// source 反映选择;配置里的非识别值回显为自动模式。
+test('更新源下拉:默认自动模式,选内置源置灰 URL,保存写 source', async ({ page }) => {
+  await setupUpdate(page);
+  // 无 source 配置(老配置)回显 = 自动模式。
+  await expect(page.locator('#updateSourceSelect')).toHaveValue('auto');
+  // 切 GitHub → URL 置灰(内置地址不消费 URL 字段);切回自动恢复。
+  await page.locator('#updateSourceSelect').selectOption('github');
+  await expect(page.locator('#updateUrlInput')).toBeDisabled();
+  await page.locator('#updateSourceSelect').selectOption('cnb');
+  await expect(page.locator('#updateUrlInput')).toBeDisabled();
+  await page.locator('#updateSourceSelect').selectOption('custom');
+  await expect(page.locator('#updateUrlInput')).toBeEnabled();
+  // 保存:source 落配置。
+  await page.locator('#updateSourceSelect').selectOption('github');
+  await page.locator('#updateSaveBtn').click();
+  await page.waitForFunction(() => window.__SAVED_CFG__ || null);
+  const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
+  expect(upd.source).toBe('github');
+});
+
 test('更新包来源:回显配置值,保存后 save_config 收到改动', async ({ page }) => {
   await setupUpdate(page, {
-    update: { url: 'https://example.com/rel', local_dir: 'D:/pkgs', check_interval_hours: 12, proxy: 'http://127.0.0.1:7890', token: 'cnb-tok-1' },
+    update: { source: 'cnb', url: 'https://example.com/rel', local_dir: 'D:/pkgs', check_interval_hours: 12, proxy: 'http://127.0.0.1:7890', token: 'cnb-tok-1' },
   });
+  await expect(page.locator('#updateSourceSelect')).toHaveValue('cnb');
   await expect(page.locator('#updateUrlInput')).toHaveValue('https://example.com/rel');
   await expect(page.locator('#updateLocalDirInput')).toHaveValue('D:/pkgs');
   await expect(page.locator('#updateIntervalInput')).toHaveValue('12');
@@ -47,6 +77,7 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   // 令牌回显(密码框掩码显示,但值可读出用于保存)。
   await expect(page.locator('#updateTokenInput')).toHaveValue('cnb-tok-1');
   // 改动 + 保存:save_config 收到的 update 段反映新值。
+  await page.locator('#updateSourceSelect').selectOption('custom');
   await page.locator('#updateUrlInput').fill('https://new.example.com/rel');
   await page.locator('#updateIntervalInput').fill('0');
   await page.locator('#updateProxyInput').fill('socks5://127.0.0.1:1080');
@@ -54,6 +85,7 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
+  expect(upd.source).toBe('custom');
   expect(upd.url).toBe('https://new.example.com/rel');
   expect(upd.local_dir).toBe('D:/pkgs');
   expect(upd.check_interval_hours).toBe(0);
@@ -88,10 +120,9 @@ test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(�
   const urlPh = await page.locator('#updateUrlInput').getAttribute('placeholder');
   const dirPh = await page.locator('#updateLocalDirInput').getAttribute('placeholder');
   const proxyPh = await page.locator('#updateProxyInput').getAttribute('placeholder');
-  // URL 占位 = 自动模式提示(GitHub 优先、失败转 CNB);目录占位 = 路径示例;
-  // 代理占位 = 地址示例,互不串。
+  // URL 占位 = 自定义模式提示;目录占位 = 路径示例;代理占位 = 地址示例,互不串。
   expect(urlPh).toContain('https://github.com/allon2/linx-agent/releases');
-  expect(urlPh).toContain('自动模式');
+  expect(urlPh).toContain('自定义');
   expect(dirPh.replace(/\\/g, '/')).toContain('target/release');
   expect(proxyPh).toContain('http://127.0.0.1:7890');
   // 不应出现未翻译的键名。
@@ -140,8 +171,10 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
   // 删除的代理必须显式传空串(直连),不能传 undefined(后端会回落配置旧值)。
   // 令牌同语义:表单没动 = 空串显式传(配置里也没有,None 与 "" 后端等价)。
+  // source 同语义:下拉默认 auto,显式传"auto"(后端 Some("")= 回落配置,
+  // 这里配置也没有,auto 与空串等价——按表单当前值传)。
   let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
-  expect(calls[0]).toEqual({ cmd: 'check_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
+  expect(calls[0]).toEqual({ cmd: 'check_update', source: 'auto', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
   // 「更新并重启」:无更新时不弹确认、不调 apply_update。
   await page.locator('#updateRestartBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
@@ -162,5 +195,38 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   const apply = calls.filter((c) => c.cmd === 'apply_update');
   expect(apply).toHaveLength(1);
-  expect(apply[0]).toEqual({ cmd: 'apply_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
+  expect(apply[0]).toEqual({ cmd: 'apply_update', source: 'auto', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
+});
+
+// 更新源模式随表单当前值传给后端:未保存就点「检查更新」也要按下拉当前值跑
+// (选 GitHub = 只用 GitHub,不回退;选 CNB = 只用镜像)。
+test('检查更新带下拉当前值:切到 github/cnb 未保存也按该模式传 source', async ({ page }) => {
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: [],
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { source: null, url: null, local_dir: null, check_interval_hours: 24 },
+    },
+    check_update: async (args) => {
+      window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
+      window.__UPD_CALLS__.push({ cmd: 'check_update', ...args });
+      return { available: false };
+    },
+  });
+  await page.locator('button[data-tab="update"]').click();
+  await page.locator('#updateSourceSelect').selectOption('github');
+  await page.locator('#checkUpdateBtn').click();
+  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
+  expect(calls[0].source).toBe('github');
+  // 再切 CNB(不保存),再次检查也按新值传。
+  await page.locator('#updateSourceSelect').selectOption('cnb');
+  await page.locator('#checkUpdateBtn').click();
+  calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
+  expect(calls[1].source).toBe('cnb');
 });

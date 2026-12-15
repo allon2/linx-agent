@@ -189,11 +189,15 @@
                 <button class="btn ghost" id="copyBugInfoBtn" data-i18n="btn_copy_bug_info">复制诊断信息</button>
               </div>
             </div>
-            <!-- 更新包来源:下载 URL / 扫描目录 / 检查周期,带独立保存按钮 -->
+            <!-- 更新包来源:更新源下拉 / 下载 URL / 扫描目录 / 检查周期,带独立保存按钮 -->
             <div class="card update-card" id="updateSourcesCard">
               <h3 data-i18n="update_url_title">更新包来源</h3>
               <div class="update-source-field">
-                <label data-i18n="update_url">下载 URL(留空 = 自动模式:GitHub 优先,失败自动转 CNB 镜像)</label>
+                <label data-i18n="update_source">更新源</label>
+                <select id="updateSourceSelect"></select>
+              </div>
+              <div class="update-source-field">
+                <label data-i18n="update_url">下载 URL(更新源 = 自定义时使用;留空 = 内置 GitHub 地址)</label>
                 <input id="updateUrlInput" />
               </div>
               <div class="update-source-field">
@@ -212,6 +216,7 @@
                 <label data-i18n="update_token">访问令牌(CNB 更新源/自动模式必填,只用 GitHub 留空)</label>
                 <input id="updateTokenInput" type="password" autocomplete="off" />
               </div>
+              <p class="hint" data-i18n="update_source_hint"></p>
               <p class="hint" data-i18n="update_check_interval_hint"></p>
               <p class="hint" data-i18n="update_proxy_hint"></p>
               <p class="hint" data-i18n="update_token_hint"></p>

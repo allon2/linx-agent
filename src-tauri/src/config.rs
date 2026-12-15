@@ -133,7 +133,12 @@ impl Default for GuiConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UpdateConfig {
-    /// 新版本 exe 的下载 URL(留空 = 用内置 GitHub Releases 地址查最新版)。
+    /// 更新源模式:`auto`(缺省,GitHub 优先失败转 CNB 镜像)/`github`(只用
+    /// GitHub)/`cnb`(只用 CNB 镜像)/`custom`(用 `url` 原值)。`None`/空/
+    /// 未识别值 = `auto`,与下拉框出现之前的老配置完全兼容。
+    pub source: Option<String>,
+    /// 新版本 exe 的下载 URL(`source = custom` 时使用;其余模式留作自定义
+    /// 地址,自动模式下 GitHub Releases 地址保留失败转 CNB 的回退)。
     pub url: Option<String>,
     /// 额外的更新包扫描目录(如 `F:/pythonlogs/agent/src-tauri/target/release`);
     /// 留空 = 只扫 exe 所在目录与启动来源目录。
@@ -146,15 +151,15 @@ pub struct UpdateConfig {
     /// 与下载(releases 资产)都经它发出。
     pub proxy: Option<String>,
     /// 更新源访问令牌(Bearer)。CNB(cnb.cool)的 release API 一律要求认证
-    /// (公开仓库匿名也 401,实测),把「下载 URL」填成 CNB Releases 地址时
-    /// 需在此填 CNB 访问令牌(个人设置→访问令牌,勾 repo-contents 读);
-    /// GitHub 源无需令牌,留空即可。支持 `${ENV}` 插值。
+    /// (公开仓库匿名也 401,实测),「更新源」选 CNB/自动模式时需在此填 CNB
+    /// 访问令牌(个人设置→访问令牌,勾 repo-contents 读);只用 GitHub 无需
+    /// 令牌,留空即可。支持 `${ENV}` 插值。
     pub token: Option<String>,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { url: None, local_dir: None, check_interval_hours: None, proxy: None, token: None }
+        Self { source: None, url: None, local_dir: None, check_interval_hours: None, proxy: None, token: None }
     }
 }
 

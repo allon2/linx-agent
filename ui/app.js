@@ -306,6 +306,7 @@ function updateSourceOverrides() {
     return elx ? elx.value : undefined;
   };
   return {
+    source: val("updateSourceSelect"),
     url: val("updateUrlInput"),
     localDir: val("updateLocalDirInput"),
     proxy: val("updateProxyInput"),
@@ -401,16 +402,39 @@ async function updateAndRestart() {
   }
 }
 
-// 渲染更新页的「更新包来源」卡片(下载 URL / 扫描目录 / 检查周期 / 更新代理)。
-// 与版本信息一起在切到更新页时刷新;输入改动只写 cfg,点「保存配置」才落盘。
+// 渲染更新页的「更新包来源」卡片(更新源下拉 / 下载 URL / 扫描目录 / 检查周期 /
+// 更新代理 / 令牌)。与版本信息一起在切到更新页时刷新;输入改动只写 cfg,
+// 点「保存配置」才落盘。
 function renderUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
+  const upd = cfg.update || (cfg.update = { source: null, url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
+  const srcSelect = document.getElementById("updateSourceSelect");
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
   const tokenInput = document.getElementById("updateTokenInput");
-  if (!urlInput || urlInput.dataset.bound) return; // 只绑定一次,重填值即可
+  if (!srcSelect || srcSelect.dataset.bound) return; // 只绑定一次,重填值即可
+  srcSelect.dataset.bound = "1";
+  // 更新源下拉:自动模式 / GitHub / CNB / 自定义 URL(与后端 UpdateSource 对应)。
+  [
+    ["auto", "update_source_auto"],
+    ["github", "update_source_github"],
+    ["cnb", "update_source_cnb"],
+    ["custom", "update_source_custom"],
+  ].forEach(([v, key]) => {
+    const opt = document.createElement("option");
+    opt.value = v;
+    opt.textContent = t(key);
+    srcSelect.appendChild(opt);
+  });
+  srcSelect.addEventListener("change", () => {
+    upd.source = srcSelect.value || null;
+    // 固定内置地址的模式(GitHub/CNB)不消费 URL 字段,置灰提示;
+    // 自动/自定义模式恢复可编辑。
+    const fixed = srcSelect.value === "github" || srcSelect.value === "cnb";
+    urlInput.disabled = fixed;
+    urlInput.classList.toggle("disabled", fixed);
+  });
   urlInput.dataset.bound = "1";
   urlInput.placeholder = t("update_url_placeholder");
   urlInput.addEventListener("input", () => (upd.url = urlInput.value.trim() || null));
@@ -447,12 +471,22 @@ function renderUpdateSources() {
 // 把 cfg.update 的当前值填进「更新包来源」输入框(每次切到更新页都刷新,
 // 避免别处保存后显示陈旧值;正在输入的焦点不覆盖)。
 function fillUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
+  const upd = cfg.update || (cfg.update = { source: null, url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
+  const srcSelect = document.getElementById("updateSourceSelect");
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
   const tokenInput = document.getElementById("updateTokenInput");
+  // 回显模式:配置空(null/undefined/未识别值)= 自动模式(与后端 parse 一致)。
+  const mode = ["github", "cnb", "custom"].includes(upd.source) ? upd.source : "auto";
+  if (srcSelect) srcSelect.value = mode;
+  // 固定内置地址的模式 URL 字段置灰(值保留在配置里不动,切回来还在)。
+  const fixed = mode === "github" || mode === "cnb";
+  if (urlInput) {
+    urlInput.disabled = fixed;
+    urlInput.classList.toggle("disabled", fixed);
+  }
   if (document.activeElement !== urlInput) urlInput.value = upd.url ?? "";
   if (document.activeElement !== dirInput) dirInput.value = upd.local_dir ?? "";
   if (document.activeElement !== intervalInput)

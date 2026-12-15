@@ -1148,14 +1148,21 @@ async fn check_update(
     url: Option<String>,
     local_dir: Option<String>,
     token: Option<String>,
+    source: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
+    let src = resolve_update_source(source, update_source(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     let token = resolve_update_override(token, None, update_token(&state));
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        match updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref(), token.as_deref()) {
+        match updater::check_for_update(
+            src,
+            url.as_deref(),
+            &dirs,
+            proxy.as_deref(),
+            token.as_deref(),
+        ) {
             Ok(Some(c)) => Ok(serde_json::json!({
                 "available": true,
                 "build_ts": c.build_ts,
@@ -1187,8 +1194,9 @@ async fn apply_update(
     url: Option<String>,
     local_dir: Option<String>,
     token: Option<String>,
+    source: Option<String>,
 ) -> Result<(), String> {
-    let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
+    let src = resolve_update_source(source, update_source(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     let token = resolve_update_override(token, None, update_token(&state));
@@ -1196,7 +1204,7 @@ async fn apply_update(
     let res = tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
         let candidate =
-            updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref(), token.as_deref())?
+            updater::check_for_update(src, url.as_deref(), &dirs, proxy.as_deref(), token.as_deref())?
             .ok_or("没有可用的新版本")?;
         eprintln!(
             "[updater] 应用更新: {} (编译时间 {})",
@@ -1267,32 +1275,35 @@ async fn apply_downloaded(
     res.map_err(|e| format!("应用更新线程失败: {e}"))?
 }
 
-/// 更新设置:下载 URL。
+/// 更新设置:更新源模式(配置的 `update.source`:auto/github/cnb/custom)。
 ///
-/// 留空时用内置默认(GitHub Releases 页面地址,更新器认这种地址:调 API 查
-/// 最新发布、按平台挑资产、按编译时间戳比对后再下载)。
-fn update_url(state: &AppState) -> Option<String> {
+/// 原样返回(trim 后为空 = None),解析成枚举留给 `resolve_update_source`——
+/// `None`/未识别值回退 Auto 的规则在 updater::UpdateSource::parse 里,托盘与
+/// GUI 命令共用同一兜底。
+fn update_source(state: &AppState) -> Option<String> {
     state
         .gateway
         .config
         .lock()
         .ok()
-        .and_then(|c| c.update.url.clone())
-        .map(|u| {
-            let t = u.trim().to_string();
-            if t.is_empty() {
-                default_update_url().to_string()
-            } else {
-                t
-            }
-        })
-        .or_else(|| Some(default_update_url().to_string()))
+        .and_then(|c| c.update.source.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
-/// 内置默认更新来源:GitHub Releases 页面(用户可在配置里覆盖)。
-/// 托盘路径(tray_update::read_update_settings)与 GUI 命令共用同一回退。
-pub(crate) fn default_update_url() -> &'static str {
-    "https://github.com/allon2/linx-agent/releases"
+/// 表单覆盖的模式与配置模式合成:传了覆盖值(Some)trim 后用表单的(空串 =
+/// 表单没选,回落配置);未传(None,托盘路径)回落配置。两边都没有 → Auto。
+/// 注意 `Some("")` 与 `None` 语义不同——前者是"用户把表单清空了",
+/// 后者是"调用方没带表单"(托盘没有表单)。
+fn resolve_update_source(ovr: Option<String>, fallback: Option<String>) -> updater::UpdateSource {
+    let effective = match ovr {
+        Some(v) => {
+            let t = v.trim().to_string();
+            if t.is_empty() { fallback } else { Some(t) }
+        }
+        None => fallback,
+    };
+    updater::UpdateSource::parse(effective.as_deref())
 }
 
 /// 更新设置:额外扫描目录(配置的 update.local_dir)。
