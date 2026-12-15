@@ -6,10 +6,17 @@
 # 孤儿提交,源码与 issue 都在 GitHub。release 产物由 release.yml 的
 # sync-cnb job 直传(三步 REST API)。
 #
-# 本 workflow(仅手动触发):把一个仅含 README.md 的孤儿提交强推为 CNB 的
-# main——覆盖并**删除**历史上同步过的完整代码历史;stub 每次重建(内容+
-# 作者+日期固定,SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main
-# 的代码;再把全部 v*/build-* 标签强推到 CNB。
+# 本 workflow(随 Release 串行):监听 release.yml 的 workflow_run 事件,
+# 在 Release 整条流水线(6 平台编译 → 发布 Release → 同步产物)跑完且成功后
+# 才执行——
+#   1. 把一个仅含 README.md 的孤儿提交强推为 CNB 的 main——覆盖并**删除**
+#      历史上同步过的完整代码历史;stub 每次重建(内容+作者+日期固定,
+#      SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main 的代码;
+#   2. 把全部 v*/build-* 标签强推到 CNB(含本次 Release 刚创建的 tag——
+#      旧方案随 push 并行跑,push 时刻新 tag 还没建,要等下一次 push 才镜像)。
+# workflow_run 触发的 run 与被监听的 run 显示为两条记录,但时序严格串行:
+# Release 全绿 → Sync CNB mirror。workflow_run 事件只在默认分支上的
+# workflow 文件生效(本仓库即 main)。
 # 用裸 git push(凭据走 Authorization header 的 Basic 形式,username=cnb、
 # password=CNB_TOKEN,CNB 的令牌即以此方式做 git 认证,Git Username 固定为
 # cnb)。零第三方 action、零 docker 依赖。
@@ -17,15 +24,17 @@
 # 前置:GitHub repo secret CNB_TOKEN = CNB 个人设置→访问令牌 令牌值,
 #       勾 repo-code 读写(git push 需要)、repo-release 读写(release.yml 直传产物用)。
 #
-# —— 2026-12-15 起不再随 push 自动运行:标签+stub 同步已并入 release.yml 的
-# sync-cnb job(发布成功后串行执行,一次推送只出一条 workflow 记录;且旧方案
-# push 时刻新 tag 还没建,标签同步要等下一次 push 才补上,时序是错的)。
-# 本文件仅保留手动触发(workflow_dispatch)作补同步入口:CNB 侧被手动动过、
-# 或从旧版迁移时在 Actions 页 → Sync CNB mirror → Run workflow。
+# —— 触发:release.yml 跑完(成功)后串行执行;workflow_dispatch 保留作
+# 手动补同步入口(CNB 侧被手动动过、或从旧版迁移时在 Actions 页 →
+# Sync CNB mirror → Run workflow)。
 
 name: Sync CNB mirror
 
 on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
 
 concurrency:
@@ -38,12 +47,17 @@ permissions:
 jobs:
   sync:
     name: 镜像 tags 到 CNB(main 仅为 README 占位)
-    if: ${{ github.repository == 'allon2/linx-agent' }}
+    # workflow_run 触发时只在被监听的 Release run 成功后继续(失败/取消不镜像,
+    # 避免把没有产物的 tag 推过去);手动触发(workflow_run 为空)直接跑。
+    if: ${{ github.repository == 'allon2/linx-agent' && (github.event.workflow_run == null || github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
+          # workflow_run 事件默认检出默认分支;ref 指到触发 Release 的那个
+          # commit,保证标签清单与刚发布的版本一致(manual 触发仍为默认分支)。
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           fetch-depth: 0 # 全量历史 + 全部 tag:标签清单必须完整
 
       - name: 重建 stub main 并推送全部标签到 CNB
