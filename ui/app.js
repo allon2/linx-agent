@@ -418,12 +418,14 @@ function renderUpdateSources() {
   const proxyInput = document.getElementById("updateProxyInput");
   if (!srcSelect || srcSelect.dataset.bound) return; // 只绑定一次,重填值即可
   srcSelect.dataset.bound = "1";
-  // 更新源下拉:自动模式 / GitHub / CNB / 自定义 URL(与后端 UpdateSource 对应)。
+  // 更新源下拉:自动模式 / GitHub / CNB(与后端 UpdateSource 对应)。
+  // 「自定义 URL」已删:custom 与 auto 的解析分支完全相同(URL 原值 + GitHub
+  // 地址保留回退,resolve_source 里两分支同代码)——auto + 填 URL 就是它,
+  // 独立选项徒增困惑。老配置存过 custom 的回显归 auto(行为不变)。
   [
     ["auto", "update_source_auto"],
     ["github", "update_source_github"],
     ["cnb", "update_source_cnb"],
-    ["custom", "update_source_custom"],
   ].forEach(([v, key]) => {
     const opt = document.createElement("option");
     opt.value = v;
@@ -476,7 +478,8 @@ function fillUpdateSources() {
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
   // 回显模式:配置空(null/undefined/未识别值)= 自动模式(与后端 parse 一致)。
-  const mode = ["github", "cnb", "custom"].includes(upd.source) ? upd.source : "auto";
+  // 老配置存过 custom 的也归 auto(custom 选项已删;auto + URL 字段行为等价)。
+  const mode = ["github", "cnb"].includes(upd.source) ? upd.source : "auto";
   if (srcSelect) srcSelect.value = mode;
   // 固定内置地址的模式 URL 字段置灰(值保留在配置里不动,切回来还在)。
   const fixed = mode === "github" || mode === "cnb";

@@ -641,6 +641,10 @@ fn get_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, St
             "start_minimized": cfg.gui.start_minimized,
         }),
         "update": serde_json::json!({
+            // 更新源模式:必须回传——缺了的话 GUI 草稿里是 undefined,回显归
+            // auto(表现为"选了 CNB 重启后显示自动模式"),此时点保存还会把
+            // 已存的 source 洗掉。
+            "source": cfg.update.source,
             "url": cfg.update.url,
             "local_dir": cfg.update.local_dir,
             "check_interval_hours": cfg.update.check_interval_hours,

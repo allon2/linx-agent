@@ -32,30 +32,31 @@ test('更新包来源卡片在更新页且不在设置页', async ({ page }) => 
   await expect(page.locator('#updateIntervalInput')).toBeVisible();
   await expect(page.locator('#updateProxyInput')).toBeVisible();
   await expect(page.locator('#updateSaveBtn')).toBeVisible();
-  // 更新源下拉:四个选项 = 自动模式(默认)/ GitHub / CNB / 自定义 URL。
+  // 更新源下拉:三个选项 = 自动模式(默认)/ GitHub / CNB(「自定义 URL」
+  // 已删,与 auto 行为等价)。
   const opts = await page.locator('#updateSourceSelect option').allTextContents();
-  expect(opts).toHaveLength(4);
+  expect(opts).toHaveLength(3);
   expect(opts[0]).toContain('自动');
   expect(opts[1]).toContain('GitHub');
   expect(opts[2]).toContain('CNB');
-  expect(opts[3]).toContain('自定义');
   // 设置页没有更新包来源卡片(挪走后不重复)。
   await page.locator('button[data-tab="settings"]').click();
   await expect(page.locator('#settingsForm')).not.toContainText('更新包来源');
 });
 
 // 更新源下拉:缺省 = 自动模式回显;选 GitHub/CNB 置灰 URL;保存后配置里
-// source 反映选择;配置里的非识别值回显为自动模式。
+// source 反映选择;URL 恢复可编辑走「自动模式」(custom 选项已删)。
 test('更新源下拉:默认自动模式,选内置源置灰 URL,保存写 source', async ({ page }) => {
   await setupUpdate(page);
   // 无 source 配置(老配置)回显 = 自动模式。
   await expect(page.locator('#updateSourceSelect')).toHaveValue('auto');
-  // 切 GitHub → URL 置灰(内置地址不消费 URL 字段);切回自动恢复。
+  // 切 GitHub → URL 置灰(内置地址不消费 URL 字段);切 CNB 同样置灰;
+  // 切回自动恢复可编辑。
   await page.locator('#updateSourceSelect').selectOption('github');
   await expect(page.locator('#updateUrlInput')).toBeDisabled();
   await page.locator('#updateSourceSelect').selectOption('cnb');
   await expect(page.locator('#updateUrlInput')).toBeDisabled();
-  await page.locator('#updateSourceSelect').selectOption('custom');
+  await page.locator('#updateSourceSelect').selectOption('auto');
   await expect(page.locator('#updateUrlInput')).toBeEnabled();
   // 保存:source 落配置。
   await page.locator('#updateSourceSelect').selectOption('github');
@@ -63,6 +64,28 @@ test('更新源下拉:默认自动模式,选内置源置灰 URL,保存写 source
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
   expect(upd.source).toBe('github');
+});
+
+// 回归(2026-12-15):get_status 的 update 段曾漏 source 字段——配置里存的
+// cnb 重启后回显成自动模式,再点保存把 source 洗掉。get_status 回传 source
+// 后,重启(重新 loadAll)必须原样回显。
+test('重启回显:get_status 带 source 时下拉原样回显(不再归 auto)', async ({ page }) => {
+  await setupUpdate(page, {
+    update: { source: 'cnb', url: null, local_dir: null, check_interval_hours: 24 },
+  });
+  await expect(page.locator('#updateSourceSelect')).toHaveValue('cnb');
+  // 模拟重启:reload 回默认页,重新 loadAll(get_status 再来一遍,source 仍是
+  // cnb),再点「更新」tab 渲染下拉——值必须还是 cnb。
+  await page.reload();
+  await page.locator('button[data-tab="update"]').click();
+  await expect(page.locator('#updateSourceSelect')).toHaveValue('cnb');
+  // 老配置存过 custom(已删选项):回显归 auto,行为等价(URL 保留可编辑)。
+  await setupUpdate(page, {
+    update: { source: 'custom', url: 'https://example.com/rel', check_interval_hours: 24 },
+  });
+  await expect(page.locator('#updateSourceSelect')).toHaveValue('auto');
+  await expect(page.locator('#updateUrlInput')).toHaveValue('https://example.com/rel');
+  await expect(page.locator('#updateUrlInput')).toBeEnabled();
 });
 
 test('更新包来源:回显配置值,保存后 save_config 收到改动', async ({ page }) => {
@@ -74,15 +97,16 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   await expect(page.locator('#updateLocalDirInput')).toHaveValue('D:/pkgs');
   await expect(page.locator('#updateIntervalInput')).toHaveValue('12');
   await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
-  // 改动 + 保存:save_config 收到的 update 段反映新值。
-  await page.locator('#updateSourceSelect').selectOption('custom');
+  // 改动 + 保存:save_config 收到的 update 段反映新值。cnb 置灰 URL,先切回
+  // auto(URL 可编辑)填直链 = 自动模式的自定义地址(custom 选项已删)。
+  await page.locator('#updateSourceSelect').selectOption('auto');
   await page.locator('#updateUrlInput').fill('https://new.example.com/rel');
   await page.locator('#updateIntervalInput').fill('0');
   await page.locator('#updateProxyInput').fill('socks5://127.0.0.1:1080');
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
-  expect(upd.source).toBe('custom');
+  expect(upd.source).toBe('auto'); // 切回 auto 后保存
   expect(upd.url).toBe('https://new.example.com/rel');
   expect(upd.local_dir).toBe('D:/pkgs');
   expect(upd.check_interval_hours).toBe(0);

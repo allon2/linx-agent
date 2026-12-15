@@ -1143,16 +1143,15 @@ pub(crate) fn default_github_update_url() -> &'static str {
 /// - `Auto`(缺省:`None`/空/未识别值):GitHub 优先,查询/下载失败自动转
 ///   CNB 镜像;显式填了 URL 时以 URL 为准(是 GitHub Releases 地址则保留
 ///   回退,其余不回退)——与「下拉框出现之前只有 url 字段」的老配置完全兼容。
+///   老配置存过的 `custom` 与 Auto 的解析分支本就相同(URL 原值 + GitHub
+///   地址保留回退),选项删除后 parse 把 `custom` 归入 Auto,行为零变化。
 /// - `Github`:只用内置 GitHub Releases 地址,失败不回退(排除 CNB 因素排查)。
 /// - `Cnb`:只用内置 CNB 镜像地址(匿名即可用,令牌可选),没有第二跳。
-/// - `Custom`:用「下载 URL」字段的原值(任意 Releases 页/直链);GitHub
-///   地址保留自动回退,其余不回退;留空退化为自动模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateSource {
     Auto,
     Github,
     Cnb,
-    Custom,
 }
 
 impl UpdateSource {
@@ -1162,7 +1161,7 @@ impl UpdateSource {
         match s.map(str::trim).filter(|s| !s.is_empty()) {
             Some(v) if v.eq_ignore_ascii_case("github") => Self::Github,
             Some(v) if v.eq_ignore_ascii_case("cnb") => Self::Cnb,
-            Some(v) if v.eq_ignore_ascii_case("custom") => Self::Custom,
+            // `custom` 是已删除的旧选项,与 Auto 行为等价,归 Auto。
             _ => Self::Auto,
         }
     }
@@ -1178,13 +1177,8 @@ fn resolve_source(source: UpdateSource, url: Option<&str>) -> (String, bool) {
         UpdateSource::Github => (default_github_update_url().to_string(), false),
         // CNB 模式:同上,固定内置镜像(匿名网页通道可用,令牌可选)。
         UpdateSource::Cnb => (default_cnb_update_url().to_string(), false),
-        // 自定义模式:URL 原样使用(GitHub 地址保留回退,与老行为一致);
-        // 留空没有自定义对象,退化为自动模式。
-        UpdateSource::Custom => match custom {
-            Some(u) => (u.to_string(), should_fallback_to_cnb(u)),
-            None => (default_github_update_url().to_string(), true),
-        },
-        // 自动模式:填了 URL 以 URL 为准,否则内置 GitHub + 回退。
+        // 自动模式:填了 URL 以 URL 为准(原值,GitHub 地址保留回退——与老
+        // 行为/已删的 custom 选项一致),否则内置 GitHub + 回退。
         UpdateSource::Auto => match custom {
             Some(u) => (u.to_string(), should_fallback_to_cnb(u)),
             None => (default_github_update_url().to_string(), true),
@@ -2154,7 +2148,7 @@ mod tests {
     }
 
     /// 更新源模式解析:大小写/空白容忍,空/None/未识别回退 Auto(老配置
-    /// 无 source 字段 = 自动模式)。
+    /// 无 source 字段 = 自动模式);`custom` 是已删选项,归 Auto(行为等价)。
     #[test]
     fn update_source_parse() {
         assert_eq!(UpdateSource::parse(None), UpdateSource::Auto);
@@ -2164,12 +2158,12 @@ mod tests {
         assert_eq!(UpdateSource::parse(Some("auto")), UpdateSource::Auto);
         assert_eq!(UpdateSource::parse(Some(" GitHub ")), UpdateSource::Github);
         assert_eq!(UpdateSource::parse(Some("CNB")), UpdateSource::Cnb);
-        assert_eq!(UpdateSource::parse(Some("Custom")), UpdateSource::Custom);
+        assert_eq!(UpdateSource::parse(Some("Custom")), UpdateSource::Auto);
     }
 
     /// 按模式解析实际地址与回退开关:Github/Cnb 忽略 URL 字段固定内置地址、
-    /// 不回退;Custom 用 URL 原值(GitHub 地址保留回退);Custom/Auto 留空 =
-    /// 内置 GitHub + 回退;Auto 填了 URL 以 URL 为准(回退按地址形态)。
+    /// 不回退;Auto 用 URL 原值(GitHub 地址保留回退),留空 = 内置 GitHub +
+    /// 回退(老 custom 选项已并入 Auto,两分支本就同代码)。
     #[test]
     fn resolve_source_by_mode() {
         // GitHub 模式:URL 字段被忽略,固定内置地址,不回退。
@@ -2182,35 +2176,31 @@ mod tests {
             resolve_source(UpdateSource::Cnb, None),
             (default_cnb_update_url().to_string(), false)
         );
-        // Custom:URL 原样;GitHub 地址保留回退,直链/CNB 地址不回退。
+        // Auto:填了 URL 以 URL 为准(原值;GitHub 地址保留回退,直链/CNB 地址不回退)。
         assert_eq!(
-            resolve_source(UpdateSource::Custom, Some("https://github.com/a/b/releases")),
+            resolve_source(UpdateSource::Auto, Some("https://github.com/a/b/releases")),
             (
                 "https://github.com/a/b/releases".to_string(),
                 true
             )
         );
         assert_eq!(
-            resolve_source(UpdateSource::Custom, Some(" https://example.com/pkg.exe ")),
+            resolve_source(UpdateSource::Auto, Some(" https://example.com/pkg.exe ")),
             ("https://example.com/pkg.exe".to_string(), false)
         );
-        // Custom 留空(None/空串):退化为自动模式(内置 GitHub + 回退)。
-        assert_eq!(
-            resolve_source(UpdateSource::Custom, None),
-            (default_github_update_url().to_string(), true)
-        );
-        assert_eq!(
-            resolve_source(UpdateSource::Custom, Some("  ")),
-            (default_github_update_url().to_string(), true)
-        );
-        // Auto:填了 URL 以 URL 为准(回退按地址形态);留空 = 内置 GitHub + 回退。
-        assert_eq!(
-            resolve_source(UpdateSource::Auto, Some(default_cnb_update_url())),
-            (default_cnb_update_url().to_string(), false)
-        );
+        // Auto 留空(None/空串):内置 GitHub + 回退。
         assert_eq!(
             resolve_source(UpdateSource::Auto, None),
             (default_github_update_url().to_string(), true)
+        );
+        assert_eq!(
+            resolve_source(UpdateSource::Auto, Some("  ")),
+            (default_github_update_url().to_string(), true)
+        );
+        // Auto:显式 CNB 地址不回退(已在镜像上)。
+        assert_eq!(
+            resolve_source(UpdateSource::Auto, Some(default_cnb_update_url())),
+            (default_cnb_update_url().to_string(), false)
         );
     }
 

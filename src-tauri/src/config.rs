@@ -134,11 +134,12 @@ impl Default for GuiConfig {
 #[serde(default)]
 pub struct UpdateConfig {
     /// 更新源模式:`auto`(缺省,GitHub 优先失败转 CNB 镜像)/`github`(只用
-    /// GitHub)/`cnb`(只用 CNB 镜像)/`custom`(用 `url` 原值)。`None`/空/
-    /// 未识别值 = `auto`,与下拉框出现之前的老配置完全兼容。
+    /// GitHub)/`cnb`(只用 CNB 镜像)。`None`/空/未识别值 = `auto`,与下拉框
+    /// 出现之前的老配置完全兼容(旧选项 `custom` 与 auto 行为等价,删除后
+    /// parse 归 auto)。
     pub source: Option<String>,
-    /// 新版本 exe 的下载 URL(`source = custom` 时使用;其余模式留作自定义
-    /// 地址,自动模式下 GitHub Releases 地址保留失败转 CNB 的回退)。
+    /// 新版本 exe 的下载 URL(自动模式下作为自定义地址使用:GitHub Releases
+    /// 地址保留失败转 CNB 的回退;选 GitHub/CNB 固定源时留作备用,切回自动还在)。
     pub url: Option<String>,
     /// 额外的更新包扫描目录(如 `F:/pythonlogs/agent/src-tauri/target/release`);
     /// 留空 = 只扫 exe 所在目录与启动来源目录。
