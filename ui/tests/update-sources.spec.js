@@ -120,15 +120,37 @@ test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(�
   const urlPh = await page.locator('#updateUrlInput').getAttribute('placeholder');
   const dirPh = await page.locator('#updateLocalDirInput').getAttribute('placeholder');
   const proxyPh = await page.locator('#updateProxyInput').getAttribute('placeholder');
-  // URL 占位 = 自定义模式提示;目录占位 = 路径示例;代理占位 = 地址示例,互不串。
-  expect(urlPh).toContain('https://github.com/allon2/linx-agent/releases');
-  expect(urlPh).toContain('自定义');
+  // URL 占位 = 下拉选内置地址/直链提示;目录占位 = 路径示例;代理占位 = 地址示例,互不串。
+  expect(urlPh).toContain('GitHub');
+  expect(urlPh).toContain('CNB');
   expect(dirPh.replace(/\\/g, '/')).toContain('target/release');
   expect(proxyPh).toContain('http://127.0.0.1:7890');
   // 不应出现未翻译的键名。
   expect(urlPh).not.toMatch(/^update_/);
   expect(dirPh).not.toMatch(/^update_/);
   expect(proxyPh).not.toMatch(/^update_/);
+});
+
+// 下载 URL 下拉预设:datalist 提供内置 GitHub / CNB 地址,选中即填入输入框
+// (组合框 = 可选可输,直链照常手工输入)。
+test('下载 URL 下拉预设:datalist 含内置 GitHub/CNB 地址,选中后保存写配置', async ({ page }) => {
+  await setupUpdate(page);
+  // datalist 挂在输入框上,两个预设 option。
+  const listId = await page.locator('#updateUrlInput').getAttribute('list');
+  expect(listId).toBe('updateUrlPresets');
+  const presets = await page.locator('#updateUrlPresets option').evaluateAll(
+    (opts) => opts.map((o) => o.value)
+  );
+  expect(presets).toEqual([
+    'https://github.com/allon2/linx-agent/releases',
+    'https://cnb.cool/allon2-2026/linx-agent/-/releases',
+  ]);
+  // 模拟从下拉选中预设(直接填值 + 触发 input 事件,与用户选中等效)。
+  await page.locator('#updateUrlInput').fill('https://cnb.cool/allon2-2026/linx-agent/-/releases');
+  await page.locator('#updateSaveBtn').click();
+  await page.waitForFunction(() => window.__SAVED_CFG__ || null);
+  const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
+  expect(upd.url).toBe('https://cnb.cool/allon2-2026/linx-agent/-/releases');
 });
 
 // 回归:表单改动未保存时,「检查更新」「更新并重启」必须按**页面当前值**跑,
