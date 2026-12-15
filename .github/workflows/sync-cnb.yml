@@ -6,18 +6,16 @@
 # 孤儿提交,源码与 issue 都在 GitHub。release 产物由 release.yml 的
 # sync-cnb job 直传(三步 REST API)。
 #
-# 本 workflow(串行尾棒):把一个仅含 README.md 的孤儿提交强推为 CNB 的
+# 本 workflow(仅手动触发):把一个仅含 README.md 的孤儿提交强推为 CNB 的
 # main——覆盖并**删除**历史上同步过的完整代码历史;stub 每次重建(内容+
 # 作者+日期固定,SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main
-# 的代码;再把全部 v*/build-* 标签强推到 CNB(含本次 Release 刚创建的 tag——
-# 最初方案随 push 并行跑,push 时刻新 tag 还没建,要等下一次 push 才镜像)。
+# 的代码;再把全部 v*/build-* 标签强推到 CNB(含最新 Release 刚创建的 tag)。
 #
-# —— 触发:release.yml 最后的 sync-cnb-mirror job 在发布+产物直传都成功后
-# 调 `gh workflow run` 触发本文件并 --wait 等待完成,因此**不会**在 Actions
-# 页额外显示一条由 push 产生的记录(一次推送只有一条「Release」记录;
-# 本文件被触发产生的 run 挂在自己名下,不在默认列表抢眼处)。
-# workflow_dispatch 也保留直接手动触发作补同步入口(CNB 侧被手动动过、
-# 或从旧版迁移时在 Actions 页 → Sync CNB mirror → Run workflow)。
+# —— 常规同步不走这里:gh workflow run / workflow_run 触发都会在 Actions 页
+# 多出一条独立 run 记录(用户要求一次推送只显示一条),所以 stub/tags 镜像
+# 脚本已**内联**进 release.yml 的 sync-cnb-mirror 尾棒 job(每轮打版自动跑)。
+# 本文件仅作手动补同步入口:CNB 侧被手动动过、或从旧版迁移时在
+# Actions 页 → Sync CNB mirror → Run workflow。
 #
 # 前置:GitHub repo secret CNB_TOKEN = CNB 个人设置→访问令牌 令牌值,
 #       勾 repo-code 读写(git push 需要)、repo-release 读写(release.yml 直传产物用)。
