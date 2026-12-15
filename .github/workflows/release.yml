@@ -1,4 +1,4 @@
-# 多平台打版 + 发布 Release
+# 多平台打版 + 发布 Release + 同步 CNB 镜像
 #
 # 用法:推送到 main 即打版;推 build-* 标签或手动触发同样有效。
 # 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物(产物名里的
@@ -480,9 +480,9 @@ jobs:
   # 同步 Release 产物到 CNB(cnb.cool)国内镜像:
   # GitHub Release 发布成功后,把同一批 dist 产物传到 CNB 同名 tag 的 release。
   # 附件直传走 CNB 官方三步 API(拿预签名 URL → PUT → 确认),零 docker 依赖;
-  # stub main 与标签本体由 sync-cnb.yml 镜像——它监听本 workflow 的
-  # workflow_run 事件,在 release.yml 整体跑完后串行执行(见 sync-cnb.yml)。
-  # 令牌 CNB_TOKEN(GitHub repo secret,= CNB 个人访问令牌,勾 repo-release 读写)。
+  # stub main 与标签本体由最后的 sync-cnb-mirror job 调 gh workflow run 触发
+  # sync-cnb.yml 补同步(见该 job 注释)。令牌 CNB_TOKEN(GitHub repo secret,
+  # = CNB 个人访问令牌,勾 repo-release 读写)。
   sync-cnb:
     name: 同步产物到 CNB 镜像
     needs: release
@@ -567,3 +567,44 @@ jobs:
           done
           [ "$missing" = "0" ] || { echo "有产物未同步成功"; exit 1; }
           echo "CNB 镜像同步完成: $CNB_WEB/$CNB_REPO/-/releases/tag/$TAG"
+
+  # stub main(仅 README 占位)与全部标签镜像到 CNB——整条流水线的最后一棒。
+  # 为什么是「调 API 触发」而不是直接在这里推:CNB 镜像脚本在 sync-cnb.yml 里
+  # (含 workflow_dispatch 手动补同步入口),本 job 用 gh workflow run 触发它并
+  # --wait 等它跑完——Actions 页因此只多一条 run 记录(挂在 sync-cnb.yml 名下),
+  # 一次推送在页面上仍只看到一条「Release」记录。
+  # 为什么不并进上一个 job:同步脚本要以 git 身份访问仓库全部标签,独立 job
+  # 权限最小化;且「产物直传」与「git 镜像」失败互不牵连,重跑粒度更细。
+  sync-cnb-mirror:
+    name: 镜像 stub/tags 到 CNB
+    needs: [release, sync-cnb]
+    if: ${{ github.repository == 'allon2/linx-agent' && success() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 触发 sync-cnb.yml(手动补同步入口)并等它跑完;失败则本 job 失败,
+      # 保证「Release 全绿」包含镜像同步完成。--ref 取当前 commit,
+      # sync-cnb.yml 侧按该 ref 检出,标签清单与刚发布的版本一致。
+      - name: 触发 sync-cnb.yml 并等待完成
+        run: |
+          gh workflow run sync-cnb.yml --ref "$GITHUB_SHA" -f via=release
+          echo "已触发,等待 sync-cnb run 完成…"
+          for i in $(seq 1 60); do
+            sleep 10
+            sid=$(gh run list --workflow=sync-cnb.yml --event=workflow_dispatch \
+              --created="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ).." \
+              --json databaseId,status,conclusion --limit 1 \
+              --jq '.[0].databaseId' 2>/dev/null || true)
+            [ -n "$sid" ] || continue
+            st=$(gh run view "$sid" --json status,conclusion --jq '.status + ":" + (.conclusion // "")')
+            echo "  sync-cnb run $sid: $st"
+            case "$st" in
+              completed:success) echo "sync-cnb 完成(成功)"; exit 0 ;;
+              completed:*) echo "sync-cnb 失败: $st"; exit 1 ;;
+            esac
+          done
+          echo "等待 sync-cnb 超时(10 分钟)"; exit 1
