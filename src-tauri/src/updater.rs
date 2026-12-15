@@ -1033,35 +1033,40 @@ fn cnb_resolve_with_fallback(
 }
 
 /// CNB 网页数据通道解析最新 release(匿名可用,无需令牌):
-/// 请求 release 页面 HTML(307 跟到具体 tag 页),页面里内嵌
+/// 请求 releases **列表页** HTML,页面内嵌
 /// `<script id="__NEXT_DATA__" type="application/json">` 的 SSR 数据,其中
-/// `props.pageProps.releasesDetailData.release` = {tagRef, isLatest, assets[]},
-/// 每个资产带 `path`(`/owner/repo/-/releases/download/<tag>/<文件>`)与
-/// `name`——下载 URL 直接拼 `https://cnb.cool<path>`(该下载链匿名可用,
-/// 实测 307 → asset.cnb.cool 预签名地址)。
+/// `props.pageProps.initialState.slug.repo.index.releasesInfo` =
+/// {releases[], release_count, tag_count},每条 release 带 snake_case 的
+/// `tag_ref` / `assets[]`(name + path + size_in_byte;注意详情页是
+/// camelCase,两套结构并存,这里只用列表页)。资产下载 URL 直接拼
+/// `https://cnb.cool<path>`(该下载链匿名可用,实测 307 →
+/// asset.cnb.cool 预签名地址)。
+///
+/// 用列表页而非 latest 详情页的理由:被中断的发布(如 CI 取消)会留下
+/// assets 为空的 release 占住 latest,详情页一条数据就会误报「没有产物」;
+/// 列表页一次拿到全部 release,从最新一条**带平台资产**的挑,天然跳过空
+/// release,也顺带覆盖 CI 尚未传完产物的窗口期。列表按发布时间新→旧排列。
 ///
 /// 走这条路的理由:CNB 的 REST API(api.cnb.cool)对匿名请求一律 401
 /// (公开仓库也如此),而页面/下载链不设卡;页面被改版时 API 通道
-/// (配令牌)仍是兜底。响应结构与 `latest_asset` 对齐(assets[].name),
-/// 资产挑选/NO_NEWER 逻辑复用。
+/// (配令牌)仍是兜底。资产挑选/NO_NEWER 逻辑复用(格式与 `latest_asset`
+/// 对齐:assets[].name → (name, url) 列表)。
 fn cnb_web_latest_asset(
     page_url: &str,
     proxy: Option<&str>,
 ) -> Result<(String, String), String> {
     let cur_ts = current_build_ts();
-    // 拿 release 页 HTML:`.../releases` 补 `/latest`,跟随 307 到具体 tag 页。
+    // 拿 releases 列表页 HTML(`.../releases` 本身就是列表;裸仓库地址补路径)。
     let u = page_url.trim().trim_end_matches('/');
-    let html_url = if u.ends_with("/-/releases") {
-        format!("{u}/latest")
-    } else if u.ends_with("/-/releases/latest") {
-        u.to_string()
+    let list_url = if u.ends_with("/-/releases") || u.ends_with("/-/releases/latest") {
+        u.trim_end_matches("/latest").to_string()
     } else {
-        // owner/repo 裸仓库地址同样指向默认 release 列表页。
-        format!("{u}/-/releases/latest")
+        // owner/repo 裸仓库地址同样指向 release 列表页。
+        format!("{u}/-/releases")
     };
     let client = proxy_blocking_client(30, proxy)?;
     let resp = client
-        .get(&html_url)
+        .get(&list_url)
         .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
         .header("Accept", "text/html")
         .send()
@@ -1072,25 +1077,29 @@ fn cnb_web_latest_asset(
         .map_err(|e| format!("读取 CNB release 页面失败: {e}"))?;
     let data = cnb_next_data(&html)
         .ok_or_else(|| "CNB release 页面里没有 __NEXT_DATA__ 数据(页面可能改版)".to_string())?;
-    let rel = data
-        .pointer("/props/pageProps/releasesDetailData/release")
-        .ok_or_else(|| "CNB 页面数据里没有 release 字段(页面可能改版)".to_string())?;
-    let assets = rel
-        .get("assets")
+    let releases = data
+        .pointer("/props/pageProps/initialState/slug/repo/index/releasesInfo/releases")
         .and_then(|a| a.as_array())
-        .ok_or_else(|| "CNB 页面数据里没有资产列表".to_string())?;
-    let list: Vec<(&str, &str)> = assets
-        .iter()
-        .filter_map(|a| {
-            let name = a.get("name").and_then(|v| v.as_str())?;
-            let path = a.get("path").and_then(|v| v.as_str())?;
-            // path 是站点绝对路径(/owner/repo/-/releases/download/...),拼站点根。
-            if !path.starts_with('/') {
-                return None;
+        .ok_or_else(|| "CNB 页面数据里没有 release 列表(页面可能改版)".to_string())?;
+    // 列表页是 snake_case(tag_ref/size_in_byte),详情页是 camelCase——只用
+    // 列表页,资产只需要 name + path 两个字段。
+    let mut list: Vec<(&str, &str)> = Vec::new();
+    for rel in releases {
+        let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) else {
+            continue;
+        };
+        for a in assets {
+            if let (Some(name), Some(path)) = (
+                a.get("name").and_then(|v| v.as_str()),
+                a.get("path").and_then(|v| v.as_str()),
+            ) {
+                // path 是站点绝对路径(/owner/repo/-/releases/download/...),拼站点根。
+                if path.starts_with('/') {
+                    list.push((name, path));
+                }
             }
-            Some((name, path))
-        })
-        .collect();
+        }
+    }
     match pick_asset(cur_ts, &list) {
         Some((path, name, _pick)) => Ok((format!("https://cnb.cool{path}"), name.to_string())),
         None => {
@@ -2003,6 +2012,83 @@ mod tests {
             r#"<script id="__NEXT_DATA__" type="application/json">{broken</script>"#
         )
         .is_none());
+    }
+
+    /// CNB releases 列表页 SSR 数据的资产收集(实测结构快照):snake_case
+    /// 键(tag_ref/size_in_byte),latest release 可能 assets=[](被中断的
+    /// 发布占位),要能从旧 release 里收齐资产。
+    #[test]
+    fn cnb_list_page_asset_collection() {
+        let mm = version_prefix();
+        let cur = current_build_ts();
+        // 场景:CI 被取消留下 assets=[] 的 latest release(比当前新),
+        // 旧一条 release 带真实资产(也比当前新,如发布回滚/补传产物)。
+        let new = cur + 100;
+        let old = cur + 50;
+        let payload = serde_json::json!({
+            "props": { "pageProps": { "initialState": { "slug": { "repo": { "index": {
+                "releasesInfo": {
+                    "releases": [
+                        {
+                            "tag_ref": format!("refs/tags/v0.0.{new}"),
+                            "is_latest": true,
+                            "assets": []
+                        },
+                        {
+                            "tag_ref": format!("refs/tags/v0.0.{old}"),
+                            "is_latest": false,
+                            "assets": [
+                                {
+                                    "name": format!("linx-agent-{mm}{old}-windows-amd64.exe"),
+                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/linx-agent-{mm}{old}-windows-amd64.exe"),
+                                    "size_in_byte": 15624704
+                                },
+                                {
+                                    "name": format!("linx-agent-{mm}{old}-linux-amd64.AppImage"),
+                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/linx-agent-{mm}{old}-linux-amd64.AppImage")
+                                }
+                            ]
+                        }
+                    ],
+                    "release_count": 2,
+                    "tag_count": 2
+                }
+            } } } } } }
+        })
+        .to_string();
+        let data: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        let releases = data
+            .pointer("/props/pageProps/initialState/slug/repo/index/releasesInfo/releases")
+            .and_then(|a| a.as_array())
+            .expect("实测指针路径应能取到 releases");
+        let mut list: Vec<(&str, &str)> = Vec::new();
+        for rel in releases {
+            let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) else {
+                continue;
+            };
+            for a in assets {
+                if let (Some(name), Some(path)) = (
+                    a.get("name").and_then(|v| v.as_str()),
+                    a.get("path").and_then(|v| v.as_str()),
+                ) {
+                    if path.starts_with('/') {
+                        list.push((name, path));
+                    }
+                }
+            }
+        }
+        // 空 release 被跳过;两条资产(windows + linux)都进收集列表,
+        // 平台过滤交给 pick_asset。
+        assert_eq!(list.len(), 2, "空 release 跳过,两条资产都收集");
+        // pick_asset 从收集列表里能挑出比当前新的包;URL 拼站点根由
+        // cnb_web_latest_asset 做(联网逻辑不在单测覆盖),这里验证 path 原样。
+        let pick = pick_asset(cur, &list).expect("应有可选资产");
+        assert!(
+            pick.0.starts_with("/o/r/-/releases/download/"),
+            "path 应是站点绝对路径,实际 {}",
+            pick.0
+        );
+        assert_eq!(pick.2, (old, true));
     }
 
     #[test]
