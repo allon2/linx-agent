@@ -788,6 +788,13 @@ fn attach_bearer(url: &str, token: Option<&str>) -> Option<String> {
     }
 }
 
+/// URL 是否指向 CNB(cnb.cool / api.cnb.cool):CNB API 有严格内容协商,
+/// Accept 头要按域名各给各的(见 `latest_asset`)。
+fn is_cnb_url(url: &str) -> bool {
+    let u = url.trim();
+    u.starts_with("https://cnb.cool/") || u.starts_with("https://api.cnb.cool/")
+}
+
 /// 从 release 资产名里解析平台后缀是否与当前平台匹配:
 /// `<bin>-<mm>.<ts>[-platform].<ext>`(mm = major.minor,读 Cargo.toml)→
 /// 版本号取**前导数字**,剩下的是平台后缀 + 扩展名。带本平台后缀
@@ -842,10 +849,20 @@ fn latest_asset(
 ) -> Result<(String, String, (u64, bool)), String> {
     let cur_ts = current_build_ts();
     let client = proxy_blocking_client(30, proxy)?;
+    // CNB API 有严格内容协商:Accept 只认 application/json 或
+    // application/vnd.cnb.api+json,GitHub 的 vendor 类型会被 406 拒绝
+    // (错误文本 "either of 'application/json' or
+    // 'application/vnd.cnb.api+json' content type supported");GitHub 侧
+    // 两者都不挑(Accept: application/json 同样工作),按域名各给各的。
+    let accept = if is_cnb_url(api_url) {
+        "application/vnd.cnb.api+json"
+    } else {
+        "application/vnd.github+json"
+    };
     let mut req = client
         .get(api_url)
         .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
-        .header("Accept", "application/vnd.github+json");
+        .header("Accept", accept);
     // CNB API 一律要求认证(公开仓库匿名也 401);attach_bearer 内部已按
     // 域名过滤,令牌不会发给 GitHub 等其他源。
     if let Some(v) = attach_bearer(api_url, token) {
@@ -1774,6 +1791,18 @@ mod tests {
             cnb_api_url("https://cnb.cool/allon2-2026/linx-agent/-/releases/latest/"),
             "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
         );
+    }
+
+    /// CNB 严格内容协商:api.cnb.cool 的 Accept 要用 vnd.cnb.api+json
+    /// (GitHub 的 vendor 类型被 406 拒);GitHub 地址与下载直链保持原样。
+    #[test]
+    fn cnb_accept_header_selection() {
+        assert!(is_cnb_url(
+            "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        ));
+        assert!(is_cnb_url("https://cnb.cool/allon2-2026/linx-agent/-/releases"));
+        assert!(!is_cnb_url("https://api.github.com/repos/a/b/releases/latest"));
+        assert!(!is_cnb_url("https://example.com/pkg.exe"));
     }
 
     /// 令牌只在 CNB 域名附带(仓库页/releases 页/下载直链/API 直链),GitHub

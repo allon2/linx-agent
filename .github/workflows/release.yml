@@ -503,18 +503,24 @@ jobs:
       - name: 上传产物到 CNB Release
         run: |
           set -e
+          # CNB API 有严格内容协商:Accept 必须是 application/json 或
+          # application/vnd.cnb.api+json,curl 默认的 */* 会被 406 拒绝
+          # (错误文本 "either of 'application/json' or
+          # 'application/vnd.cnb.api+json' content type supported")。
+          # auth 里带上 Accept,所有 API 调用统一生效;PUT 预签名地址不带。
           auth="Authorization: Bearer $CNB_TOKEN"
+          acc="Accept: application/vnd.cnb.api+json"
           api_release="$CNB_API/$CNB_REPO/-/releases"
 
           # release 不存在则创建(tag 不存在时 CNB 按 target_commitish 自动建;
           # tag 本体由 sync-cnb.yml 镜像推送,这里 target_commitish 只是兜底)。
-          code=$(curl -sS -o rel.json -w '%{http_code}' -H "$auth" "$api_release/tags/$TAG" || echo 000)
+          code=$(curl -sS -o rel.json -w '%{http_code}' -H "$auth" -H "$acc" "$api_release/tags/$TAG" || echo 000)
           if [ "$code" != "200" ]; then
             echo "CNB 无 $TAG release(查询 HTTP $code),创建…"
             jq -n --arg tag "$TAG" \
               '{tag_name:$tag, name:("Linx Agent " + $tag), target_commitish:"main", make_latest:"true"}' \
               > body.json
-            code=$(curl -sS -o rel.json -w '%{http_code}' -X POST -H "$auth" \
+            code=$(curl -sS -o rel.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
               -H 'Content-Type: application/json' -d @body.json "$api_release" || echo 000)
             if [ "$code" != "201" ]; then
               echo "创建 release 失败(HTTP $code):"; cat rel.json; exit 1
@@ -531,7 +537,7 @@ jobs:
             echo "== $name ($size bytes)"
             jq -n --arg n "$name" --argjson s "$size" \
               '{asset_name:$n, size:$s, overwrite:true}' > up.json
-            code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" \
+            code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
               -H 'Content-Type: application/json' -d @up.json \
               "$api_release/$release_id/asset-upload-url" || echo 000)
             if [ "$code" != "201" ]; then
@@ -544,13 +550,13 @@ jobs:
             # 确认:verify_url 形如
             # {api}/{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{path},
             # 直接 POST 它即可(CNB 文档语义);忽略非 2xx(部分场景 PUT 落盘即生效)。
-            code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" "$verify_url" || echo 000)
+            code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" "$verify_url" || echo 000)
             echo "   confirm: HTTP $code"
           done
 
           # 校验:列出 release 资产,确认全部就位(名字对得上即算,大小不比对——
           # CNB 资产 size 字段历史上有延迟)。
-          curl -sS -H "$auth" "$api_release/tags/$TAG" -o rel2.json
+          curl -sS -H "$auth" -H "$acc" "$api_release/tags/$TAG" -o rel2.json
           echo "CNB 端资产清单:"
           jq -r '.assets[].name' rel2.json
           missing=0
