@@ -196,16 +196,10 @@
                 <label data-i18n="update_source">更新源</label>
                 <select id="updateSourceSelect"></select>
               </div>
-              <div class="update-source-field">
-                <label data-i18n="update_url">下载 URL(可下拉选内置地址或填直链;留空 = 内置 GitHub 地址)</label>
-                <!-- 下拉预设 = 后端内置默认地址(default_github_update_url / default_cnb_update_url);
-                     datalist 组合框:点开下拉选预设,也可手工输入任意直链。 -->
-                <input id="updateUrlInput" list="updateUrlPresets" />
-                <datalist id="updateUrlPresets">
-                  <option value="https://github.com/allon2/linx-agent/releases"></option>
-                  <option value="https://cnb.cool/allon2-2026/linx-agent/-/releases"></option>
-                </datalist>
-              </div>
+              <!-- 下载 URL 字段已撤(2026-12-15):更新源下拉(GitHub/CNB)+ 自动
+                   模式覆盖全部场景;配置字段 update.url 保留,手工编辑配置文件的
+                   自定义地址仍生效(check_update/apply_update 的 url 覆盖参数也保留,
+                   GUI 不再传 = 回落配置)。 -->
               <div class="update-source-field">
                 <label data-i18n="update_local_dir">扫描目录(如 target/release;留空 = exe 目录)</label>
                 <input id="updateLocalDirInput" />

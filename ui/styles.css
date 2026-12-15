@@ -429,11 +429,6 @@ body {
   border-style: dashed;
 }
 
-/* 更新源选「GitHub / CNB」内置地址时下载 URL 输入框置灰(值保留,不消费) */
-#updateUrlInput.disabled {
-  opacity: 0.5;
-}
-
 /* 路由目标:一个提供商 + 该提供商下的模型多选 */
 .target-box {
   border: 1px solid var(--border);

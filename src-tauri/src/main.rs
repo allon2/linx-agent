@@ -1141,7 +1141,8 @@ fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
 /// `proxy`/`url`/`local_dir` 覆盖:GUI「更新」页表单改动未保存时,点
 /// 「检查更新」应按**页面当前值**跑(清空 = 直连),不能回落到配置里
 /// 上次保存的旧值(表现为"删了代理没保存,检查更新还是走旧代理")。
-/// 未传(None)时回落配置——托盘菜单没有表单,维持读配置。
+/// 未传(None)时回落配置——托盘菜单没有表单,维持读配置;下载 URL 输入框
+/// 已撤(2026-12-15),GUI 也不再传 url,统一回落配置的 update.url。
 ///
 /// async + spawn_blocking:检查里有网络请求(GitHub API,30s 超时)与
 /// 多目录扫描,同步跑在主线程会把 WebView 卡成「未响应」。
@@ -1155,6 +1156,7 @@ async fn check_update(
     source: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let src = resolve_update_source(source, update_source(&state));
+    let url = resolve_update_override(url, None, update_url(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     let token = resolve_update_override(token, None, update_token(&state));
@@ -1201,6 +1203,7 @@ async fn apply_update(
     source: Option<String>,
 ) -> Result<(), String> {
     let src = resolve_update_source(source, update_source(&state));
+    let url = resolve_update_override(url, None, update_url(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
     let token = resolve_update_override(token, None, update_token(&state));
@@ -1310,6 +1313,22 @@ fn resolve_update_source(ovr: Option<String>, fallback: Option<String>) -> updat
     updater::UpdateSource::parse(effective.as_deref())
 }
 
+/// 更新设置:自定义下载地址(配置的 update.url,可选)。
+///
+/// 下载 URL 输入框已从表单撤掉(更新源下拉覆盖常规场景),配置字段保留:
+/// 手工编辑配置文件填的自定义地址在 GUI 检查/应用更新时仍生效(命令的
+/// url 覆盖参数回落到它)。
+fn update_url(state: &AppState) -> Option<String> {
+    state
+        .gateway
+        .config
+        .lock()
+        .ok()
+        .and_then(|c| c.update.url.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// 更新设置:额外扫描目录(配置的 update.local_dir)。
 fn update_local_dir(state: &AppState) -> Option<String> {
     state
@@ -1319,7 +1338,6 @@ fn update_local_dir(state: &AppState) -> Option<String> {
         .ok()
         .and_then(|c| c.update.local_dir.clone())
 }
-
 /// 更新设置:检查更新与下载走的出站代理(配置的 update.proxy)。
 ///
 /// 做 `${ENV}` 插值(如 `${HTTPS_PROXY}`)、trim 后为空视为未配置(直连)。

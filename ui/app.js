@@ -307,7 +307,9 @@ function updateSourceOverrides() {
   };
   return {
     source: val("updateSourceSelect"),
-    url: val("updateUrlInput"),
+    // 下载 URL 字段已撤(2026-12-15,配置字段 update.url 保留):不再传 url
+    // 键(undefined = 没带表单)——后端回落配置的 update.url,手工编辑配置
+    // 文件的自定义地址仍生效。表单既然不展示 URL,就没有"按页面当前值"语义。
     localDir: val("updateLocalDirInput"),
     proxy: val("updateProxyInput"),
     // 令牌输入框已从表单撤掉(CNB 匿名通道可用后不再必要):显式传空串 =
@@ -409,10 +411,12 @@ async function updateAndRestart() {
 // 点「保存配置」才落盘。
 // 访问令牌输入框已撤(CNB 匿名通道可用后不再必要):cfg.update.token 不在
 // 表单展示/编辑,保存时原值保留(见下),私有仓库仍可手工写配置。
+// 下载 URL 输入框也已撤:更新源下拉(GitHub/CNB/自动)覆盖全部场景,
+// cfg.update.url 不在表单展示/编辑,保存时原值保留(见下),手工编辑配置
+// 文件的自定义地址仍生效。
 function renderUpdateSources() {
   const upd = cfg.update || (cfg.update = { source: null, url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
   const srcSelect = document.getElementById("updateSourceSelect");
-  const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
@@ -434,15 +438,7 @@ function renderUpdateSources() {
   });
   srcSelect.addEventListener("change", () => {
     upd.source = srcSelect.value || null;
-    // 固定内置地址的模式(GitHub/CNB)不消费 URL 字段,置灰提示;
-    // 自动/自定义模式恢复可编辑。
-    const fixed = srcSelect.value === "github" || srcSelect.value === "cnb";
-    urlInput.disabled = fixed;
-    urlInput.classList.toggle("disabled", fixed);
   });
-  urlInput.dataset.bound = "1";
-  urlInput.placeholder = t("update_url_placeholder");
-  urlInput.addEventListener("input", () => (upd.url = urlInput.value.trim() || null));
   dirInput.dataset.bound = "1";
   dirInput.placeholder = t("update_local_dir_placeholder");
   dirInput.addEventListener("input", () => (upd.local_dir = dirInput.value.trim() || null));
@@ -473,7 +469,6 @@ function renderUpdateSources() {
 function fillUpdateSources() {
   const upd = cfg.update || (cfg.update = { source: null, url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
   const srcSelect = document.getElementById("updateSourceSelect");
-  const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
@@ -481,13 +476,6 @@ function fillUpdateSources() {
   // 老配置存过 custom 的也归 auto(custom 选项已删;auto + URL 字段行为等价)。
   const mode = ["github", "cnb"].includes(upd.source) ? upd.source : "auto";
   if (srcSelect) srcSelect.value = mode;
-  // 固定内置地址的模式 URL 字段置灰(值保留在配置里不动,切回来还在)。
-  const fixed = mode === "github" || mode === "cnb";
-  if (urlInput) {
-    urlInput.disabled = fixed;
-    urlInput.classList.toggle("disabled", fixed);
-  }
-  if (document.activeElement !== urlInput) urlInput.value = upd.url ?? "";
   if (document.activeElement !== dirInput) dirInput.value = upd.local_dir ?? "";
   if (document.activeElement !== intervalInput)
     intervalInput.value =
@@ -495,8 +483,8 @@ function fillUpdateSources() {
         ? 24
         : upd.check_interval_hours;
   if (document.activeElement !== proxyInput) proxyInput.value = upd.proxy ?? "";
-  // 令牌不在表单回显/编辑(输入框已撤);cfg.update.token 原样保留,
-  // 保存时随对象整体落盘,手工配置的私有仓库令牌不受影响。
+  // 令牌与下载 URL 不在表单回显/编辑(输入框已撤);cfg.update.token/url 原样
+  // 保留,保存时随对象整体落盘,手工配置的私有仓库令牌/自定义地址不受影响。
 }
 
 // ---- 上游 ----

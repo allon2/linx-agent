@@ -1,5 +1,8 @@
 // 更新页「更新包来源」卡片:字段在更新页(不在设置页)、保存落盘、
 // placeholder 正确(回归:下载 URL 的占位键缺失曾显示原始键名)。
+// 2026-12-15:下载 URL 输入框与访问令牌输入框已撤——更新源下拉
+// (自动模式/GitHub/CNB)覆盖常规场景,配置字段 update.url/update.token
+// 保留(手工编辑配置文件仍生效,保存时表单不清掉它们)。
 import { test, expect } from '@playwright/test';
 import { loadPage, setMock } from './helpers.js';
 
@@ -27,7 +30,8 @@ test('更新包来源卡片在更新页且不在设置页', async ({ page }) => 
   await setupUpdate(page);
   await expect(page.locator('#updateSourcesCard')).toBeVisible();
   await expect(page.locator('#updateSourceSelect')).toBeVisible();
-  await expect(page.locator('#updateUrlInput')).toBeVisible();
+  // 下载 URL 输入框已撤(2026-12-15):更新源下拉覆盖全部场景。
+  await expect(page.locator('#updateUrlInput')).toHaveCount(0);
   await expect(page.locator('#updateLocalDirInput')).toBeVisible();
   await expect(page.locator('#updateIntervalInput')).toBeVisible();
   await expect(page.locator('#updateProxyInput')).toBeVisible();
@@ -44,20 +48,11 @@ test('更新包来源卡片在更新页且不在设置页', async ({ page }) => 
   await expect(page.locator('#settingsForm')).not.toContainText('更新包来源');
 });
 
-// 更新源下拉:缺省 = 自动模式回显;选 GitHub/CNB 置灰 URL;保存后配置里
-// source 反映选择;URL 恢复可编辑走「自动模式」(custom 选项已删)。
-test('更新源下拉:默认自动模式,选内置源置灰 URL,保存写 source', async ({ page }) => {
+// 更新源下拉:缺省 = 自动模式回显;保存后配置里 source 反映选择。
+test('更新源下拉:默认自动模式,保存写 source', async ({ page }) => {
   await setupUpdate(page);
   // 无 source 配置(老配置)回显 = 自动模式。
   await expect(page.locator('#updateSourceSelect')).toHaveValue('auto');
-  // 切 GitHub → URL 置灰(内置地址不消费 URL 字段);切 CNB 同样置灰;
-  // 切回自动恢复可编辑。
-  await page.locator('#updateSourceSelect').selectOption('github');
-  await expect(page.locator('#updateUrlInput')).toBeDisabled();
-  await page.locator('#updateSourceSelect').selectOption('cnb');
-  await expect(page.locator('#updateUrlInput')).toBeDisabled();
-  await page.locator('#updateSourceSelect').selectOption('auto');
-  await expect(page.locator('#updateUrlInput')).toBeEnabled();
   // 保存:source 落配置。
   await page.locator('#updateSourceSelect').selectOption('github');
   await page.locator('#updateSaveBtn').click();
@@ -79,13 +74,28 @@ test('重启回显:get_status 带 source 时下拉原样回显(不再归 auto)',
   await page.reload();
   await page.locator('button[data-tab="update"]').click();
   await expect(page.locator('#updateSourceSelect')).toHaveValue('cnb');
-  // 老配置存过 custom(已删选项):回显归 auto,行为等价(URL 保留可编辑)。
+  // 老配置存过 custom(已删选项):回显归 auto,行为等价。
   await setupUpdate(page, {
     update: { source: 'custom', url: 'https://example.com/rel', check_interval_hours: 24 },
   });
   await expect(page.locator('#updateSourceSelect')).toHaveValue('auto');
-  await expect(page.locator('#updateUrlInput')).toHaveValue('https://example.com/rel');
-  await expect(page.locator('#updateUrlInput')).toBeEnabled();
+});
+
+// 下载 URL 输入框已撤:配置里的 update.url 不在表单展示/编辑,保存时原值
+// 保留(手工编辑配置文件的自定义地址不受表单保存影响)。
+test('下载 URL 字段已撤:输入框不存在,保存时配置 url 保留', async ({ page }) => {
+  await setupUpdate(page, {
+    update: { source: null, url: 'https://example.com/hand-edited', check_interval_hours: 24 },
+  });
+  await expect(page.locator('#updateUrlInput')).toHaveCount(0);
+  await expect(page.locator('label[data-i18n="update_url"]')).toHaveCount(0);
+  // 改别的字段 + 保存:url 不被表单清掉。
+  await page.locator('#updateProxyInput').fill('http://127.0.0.1:7890');
+  await page.locator('#updateSaveBtn').click();
+  await page.waitForFunction(() => window.__SAVED_CFG__ || null);
+  const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
+  expect(upd.url).toBe('https://example.com/hand-edited');
+  expect(upd.proxy).toBe('http://127.0.0.1:7890');
 });
 
 test('更新包来源:回显配置值,保存后 save_config 收到改动', async ({ page }) => {
@@ -93,21 +103,19 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
     update: { source: 'cnb', url: 'https://example.com/rel', local_dir: 'D:/pkgs', check_interval_hours: 12, proxy: 'http://127.0.0.1:7890', token: 'cnb-tok-1' },
   });
   await expect(page.locator('#updateSourceSelect')).toHaveValue('cnb');
-  await expect(page.locator('#updateUrlInput')).toHaveValue('https://example.com/rel');
+  // 下载 URL 输入框已撤:配置 url 不再回显到表单。
+  await expect(page.locator('#updateUrlInput')).toHaveCount(0);
   await expect(page.locator('#updateLocalDirInput')).toHaveValue('D:/pkgs');
   await expect(page.locator('#updateIntervalInput')).toHaveValue('12');
   await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
-  // 改动 + 保存:save_config 收到的 update 段反映新值。cnb 置灰 URL,先切回
-  // auto(URL 可编辑)填直链 = 自动模式的自定义地址(custom 选项已删)。
-  await page.locator('#updateSourceSelect').selectOption('auto');
-  await page.locator('#updateUrlInput').fill('https://new.example.com/rel');
+  // 改动 + 保存:save_config 收到的 update 段反映新值;url 不被表单清掉。
   await page.locator('#updateIntervalInput').fill('0');
   await page.locator('#updateProxyInput').fill('socks5://127.0.0.1:1080');
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
-  expect(upd.source).toBe('auto'); // 切回 auto 后保存
-  expect(upd.url).toBe('https://new.example.com/rel');
+  expect(upd.source).toBe('cnb');
+  expect(upd.url).toBe('https://example.com/rel');
   expect(upd.local_dir).toBe('D:/pkgs');
   expect(upd.check_interval_hours).toBe(0);
   expect(upd.proxy).toBe('socks5://127.0.0.1:1080');
@@ -132,42 +140,16 @@ test('令牌输入框已撤:无 #updateTokenInput,保存时配置 token 保留',
   expect(upd.proxy).toBe('http://127.0.0.1:7890');
 });
 
-test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(不再显示键名)', async ({ page }) => {
+test('更新包来源 placeholder:扫描目录/代理各有正确占位文案(不再显示键名)', async ({ page }) => {
   await setupUpdate(page);
-  const urlPh = await page.locator('#updateUrlInput').getAttribute('placeholder');
   const dirPh = await page.locator('#updateLocalDirInput').getAttribute('placeholder');
   const proxyPh = await page.locator('#updateProxyInput').getAttribute('placeholder');
-  // URL 占位 = 下拉选内置地址/直链提示;目录占位 = 路径示例;代理占位 = 地址示例,互不串。
-  expect(urlPh).toContain('GitHub');
-  expect(urlPh).toContain('CNB');
+  // 目录占位 = 路径示例;代理占位 = 地址示例,互不串。
   expect(dirPh.replace(/\\/g, '/')).toContain('target/release');
   expect(proxyPh).toContain('http://127.0.0.1:7890');
   // 不应出现未翻译的键名。
-  expect(urlPh).not.toMatch(/^update_/);
   expect(dirPh).not.toMatch(/^update_/);
   expect(proxyPh).not.toMatch(/^update_/);
-});
-
-// 下载 URL 下拉预设:datalist 提供内置 GitHub / CNB 地址,选中即填入输入框
-// (组合框 = 可选可输,直链照常手工输入)。
-test('下载 URL 下拉预设:datalist 含内置 GitHub/CNB 地址,选中后保存写配置', async ({ page }) => {
-  await setupUpdate(page);
-  // datalist 挂在输入框上,两个预设 option。
-  const listId = await page.locator('#updateUrlInput').getAttribute('list');
-  expect(listId).toBe('updateUrlPresets');
-  const presets = await page.locator('#updateUrlPresets option').evaluateAll(
-    (opts) => opts.map((o) => o.value)
-  );
-  expect(presets).toEqual([
-    'https://github.com/allon2/linx-agent/releases',
-    'https://cnb.cool/allon2-2026/linx-agent/-/releases',
-  ]);
-  // 模拟从下拉选中预设(直接填值 + 触发 input 事件,与用户选中等效)。
-  await page.locator('#updateUrlInput').fill('https://cnb.cool/allon2-2026/linx-agent/-/releases');
-  await page.locator('#updateSaveBtn').click();
-  await page.waitForFunction(() => window.__SAVED_CFG__ || null);
-  const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
-  expect(upd.url).toBe('https://cnb.cool/allon2-2026/linx-agent/-/releases');
 });
 
 // 回归:表单改动未保存时,「检查更新」「更新并重启」必须按**页面当前值**跑,
@@ -203,17 +185,17 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   await page.locator('button[data-tab="update"]').click();
   // 回显配置里的旧代理。
   await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
-  // 删掉代理(不保存)+ 改 URL(不保存)→ 点「检查更新」。
+  // 删掉代理(不保存)→ 点「检查更新」。
   await page.locator('#updateProxyInput').fill('');
-  await page.locator('#updateUrlInput').fill('https://mirror.example.com/rel');
   await page.locator('#checkUpdateBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
   // 删除的代理必须显式传空串(直连),不能传 undefined(后端会回落配置旧值)。
   // 令牌同语义:表单没动 = 空串显式传(配置里也没有,None 与 "" 后端等价)。
   // source 同语义:下拉默认 auto,显式传"auto"(后端 Some("")= 回落配置,
   // 这里配置也没有,auto 与空串等价——按表单当前值传)。
+  // url 不传(键缺席):下载 URL 输入框已撤,后端回落配置的 update.url。
   let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
-  expect(calls[0]).toEqual({ cmd: 'check_update', source: 'auto', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
+  expect(calls[0]).toEqual({ cmd: 'check_update', source: 'auto', localDir: '', proxy: '', token: '' });
   // 「更新并重启」:无更新时不弹确认、不调 apply_update。
   await page.locator('#updateRestartBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
@@ -234,7 +216,7 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   const apply = calls.filter((c) => c.cmd === 'apply_update');
   expect(apply).toHaveLength(1);
-  expect(apply[0]).toEqual({ cmd: 'apply_update', source: 'auto', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
+  expect(apply[0]).toEqual({ cmd: 'apply_update', source: 'auto', localDir: '', proxy: '', token: '' });
 });
 
 // 更新源模式随表单当前值传给后端:未保存就点「检查更新」也要按下拉当前值跑
