@@ -581,7 +581,7 @@ jobs:
     needs: [release, sync-cnb]
     if: ${{ github.repository == 'allon2/linx-agent' && success() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -589,19 +589,23 @@ jobs:
 
       # 触发 sync-cnb.yml(手动补同步入口)并等它跑完;失败则本 job 失败,
       # 保证「Release 全绿」包含镜像同步完成。
-      # 注意 --ref 只认分支/标签名,不认裸 SHA(HTTP 422 No ref found)——
-      # 用 main 即可:sync-cnb.yml 检出全量历史推全部标签,与本轮 commit
-      # 无差(推送此 commit 的瞬间 main 已指向它)。
+      # 等待方式不用 gh run list --created 过滤:open-ended 区间 "T.." 实测
+      # 恒返回空(无上界的 created 区间查询是 GitHub API 的坑,#56 尾棒就是
+      # 这样空转 10 分钟撞上 job 超时被砍)。改为从 dispatch 后逐条列出
+      # sync-cnb 的 workflow_dispatch run,取 created 晚于触发时刻的第一条。
+      # 轮询预算 9 分钟,job 超时 12 分钟,留足余量。
       - name: 触发 sync-cnb.yml 并等待完成
+        timeout-minutes: 12
         run: |
           gh workflow run sync-cnb.yml --ref main -f via=release
           echo "已触发,等待 sync-cnb run 完成…"
-          for i in $(seq 1 60); do
+          t0=$(date -u +%s)
+          for i in $(seq 1 50); do
             sleep 10
             sid=$(gh run list --workflow=sync-cnb.yml --event=workflow_dispatch \
-              --created="$(date -u -d '10 minutes ago' +%Y-%m-%dT%H:%M:%SZ).." \
-              --json databaseId,status,conclusion --limit 1 \
-              --jq '.[0].databaseId' 2>/dev/null || true)
+              --json databaseId,status,conclusion,createdAt --limit 5 \
+              | jq -r --arg t0 "$(date -u -d "@$t0" +%Y-%m-%dT%H:%M:%SZ)" \
+                '[.[] | select(.createdAt >= $t0)][0].databaseId // empty' 2>/dev/null || true)
             [ -n "$sid" ] || continue
             st=$(gh run view "$sid" --json status,conclusion --jq '.status + ":" + (.conclusion // "")')
             echo "  sync-cnb run $sid: $st"
@@ -610,4 +614,4 @@ jobs:
               completed:*) echo "sync-cnb 失败: $st"; exit 1 ;;
             esac
           done
-          echo "等待 sync-cnb 超时(10 分钟)"; exit 1
+          echo "等待 sync-cnb 超时"; exit 1
