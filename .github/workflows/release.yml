@@ -503,7 +503,10 @@ jobs:
     needs: release
     if: ${{ github.repository == 'allon2/linx-agent' && success() }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # runner→CNB 上传带宽仅 ~100 KB/s(实测 89MiB AppImage 要 14.5 分钟),
+    # 全部资产 ~237MiB 需约 40 分钟——15 分钟超时会掐断同步(#62 实证:
+    # AppImage 传完、deb 传一半被杀,镜像缺资产)。
+    timeout-minutes: 90
     env:
       CNB_REPO: allon2-2026/linx-agent
       CNB_API: https://api.cnb.cool
