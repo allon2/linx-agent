@@ -74,14 +74,11 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   await expect(page.locator('#updateLocalDirInput')).toHaveValue('D:/pkgs');
   await expect(page.locator('#updateIntervalInput')).toHaveValue('12');
   await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
-  // 令牌回显(密码框掩码显示,但值可读出用于保存)。
-  await expect(page.locator('#updateTokenInput')).toHaveValue('cnb-tok-1');
   // 改动 + 保存:save_config 收到的 update 段反映新值。
   await page.locator('#updateSourceSelect').selectOption('custom');
   await page.locator('#updateUrlInput').fill('https://new.example.com/rel');
   await page.locator('#updateIntervalInput').fill('0');
   await page.locator('#updateProxyInput').fill('socks5://127.0.0.1:1080');
-  await page.locator('#updateTokenInput').fill('cnb-tok-2');
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
@@ -90,29 +87,25 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   expect(upd.local_dir).toBe('D:/pkgs');
   expect(upd.check_interval_hours).toBe(0);
   expect(upd.proxy).toBe('socks5://127.0.0.1:1080');
-  expect(upd.token).toBe('cnb-tok-2');
+  expect(upd.token).toBe('cnb-tok-1');
 });
 
-// CNB 镜像源支持:令牌输入框存在、type=password 掩码、i18n 文案齐;
-// 清空令牌保存 = 配置里 token 置 null(不落空串)。
-test('更新令牌字段:密码掩码 + 清空后保存为 null', async ({ page }) => {
+// 访问令牌输入框已撤(2026-12-15):CNB 匿名网页通道可用后令牌不再必要。
+// 输入框不存在;配置里已有 token 原样保留(表单不可见也不清掉),私有仓库
+// 仍可手工写 update.token + ${ENV}。
+test('令牌输入框已撤:无 #updateTokenInput,保存时配置 token 保留', async ({ page }) => {
   await setupUpdate(page, {
     update: { url: 'https://cnb.cool/allon2-2026/linx-agent/-/releases', token: 'tok-abc' },
   });
-  const tok = page.locator('#updateTokenInput');
-  await expect(tok).toBeVisible();
-  await expect(tok).toHaveAttribute('type', 'password');
-  await expect(tok).toHaveValue('tok-abc');
-  // 标签走 i18n(中文文案,不含未翻译键名)。
-  const label = await page.locator('label[data-i18n="update_token"]').textContent();
-  expect(label).toContain('访问令牌');
-  expect(label).not.toMatch(/^update_/);
-  // 清空令牌 + 保存 → 配置里为 null。
-  await tok.fill('');
+  await expect(page.locator('#updateTokenInput')).toHaveCount(0);
+  await expect(page.locator('label[data-i18n="update_token"]')).toHaveCount(0);
+  // 改别的字段 + 保存:token 不被表单清掉。
+  await page.locator('#updateProxyInput').fill('http://127.0.0.1:7890');
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
-  expect(upd.token).toBeNull();
+  expect(upd.token).toBe('tok-abc');
+  expect(upd.proxy).toBe('http://127.0.0.1:7890');
 });
 
 test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(不再显示键名)', async ({ page }) => {

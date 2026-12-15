@@ -310,7 +310,9 @@ function updateSourceOverrides() {
     url: val("updateUrlInput"),
     localDir: val("updateLocalDirInput"),
     proxy: val("updateProxyInput"),
-    token: val("updateTokenInput"),
+    // 令牌输入框已从表单撤掉(CNB 匿名通道可用后不再必要):显式传空串 =
+    // 表单留空语义,后端回落配置里的 update.token(手工配的私有仓库令牌仍生效)。
+    token: "",
   };
 }
 
@@ -403,8 +405,10 @@ async function updateAndRestart() {
 }
 
 // 渲染更新页的「更新包来源」卡片(更新源下拉 / 下载 URL / 扫描目录 / 检查周期 /
-// 更新代理 / 令牌)。与版本信息一起在切到更新页时刷新;输入改动只写 cfg,
+// 更新代理)。与版本信息一起在切到更新页时刷新;输入改动只写 cfg,
 // 点「保存配置」才落盘。
+// 访问令牌输入框已撤(CNB 匿名通道可用后不再必要):cfg.update.token 不在
+// 表单展示/编辑,保存时原值保留(见下),私有仓库仍可手工写配置。
 function renderUpdateSources() {
   const upd = cfg.update || (cfg.update = { source: null, url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
   const srcSelect = document.getElementById("updateSourceSelect");
@@ -412,7 +416,6 @@ function renderUpdateSources() {
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
-  const tokenInput = document.getElementById("updateTokenInput");
   if (!srcSelect || srcSelect.dataset.bound) return; // 只绑定一次,重填值即可
   srcSelect.dataset.bound = "1";
   // 更新源下拉:自动模式 / GitHub / CNB / 自定义 URL(与后端 UpdateSource 对应)。
@@ -449,11 +452,6 @@ function renderUpdateSources() {
   proxyInput.dataset.bound = "1";
   proxyInput.placeholder = t("update_proxy_placeholder");
   proxyInput.addEventListener("input", () => (upd.proxy = proxyInput.value.trim() || null));
-  // 令牌:type=password 不回显明文;保存的是原值(不做掩码——本机配置文件
-  // 与代理/密钥同域,用户自己管;支持 ${ENV} 插值把令牌留在环境变量里)。
-  tokenInput.dataset.bound = "1";
-  tokenInput.placeholder = t("update_token_placeholder");
-  tokenInput.addEventListener("input", () => (upd.token = tokenInput.value.trim() || null));
   document.getElementById("updateSaveBtn").addEventListener("click", async () => {
     const btn = document.getElementById("updateSaveBtn");
     btn.disabled = true;
@@ -477,7 +475,6 @@ function fillUpdateSources() {
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
-  const tokenInput = document.getElementById("updateTokenInput");
   // 回显模式:配置空(null/undefined/未识别值)= 自动模式(与后端 parse 一致)。
   const mode = ["github", "cnb", "custom"].includes(upd.source) ? upd.source : "auto";
   if (srcSelect) srcSelect.value = mode;
@@ -495,7 +492,8 @@ function fillUpdateSources() {
         ? 24
         : upd.check_interval_hours;
   if (document.activeElement !== proxyInput) proxyInput.value = upd.proxy ?? "";
-  if (document.activeElement !== tokenInput) tokenInput.value = upd.token ?? "";
+  // 令牌不在表单回显/编辑(输入框已撤);cfg.update.token 原样保留,
+  // 保存时随对象整体落盘,手工配置的私有仓库令牌不受影响。
 }
 
 // ---- 上游 ----
