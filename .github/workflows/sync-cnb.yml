@@ -6,29 +6,26 @@
 # 孤儿提交,源码与 issue 都在 GitHub。release 产物由 release.yml 的
 # sync-cnb job 直传(三步 REST API)。
 #
-# 本 workflow:每次 push 到 main(含 tag 创建)后,
-#   1. 把一个仅含 README.md 的孤儿提交强推为 CNB 的 main——覆盖并**删除**
-#      历史上同步过的完整代码历史;stub 每次重建(内容+作者+日期固定,
-#      SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main 的代码;
-#   2. 把全部 v*/build-* 标签强推到 CNB。
+# 本 workflow(仅手动触发):把一个仅含 README.md 的孤儿提交强推为 CNB 的
+# main——覆盖并**删除**历史上同步过的完整代码历史;stub 每次重建(内容+
+# 作者+日期固定,SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main
+# 的代码;再把全部 v*/build-* 标签强推到 CNB。
 # 用裸 git push(凭据走 Authorization header 的 Basic 形式,username=cnb、
 # password=CNB_TOKEN,CNB 的令牌即以此方式做 git 认证,Git Username 固定为
 # cnb)。零第三方 action、零 docker 依赖。
 #
 # 前置:GitHub repo secret CNB_TOKEN = CNB 个人设置→访问令牌 令牌值,
 #       勾 repo-code 读写(git push 需要)、repo-release 读写(release.yml 直传产物用)。
-# 注意:这里故意**不带** paths-ignore——tag 清单必须与 GitHub 侧完全一致,
-# md-only 提交也要跑一遍(顺带重建 stub,无副作用)。
+#
+# —— 2026-12-15 起不再随 push 自动运行:标签+stub 同步已并入 release.yml 的
+# sync-cnb job(发布成功后串行执行,一次推送只出一条 workflow 记录;且旧方案
+# push 时刻新 tag 还没建,标签同步要等下一次 push 才补上,时序是错的)。
+# 本文件仅保留手动触发(workflow_dispatch)作补同步入口:CNB 侧被手动动过、
+# 或从旧版迁移时在 Actions 页 → Sync CNB mirror → Run workflow。
 
 name: Sync CNB mirror
 
 on:
-  push:
-    branches:
-      - main
-    tags:
-      - 'v*'
-      - 'build-*'
   workflow_dispatch:
 
 concurrency:
