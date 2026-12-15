@@ -2021,10 +2021,29 @@ mod tests {
     fn cnb_list_page_asset_collection() {
         let mm = version_prefix();
         let cur = current_build_ts();
+        // 资产名按**当前平台**拼(pick_asset 只挑本平台格式,跨平台 CI 都能跑),
+        // 再配一条异平台资产验证收集不过滤、挑选才过滤。
+        let plat = platform_asset_tag();
+        let arch = arch_asset_tag();
+        let ext = match std::env::consts::OS {
+            "windows" => ".exe",
+            "macos" => ".dmg",
+            _ => ".appimage",
+        };
+        let other_plat = match std::env::consts::OS {
+            "windows" => "-linux",
+            _ => "-windows",
+        };
+        let other_ext = match std::env::consts::OS {
+            "windows" => ".appimage",
+            _ => ".exe",
+        };
         // 场景:CI 被取消留下 assets=[] 的 latest release(比当前新),
         // 旧一条 release 带真实资产(也比当前新,如发布回滚/补传产物)。
         let new = cur + 100;
         let old = cur + 50;
+        let own = format!("linx-agent-{mm}{old}{plat}-{arch}{ext}");
+        let other = format!("linx-agent-{mm}{old}{other_plat}-{arch}{other_ext}");
         let payload = serde_json::json!({
             "props": { "pageProps": { "initialState": { "slug": { "repo": { "index": {
                 "releasesInfo": {
@@ -2039,13 +2058,13 @@ mod tests {
                             "is_latest": false,
                             "assets": [
                                 {
-                                    "name": format!("linx-agent-{mm}{old}-windows-amd64.exe"),
-                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/linx-agent-{mm}{old}-windows-amd64.exe"),
+                                    "name": own,
+                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/{own}"),
                                     "size_in_byte": 15624704
                                 },
                                 {
-                                    "name": format!("linx-agent-{mm}{old}-linux-amd64.AppImage"),
-                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/linx-agent-{mm}{old}-linux-amd64.AppImage")
+                                    "name": other,
+                                    "path": format!("/o/r/-/releases/download/v0.0.{old}/{other}")
                                 }
                             ]
                         }
@@ -2077,7 +2096,7 @@ mod tests {
                 }
             }
         }
-        // 空 release 被跳过;两条资产(windows + linux)都进收集列表,
+        // 空 release 被跳过;两条资产(本平台 + 异平台)都进收集列表,
         // 平台过滤交给 pick_asset。
         assert_eq!(list.len(), 2, "空 release 跳过,两条资产都收集");
         // pick_asset 从收集列表里能挑出比当前新的包;URL 拼站点根由
