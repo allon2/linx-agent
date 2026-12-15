@@ -38,16 +38,19 @@ test('更新包来源卡片在更新页且不在设置页', async ({ page }) => 
 
 test('更新包来源:回显配置值,保存后 save_config 收到改动', async ({ page }) => {
   await setupUpdate(page, {
-    update: { url: 'https://example.com/rel', local_dir: 'D:/pkgs', check_interval_hours: 12, proxy: 'http://127.0.0.1:7890' },
+    update: { url: 'https://example.com/rel', local_dir: 'D:/pkgs', check_interval_hours: 12, proxy: 'http://127.0.0.1:7890', token: 'cnb-tok-1' },
   });
   await expect(page.locator('#updateUrlInput')).toHaveValue('https://example.com/rel');
   await expect(page.locator('#updateLocalDirInput')).toHaveValue('D:/pkgs');
   await expect(page.locator('#updateIntervalInput')).toHaveValue('12');
   await expect(page.locator('#updateProxyInput')).toHaveValue('http://127.0.0.1:7890');
+  // 令牌回显(密码框掩码显示,但值可读出用于保存)。
+  await expect(page.locator('#updateTokenInput')).toHaveValue('cnb-tok-1');
   // 改动 + 保存:save_config 收到的 update 段反映新值。
   await page.locator('#updateUrlInput').fill('https://new.example.com/rel');
   await page.locator('#updateIntervalInput').fill('0');
   await page.locator('#updateProxyInput').fill('socks5://127.0.0.1:1080');
+  await page.locator('#updateTokenInput').fill('cnb-tok-2');
   await page.locator('#updateSaveBtn').click();
   await page.waitForFunction(() => window.__SAVED_CFG__ || null);
   const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
@@ -55,6 +58,29 @@ test('更新包来源:回显配置值,保存后 save_config 收到改动', async
   expect(upd.local_dir).toBe('D:/pkgs');
   expect(upd.check_interval_hours).toBe(0);
   expect(upd.proxy).toBe('socks5://127.0.0.1:1080');
+  expect(upd.token).toBe('cnb-tok-2');
+});
+
+// CNB 镜像源支持:令牌输入框存在、type=password 掩码、i18n 文案齐;
+// 清空令牌保存 = 配置里 token 置 null(不落空串)。
+test('更新令牌字段:密码掩码 + 清空后保存为 null', async ({ page }) => {
+  await setupUpdate(page, {
+    update: { url: 'https://cnb.cool/allon2-2026/linx-agent/-/releases', token: 'tok-abc' },
+  });
+  const tok = page.locator('#updateTokenInput');
+  await expect(tok).toBeVisible();
+  await expect(tok).toHaveAttribute('type', 'password');
+  await expect(tok).toHaveValue('tok-abc');
+  // 标签走 i18n(中文文案,不含未翻译键名)。
+  const label = await page.locator('label[data-i18n="update_token"]').textContent();
+  expect(label).toContain('访问令牌');
+  expect(label).not.toMatch(/^update_/);
+  // 清空令牌 + 保存 → 配置里为 null。
+  await tok.fill('');
+  await page.locator('#updateSaveBtn').click();
+  await page.waitForFunction(() => window.__SAVED_CFG__ || null);
+  const upd = await page.evaluate(() => window.__SAVED_CFG__.update);
+  expect(upd.token).toBeNull();
 });
 
 test('更新包来源 placeholder:URL 与扫描目录各有正确占位文案(不再显示键名)', async ({ page }) => {
@@ -111,8 +137,9 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   await page.locator('#checkUpdateBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
   // 删除的代理必须显式传空串(直连),不能传 undefined(后端会回落配置旧值)。
+  // 令牌同语义:表单没动 = 空串显式传(配置里也没有,None 与 "" 后端等价)。
   let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
-  expect(calls[0]).toEqual({ cmd: 'check_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '' });
+  expect(calls[0]).toEqual({ cmd: 'check_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
   // 「更新并重启」:无更新时不弹确认、不调 apply_update。
   await page.locator('#updateRestartBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
@@ -133,5 +160,5 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   const apply = calls.filter((c) => c.cmd === 'apply_update');
   expect(apply).toHaveLength(1);
-  expect(apply[0]).toEqual({ cmd: 'apply_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '' });
+  expect(apply[0]).toEqual({ cmd: 'apply_update', url: 'https://mirror.example.com/rel', localDir: '', proxy: '', token: '' });
 });

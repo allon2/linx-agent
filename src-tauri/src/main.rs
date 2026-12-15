@@ -1147,13 +1147,15 @@ async fn check_update(
     proxy: Option<String>,
     url: Option<String>,
     local_dir: Option<String>,
+    token: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
+    let token = resolve_update_override(token, None, update_token(&state));
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        match updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref()) {
+        match updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref(), token.as_deref()) {
             Ok(Some(c)) => Ok(serde_json::json!({
                 "available": true,
                 "build_ts": c.build_ts,
@@ -1184,14 +1186,17 @@ async fn apply_update(
     proxy: Option<String>,
     url: Option<String>,
     local_dir: Option<String>,
+    token: Option<String>,
 ) -> Result<(), String> {
     let url = resolve_update_override(url, Some(default_update_url().to_string()), update_url(&state));
     let local_dir = resolve_update_override(local_dir, None, update_local_dir(&state));
     let proxy = resolve_update_override(proxy, None, update_proxy(&state));
+    let token = resolve_update_override(token, None, update_token(&state));
     // AppHandle 可跨线程移动,拿去阻塞线程里用(apply 最后要退进程)。
     let res = tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        let candidate = updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref())?
+        let candidate =
+            updater::check_for_update(url.as_deref(), &dirs, proxy.as_deref(), token.as_deref())?
             .ok_or("没有可用的新版本")?;
         eprintln!(
             "[updater] 应用更新: {} (编译时间 {})",
@@ -1305,6 +1310,21 @@ fn update_local_dir(state: &AppState) -> Option<String> {
 /// 做 `${ENV}` 插值(如 `${HTTPS_PROXY}`)、trim 后为空视为未配置(直连)。
 fn update_proxy(state: &AppState) -> Option<String> {
     let raw = state.gateway.config.lock().ok().and_then(|c| c.update.proxy.clone())?;
+    let expanded = config::expand_env_str(raw.trim());
+    let t = expanded.trim().to_string();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t)
+    }
+}
+
+/// 更新设置:更新源访问令牌(配置的 update.token,CNB 源必需)。
+///
+/// 做 `${ENV}` 插值(如 `${CNB_TOKEN}`,令牌也可只存环境变量名不落配置文件)、
+/// trim 后为空视为未配置。
+fn update_token(state: &AppState) -> Option<String> {
+    let raw = state.gateway.config.lock().ok().and_then(|c| c.update.token.clone())?;
     let expanded = config::expand_env_str(raw.trim());
     let t = expanded.trim().to_string();
     if t.is_empty() {

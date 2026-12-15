@@ -208,8 +208,13 @@
                 <label data-i18n="update_proxy">更新代理地址(留空 = 直连)</label>
                 <input id="updateProxyInput" />
               </div>
+              <div class="update-source-field">
+                <label data-i18n="update_token">访问令牌(CNB 更新源必填,GitHub 留空)</label>
+                <input id="updateTokenInput" type="password" autocomplete="off" />
+              </div>
               <p class="hint" data-i18n="update_check_interval_hint"></p>
               <p class="hint" data-i18n="update_proxy_hint"></p>
+              <p class="hint" data-i18n="update_token_hint"></p>
               <p class="hint" data-i18n="update_sources_hint"></p>
               <div class="card-actions">
                 <button class="btn primary" id="updateSaveBtn" data-i18n="btn_save">保存配置</button>

@@ -338,6 +338,9 @@ jobs:
     needs: [build, prepare]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      # 发布的 tag(供 sync-cnb job 复用——ts 是 release 内部算出的最大平台时间戳)。
+      tag: v${{ needs.prepare.outputs.mm }}.${{ steps.ver.outputs.ts }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -473,3 +476,87 @@ jobs:
           # 重复打版同 tag 时刷新说明(保留产物)
           gh release edit "$TAG" --notes-file notes.md
           gh release view "$TAG" --json url -q .url
+
+  # 同步 Release 产物到 CNB(cnb.cool)国内镜像:
+  # GitHub Release 发布成功后,把同一批 dist 产物传到 CNB 同名 tag 的 release。
+  # 附件直传走 CNB 官方三步 API(拿预签名 URL → PUT → 确认),零 docker 依赖;
+  # 代码与 tag 本体由 sync-cnb.yml 的 git 镜像负责,这里只补 release 产物。
+  # 令牌 CNB_TOKEN(GitHub repo secret,= CNB 个人访问令牌,勾 repo-release 读写)。
+  sync-cnb:
+    name: 同步产物到 CNB 镜像
+    needs: release
+    if: ${{ github.repository == 'allon2/linx-agent' && success() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CNB_REPO: allon2-2026/linx-agent
+      CNB_API: https://api.cnb.cool
+      CNB_WEB: https://cnb.cool
+      TAG: ${{ needs.release.outputs.tag }}
+      CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist
+
+      - name: 上传产物到 CNB Release
+        run: |
+          set -e
+          auth="Authorization: Bearer $CNB_TOKEN"
+          api_release="$CNB_API/$CNB_REPO/-/releases"
+
+          # release 不存在则创建(tag 不存在时 CNB 按 target_commitish 自动建;
+          # tag 本体由 sync-cnb.yml 镜像推送,这里 target_commitish 只是兜底)。
+          code=$(curl -sS -o rel.json -w '%{http_code}' -H "$auth" "$api_release/tags/$TAG" || echo 000)
+          if [ "$code" != "200" ]; then
+            echo "CNB 无 $TAG release(查询 HTTP $code),创建…"
+            jq -n --arg tag "$TAG" \
+              '{tag_name:$tag, name:("Linx Agent " + $tag), target_commitish:"main", make_latest:"true"}' \
+              > body.json
+            code=$(curl -sS -o rel.json -w '%{http_code}' -X POST -H "$auth" \
+              -H 'Content-Type: application/json' -d @body.json "$api_release" || echo 000)
+            if [ "$code" != "201" ]; then
+              echo "创建 release 失败(HTTP $code):"; cat rel.json; exit 1
+            fi
+          fi
+          release_id=$(jq -r '.id' rel.json)
+          echo "release_id=$release_id (tag=$TAG)"
+
+          # 逐个产物直传:upload-url → PUT → confirm。同名附件 overwrite 覆盖
+          # (重复打版同 tag 时刷新产物)。
+          for f in dist/*; do
+            name=$(basename "$f")
+            size=$(stat -c%s "$f")
+            echo "== $name ($size bytes)"
+            jq -n --arg n "$name" --argjson s "$size" \
+              '{asset_name:$n, size:$s, overwrite:true}' > up.json
+            code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" \
+              -H 'Content-Type: application/json' -d @up.json \
+              "$api_release/$release_id/asset-upload-url" || echo 000)
+            if [ "$code" != "201" ]; then
+              echo "获取上传地址失败(HTTP $code):"; cat upresp.json; exit 1
+            fi
+            upload_url=$(jq -r '.upload_url' upresp.json)
+            verify_url=$(jq -r '.verify_url' upresp.json)
+            # PUT 预签名地址(不带 Bearer,预签名 URL 自带凭证)。
+            curl -sS --fail-with-body -X PUT --upload-file "$f" "$upload_url" >/dev/null
+            # 确认:verify_url 形如
+            # {api}/{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{path},
+            # 直接 POST 它即可(CNB 文档语义);忽略非 2xx(部分场景 PUT 落盘即生效)。
+            code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" "$verify_url" || echo 000)
+            echo "   confirm: HTTP $code"
+          done
+
+          # 校验:列出 release 资产,确认全部就位(名字对得上即算,大小不比对——
+          # CNB 资产 size 字段历史上有延迟)。
+          curl -sS -H "$auth" "$api_release/tags/$TAG" -o rel2.json
+          echo "CNB 端资产清单:"
+          jq -r '.assets[].name' rel2.json
+          missing=0
+          for f in dist/*; do
+            name=$(basename "$f")
+            jq -e --arg n "$name" '.assets[] | select(.name == $n)' rel2.json >/dev/null || { echo "缺 $name"; missing=1; }
+          done
+          [ "$missing" = "0" ] || { echo "有产物未同步成功"; exit 1; }
+          echo "CNB 镜像同步完成: $CNB_WEB/$CNB_REPO/-/releases/tag/$TAG"

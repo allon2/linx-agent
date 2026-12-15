@@ -1,0 +1,64 @@
+# GitHub → CNB(cnb.cool)代码镜像同步
+#
+# CNB 仓库 https://cnb.cool/allon2-2026/linx-agent 是本项目的国内镜像,
+# 供国内网络环境下载更新包(自更新器「下载 URL」可填 CNB Releases 地址,
+# 配 CNB 访问令牌;release 产物由 release.yml 的 sync-cnb job 直传)。
+#
+# 本 workflow:每次 push 到 main(含 tag 创建)后,把 main 分支与全部 v*/build-*
+# 标签强推到 CNB——用裸 git push(凭据走 Authorization header 的 Basic 形式,
+# username=cnb、password=CNB_TOKEN,CNB 的令牌即以此方式做 git 认证,
+# Git Username 固定为 cnb)。零第三方 action、零 docker 依赖。
+#
+# 前置:GitHub repo secret CNB_TOKEN = CNB 个人设置→访问令牌 令牌值,
+#       勾 repo-code 读写(git push 需要)。
+# 注意 paths-ignore 不适用于本文件自身之外的判断——这里故意**不带** paths-ignore:
+# 代码与 tag 同步必须与 GitHub 侧完全一致,md-only 提交也要镜像过去。
+
+name: Sync CNB mirror
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+      - 'build-*'
+  workflow_dispatch:
+
+concurrency:
+  group: sync-cnb
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: 镜像 main + tags 到 CNB
+    if: ${{ github.repository == 'allon2/linx-agent' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # 全量历史 + 全部 tag:镜像必须完整
+
+      - name: 推送 main 与 tags 到 CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_URL: https://cnb.cool/allon2-2026/linx-agent.git
+        run: |
+          set -e
+          # CNB git over HTTP 的认证:username=cnb(固定,令牌页展示的
+          # "Git Username: cnb"),password=访问令牌。
+          git config --global credential.helper ''
+          git remote add cnb "https://cnb:${CNB_TOKEN}@${CNB_URL#https://}"
+          # main 强推(镜像语义:GitHub main 永远是真源;CNB 侧无本地提交,
+          # force 只是防意外分叉卡住)。
+          git push cnb --force refs/heads/main:refs/heads/main
+          # 全部 v*/build-* 标签强推(--force 覆盖 CNB 侧同名校签)。
+          git tag --list 'v*' 'build-*' --format='%(refname)' | while read -r ref; do
+            git push cnb --force "$ref:$ref" || echo "推送 $ref 失败(继续)"
+          done
+          git remote remove cnb
+          echo "CNB 镜像已同步: main + $(git tag --list 'v*' 'build-*' | wc -l) 个标签"

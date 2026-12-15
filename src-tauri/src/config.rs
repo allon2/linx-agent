@@ -145,11 +145,16 @@ pub struct UpdateConfig {
     /// 留空直连。GitHub 在部分网络环境直连失败,配置代理后检查(GitHub API)
     /// 与下载(releases 资产)都经它发出。
     pub proxy: Option<String>,
+    /// 更新源访问令牌(Bearer)。CNB(cnb.cool)的 release API 一律要求认证
+    /// (公开仓库匿名也 401,实测),把「下载 URL」填成 CNB Releases 地址时
+    /// 需在此填 CNB 访问令牌(个人设置→访问令牌,勾 repo-contents 读);
+    /// GitHub 源无需令牌,留空即可。支持 `${ENV}` 插值。
+    pub token: Option<String>,
 }
 
 impl Default for UpdateConfig {
     fn default() -> Self {
-        Self { url: None, local_dir: None, check_interval_hours: None, proxy: None }
+        Self { url: None, local_dir: None, check_interval_hours: None, proxy: None, token: None }
     }
 }
 

@@ -8,11 +8,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
-## [Unreleased] - 2026-12-13
+## [Unreleased] - 2026-12-15
 
 ### EN
 
 #### Added
+- **CNB (cnb.cool) domestic mirror for self-update**: releases are now mirrored to `https://cnb.cool/allon2-2026/linx-agent` for users where GitHub is slow or unreachable. CI pushes `main` and release tags to CNB on every push (`sync-cnb.yml`) and uploads the same dist assets to the CNB release after the GitHub Release succeeds (`sync-cnb` job in `release.yml`, direct three-step REST upload — pre-signed URL → PUT → confirm — no docker). The updater accepts CNB Releases page URLs (`https://cnb.cool/<owner>/<repo>[/-/releases[/latest]]`): the CNB API is schema-compatible with GitHub's (assets name/browser_download_url), so platform asset picking, build-timestamp pre-filtering and download verification are all reused. **CNB always requires a Bearer token, even for public repos**, so the Update page gains an "Access token" field (`update.token`, password-masked, `${ENV}` interpolation supported) — the token is attached **only** to cnb.cool/api.cnb.cool requests, never to GitHub or other hosts. A CNB URL without a token fails with a clear message instead of a bare 401. The tray update check follows the same setting.
 - **Model price table** (ROADMAP 1.2): every model's metadata now carries `input_price` / `output_price` in USD per million tokens. The GUI model table gains two editable numeric columns (right after "Free"); leaving them empty falls back to a built-in price table covering common models (matched by lowercase substring, more specific patterns first), so costs work out of the box and stay overridable per model. Cache reads are billed at 10% of the input price and cache writes at 125%.
 - **Usage accounting** (ROADMAP 1.3): every completed request is recorded as a lightweight usage record — time, API key name, client protocol, model, upstream, upstream model, status, input/output tokens, cache read/write tokens, body bytes, duration and computed cost. Records live in an in-memory ring (20 000 entries) and are appended to daily JSONL files under `~/.linx-agent/usage/` (retention follows the logging retention setting), in both GUI and CLI (`serve`) modes. Usage is extracted from streaming SSE (per-protocol parsers) and non-streaming JSON responses on both the passthrough and translation paths, including Gemini direct hits.
 - **Usage statistics panel** (ROADMAP 1.4): the Logs page gains a "Usage Stats" block below the hourly chart, with three aggregate tables — by day, by API key and by model — showing requests, errors, input/output/cache tokens, total duration and cost. Costs show a `*` marker when some requests were unpriced, and tokens use compact k/M abbreviations. Backed by a new `get_usage_stats` Tauri command aggregating the usage store.
@@ -36,9 +37,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ## 中文
 
-### [Unreleased] - 2026-12-13
+### [Unreleased] - 2026-12-15
 
 #### 新增
+- **CNB(cnb.cool)国内镜像自更新源**:Release 同步镜像到 `https://cnb.cool/allon2-2026/linx-agent`,供 GitHub 访问慢/不通的环境下载。CI 每次推送把 main 与发布 tag 镜像到 CNB(`sync-cnb.yml`),GitHub Release 发布成功后把同一批产物直传 CNB 同名 release(`release.yml` 的 `sync-cnb` job,三步 REST 直传——预签名 URL → PUT → 确认,零 docker 依赖)。更新器认 CNB Releases 页面地址(`https://cnb.cool/<owner>/<repo>[/-/releases[/latest]]`):CNB API 与 GitHub 同构(assets name/browser_download_url),平台资产挑选、编译时间预筛、下载后校验全部复用。**CNB 一律要求 Bearer 令牌(公开仓库也如此)**,「更新」页因此新增「访问令牌」输入框(配置字段 `update.token`,密码掩码,支持 `${ENV}` 插值)——令牌**只**附带在 cnb.cool/api.cnb.cool 请求上,绝不发给 GitHub 等其他源;CNB 地址没配令牌时报明确错误而不是裸 401。托盘检查更新走同一配置。
 - **模型价格表**(路线图 1.2):每个模型的元数据带 `input_price` / `output_price`(每百万 token,美元)。GUI 模型表格新增两个可直接编辑的数字列(「免费」列之后);留空走**内置价表**(按模型名小写包含匹配,先专后泛,覆盖常见模型)——开箱即用又可按模型覆盖。缓存读按输入单价 ×0.1 计价,缓存写 ×1.25。
 - **用量记账**(路线图 1.3):每个完成的请求落一条轻量用量记录——时间、密钥名、客户端协议、模型、上游、上游模型、状态、输入/输出 tokens、缓存读/写 tokens、请求体字节数、耗时与计算出的成本。记录存**内存环形缓冲**(2 万条)+ 按天落盘 `~/.linx-agent/usage/` 下的 JSONL 文件(保留期跟随日志保留设置),GUI 与 CLI(`serve`)模式都记。用量从流式 SSE(按协议解析)与非流式 JSON 响应里提取,透传与翻译两条路径都覆盖,Gemini 直击也记。
 - **用量统计面板**(路线图 1.4):日志页每小时柱状图下方新增「用量统计」区块,三张聚合表——按天 / 按密钥 / 按模型——列出请求数、错误数、输入/输出/缓存 tokens、总耗时与成本。存在未计价请求时成本列带 `*` 标记,tokens 用 k/M 缩写。由新 Tauri 命令 `get_usage_stats` 聚合用量存储支撑。

@@ -309,6 +309,7 @@ function updateSourceOverrides() {
     url: val("updateUrlInput"),
     localDir: val("updateLocalDirInput"),
     proxy: val("updateProxyInput"),
+    token: val("updateTokenInput"),
   };
 }
 
@@ -403,11 +404,12 @@ async function updateAndRestart() {
 // 渲染更新页的「更新包来源」卡片(下载 URL / 扫描目录 / 检查周期 / 更新代理)。
 // 与版本信息一起在切到更新页时刷新;输入改动只写 cfg,点「保存配置」才落盘。
 function renderUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null });
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
+  const tokenInput = document.getElementById("updateTokenInput");
   if (!urlInput || urlInput.dataset.bound) return; // 只绑定一次,重填值即可
   urlInput.dataset.bound = "1";
   urlInput.placeholder = t("update_url_placeholder");
@@ -423,6 +425,11 @@ function renderUpdateSources() {
   proxyInput.dataset.bound = "1";
   proxyInput.placeholder = t("update_proxy_placeholder");
   proxyInput.addEventListener("input", () => (upd.proxy = proxyInput.value.trim() || null));
+  // 令牌:type=password 不回显明文;保存的是原值(不做掩码——本机配置文件
+  // 与代理/密钥同域,用户自己管;支持 ${ENV} 插值把令牌留在环境变量里)。
+  tokenInput.dataset.bound = "1";
+  tokenInput.placeholder = t("update_token_placeholder");
+  tokenInput.addEventListener("input", () => (upd.token = tokenInput.value.trim() || null));
   document.getElementById("updateSaveBtn").addEventListener("click", async () => {
     const btn = document.getElementById("updateSaveBtn");
     btn.disabled = true;
@@ -440,11 +447,12 @@ function renderUpdateSources() {
 // 把 cfg.update 的当前值填进「更新包来源」输入框(每次切到更新页都刷新,
 // 避免别处保存后显示陈旧值;正在输入的焦点不覆盖)。
 function fillUpdateSources() {
-  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null });
+  const upd = cfg.update || (cfg.update = { url: null, local_dir: null, check_interval_hours: null, proxy: null, token: null });
   const urlInput = document.getElementById("updateUrlInput");
   const dirInput = document.getElementById("updateLocalDirInput");
   const intervalInput = document.getElementById("updateIntervalInput");
   const proxyInput = document.getElementById("updateProxyInput");
+  const tokenInput = document.getElementById("updateTokenInput");
   if (document.activeElement !== urlInput) urlInput.value = upd.url ?? "";
   if (document.activeElement !== dirInput) dirInput.value = upd.local_dir ?? "";
   if (document.activeElement !== intervalInput)
@@ -453,6 +461,7 @@ function fillUpdateSources() {
         ? 24
         : upd.check_interval_hours;
   if (document.activeElement !== proxyInput) proxyInput.value = upd.proxy ?? "";
+  if (document.activeElement !== tokenInput) tokenInput.value = upd.token ?? "";
 }
 
 // ---- 上游 ----

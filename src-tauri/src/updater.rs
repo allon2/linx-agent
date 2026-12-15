@@ -558,7 +558,8 @@ fn proxy_blocking_client(
 
 /// 从 URL 下载新版本 exe,**落成规范的带版本号更新包**后返回候选。
 ///
-/// 走配置的更新代理(`proxy`,None/空 = 直连);失败返回 Err。
+/// 走配置的更新代理(`proxy`,None/空 = 直连);`token` 为更新源访问令牌
+/// (仅对 CNB 域名生效,见 [`attach_bearer`]);失败返回 Err。
 ///
 /// 落盘位置:exe 目录下的 `update\` 子目录(见 [`download_dir`])——下载的包
 /// 不散在程序目录。临时文件与最终包同目录,保证改名是同盘原子操作。
@@ -568,7 +569,11 @@ fn proxy_blocking_client(
 /// 墓碑清理——「检查更新」从 URL 下载后若只留临时文件,点「重启更新版本」时
 /// 本地扫描不到,只能再从 URL 重新下载一遍;落成规范包后下载一次永久可用,
 /// 托盘菜单的「重启更新版本」文案与实际可用性一致。
-pub fn download_update(url: &str, proxy: Option<&str>) -> Result<Candidate, String> {
+pub fn download_update(
+    url: &str,
+    proxy: Option<&str>,
+    token: Option<&str>,
+) -> Result<Candidate, String> {
     let cur_ts = current_build_ts();
     let exe = current_exe().map_err(|e| format!("取自身路径失败: {e}"))?;
     let dir = exe
@@ -583,8 +588,11 @@ pub fn download_update(url: &str, proxy: Option<&str>) -> Result<Candidate, Stri
     tmp_os.push(".download.tmp");
     let tmp = PathBuf::from(tmp_os);
     let client = proxy_blocking_client(120, proxy)?;
-    let resp = client
-        .get(url)
+    let mut req = client.get(url);
+    if let Some(v) = attach_bearer(url, token) {
+        req = req.header("Authorization", v);
+    }
+    let resp = req
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("下载失败: {e}"))?;
@@ -732,6 +740,54 @@ fn github_api_url(page_url: &str) -> String {
     format!("https://api.github.com/repos/{owner}/{repo}/releases/latest")
 }
 
+/// 判断 URL 是否是 CNB Releases 页面地址(国内镜像源,cnb.cool):
+/// `https://cnb.cool/<owner>/<repo>[/-/releases[/latest]]`(允许尾随斜杠)。
+/// CNB 的 release API 一律要求 Bearer 令牌(公开仓库匿名也 401),所以走
+/// 这条路必须配合 `update.token` 使用。
+pub fn is_cnb_releases_url(url: &str) -> bool {
+    let u = url.trim().trim_end_matches('/');
+    let Some(rest) = u.strip_prefix("https://cnb.cool/") else {
+        return false;
+    };
+    // 排除插件等非仓库路径:仓库路径就是 owner/repo(+ 可选 /-/releases[/latest])。
+    let mut seg = rest.split('/');
+    let owner = seg.next().unwrap_or("");
+    let repo = seg.next().unwrap_or("");
+    if owner.is_empty() || repo.is_empty() {
+        return false;
+    }
+    match (seg.next(), seg.next(), seg.next()) {
+        (None, _, _) => true,
+        // owner/repo/-/releases 或 owner/repo/-/releases/latest
+        (Some("-"), Some("releases"), None) => true,
+        (Some("-"), Some("releases"), Some("latest")) => seg.next().is_none(),
+        _ => false,
+    }
+}
+
+/// 从 CNB Releases 页面地址推导 API 地址(`cnb.cool/<owner>/<repo>[/-/releases[/latest]]`
+/// → `api.cnb.cool/<owner>/<repo>/-/releases/latest`)。响应结构与 GitHub API
+/// 兼容(assets[].name / assets[].browser_download_url),资产挑选逻辑复用。
+fn cnb_api_url(page_url: &str) -> String {
+    let u = page_url.trim().trim_end_matches('/');
+    let rest = u.strip_prefix("https://cnb.cool/").unwrap_or(u);
+    let mut seg = rest.split('/');
+    let owner = seg.next().unwrap_or("");
+    let repo = seg.next().unwrap_or("");
+    format!("https://api.cnb.cool/{owner}/{repo}/-/releases/latest")
+}
+
+/// 更新源访问令牌是否应对该 URL 生效:只对 CNB 域名附带 Bearer——GitHub
+/// 无需令牌,也不该把配置里的 CNB 令牌发给别处(防止令牌随请求泄漏到第三方)。
+fn attach_bearer(url: &str, token: Option<&str>) -> Option<String> {
+    let t = token.map(str::trim).filter(|s| !s.is_empty())?;
+    if is_cnb_releases_url(url) || url.trim().starts_with("https://api.cnb.cool/") || url.trim().starts_with("https://cnb.cool/") {
+        Some(format!("Bearer {t}"))
+    } else {
+        None
+    }
+}
+
 /// 从 release 资产名里解析平台后缀是否与当前平台匹配:
 /// `<bin>-<mm>.<ts>[-platform].<ext>`(mm = major.minor,读 Cargo.toml)→
 /// 版本号取**前导数字**,剩下的是平台后缀 + 扩展名。带本平台后缀
@@ -779,16 +835,23 @@ fn asset_matches_platform(name: &str) -> bool {
 /// `Ok(None)`(其余错误=网络/API 故障,照旧上抛给 UI 显示)。
 const NO_NEWER_SENTINEL: &str = "NO_NEWER_VERSION:";
 
-fn github_latest_asset(
+fn latest_asset(
     api_url: &str,
     proxy: Option<&str>,
+    token: Option<&str>,
 ) -> Result<(String, String, (u64, bool)), String> {
     let cur_ts = current_build_ts();
     let client = proxy_blocking_client(30, proxy)?;
-    let resp = client
+    let mut req = client
         .get(api_url)
         .header("User-Agent", format!("{APP_BIN_NAME}-updater"))
-        .header("Accept", "application/vnd.github+json")
+        .header("Accept", "application/vnd.github+json");
+    // CNB API 一律要求认证(公开仓库匿名也 401);attach_bearer 内部已按
+    // 域名过滤,令牌不会发给 GitHub 等其他源。
+    if let Some(v) = attach_bearer(api_url, token) {
+        req = req.header("Authorization", v);
+    }
+    let resp = req
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("查询最新版本失败: {e}"))?;
@@ -889,48 +952,68 @@ fn pick_asset<'a>(
     best
 }
 
-/// 处理配置的更新地址:GitHub Releases 页面地址 → 查 API 挑当前平台最新资产
-/// 下载;普通 URL → 直接下载。返回候选(无新版返回 Ok(None))。
+/// 处理配置的更新地址:GitHub Releases / CNB Releases 页面地址 → 查 API 挑
+/// 当前平台最新资产下载;普通 URL → 直接下载。返回候选(无新版返回 Ok(None))。
 ///
 /// GitHub 路径允许「暂时查不到(API 限流/断网)」降级为 Ok(None)还是报错?
 /// —— 报错:用户显式点了「检查更新」,静默的 None 会显示「已是最新版本」,
 /// 掩盖网络问题;托盘静默检查那边自己把 Err 当「无更新」处理。
 /// 例外:线上有本平台资产但都不比当前新(NO_NEWER_SENTINEL)不是故障,
 /// 是「已是最新」的正常结论,由 check_for_update 转成 Ok(None)。
-pub fn resolve_update_from_url(url: &str, proxy: Option<&str>) -> Result<Option<Candidate>, String> {
+pub fn resolve_update_from_url(
+    url: &str,
+    proxy: Option<&str>,
+    token: Option<&str>,
+) -> Result<Option<Candidate>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
-        let (asset_url, asset_name, _pick) = github_latest_asset(&api, proxy)?;
-        let mut c = download_update(&asset_url, proxy)?;
+        let (asset_url, asset_name, _pick) = latest_asset(&api, proxy, token)?;
+        let mut c = download_update(&asset_url, proxy, token)?;
         c.source = format!("GitHub Release: {asset_name}");
         Ok(Some(c))
+    } else if is_cnb_releases_url(url) {
+        if token.map(str::trim).filter(|s| !s.is_empty()).is_none() {
+            return Err(
+                "CNB 更新源需要访问令牌:请在「更新」页填入 CNB 令牌(公开仓库也要求认证)"
+                    .to_string(),
+            );
+        }
+        let api = cnb_api_url(url);
+        let (asset_url, asset_name, _pick) = latest_asset(&api, proxy, token)?;
+        let mut c = download_update(&asset_url, proxy, token)?;
+        c.source = format!("CNB Release: {asset_name}");
+        Ok(Some(c))
     } else {
-        download_update(url, proxy).map(Some)
+        download_update(url, proxy, token).map(Some)
     }
 }
 
 /// 检查更新:先查本地目录,再试配置的 URL,返回比当前新的候选。
 ///
 /// 本地有更新的编译产物时优先用本地(不依赖网络);否则试 URL。
-/// URL 支持两种形态:
+/// URL 支持三种形态:
 /// - GitHub Releases 页面地址(如 `https://github.com/allon2/linx-agent/releases`)
 ///   —— 调 API 查最新发布、按平台挑资产、按资产名里的编译时间预筛再下载;
-/// - 普通直链 —— 直接下载。
+/// - CNB Releases 页面地址(如 `https://cnb.cool/allon2-2026/linx-agent/-/releases`)
+///   —— 国内镜像源,同上(API 兼容 GitHub),但**必须**在设置里配 CNB 访问令牌;
+/// - 普通直链 —— 直接下载(仅 CNB 域名会附带令牌)。
 /// `url` 为空/下载失败不影响本地检测。
 ///
 /// `proxy` 为检查/下载走的出站代理(http/https/socks5,已做 `${ENV}` 插值;
 /// 留空直连)——GitHub 在部分网络环境直连不通,由用户在设置里配置。
+/// `token` 为更新源访问令牌(仅 CNB 源需要,支持 `${ENV}` 插值)。
 pub fn check_for_update(
     url: Option<&str>,
     dirs: &[PathBuf],
     proxy: Option<&str>,
+    token: Option<&str>,
 ) -> Result<Option<Candidate>, String> {
     let mut errors: Vec<String> = Vec::new();
     if let Some(c) = find_local_update(dirs) {
         return Ok(Some(c));
     }
     if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
-        match resolve_update_from_url(u, proxy) {
+        match resolve_update_from_url(u, proxy, token) {
             Ok(c) => return Ok(c),
             // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
             Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
@@ -1605,6 +1688,87 @@ mod tests {
             github_api_url("https://github.com/allon2/linx-agent/releases/latest/"),
             "https://api.github.com/repos/allon2/linx-agent/releases/latest"
         );
+    }
+
+    /// CNB Releases 页面地址识别:仓库根 / `/-/releases` / `/-/releases/latest`
+    /// 都认;插件等更深层路径、tag 页、其他域名不认。
+    #[test]
+    fn cnb_releases_url_detection() {
+        assert!(is_cnb_releases_url("https://cnb.cool/allon2-2026/linx-agent"));
+        assert!(is_cnb_releases_url(
+            "https://cnb.cool/allon2-2026/linx-agent/"
+        ));
+        assert!(is_cnb_releases_url(
+            "https://cnb.cool/allon2-2026/linx-agent/-/releases"
+        ));
+        assert!(is_cnb_releases_url(
+            "https://cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        ));
+        assert!(is_cnb_releases_url(
+            " https://cnb.cool/allon2-2026/linx-agent/-/releases/latest "
+        ));
+        assert!(!is_cnb_releases_url(
+            "https://cnb.cool/allon2-2026/linx-agent/-/releases/tag/v1"
+        ));
+        assert!(!is_cnb_releases_url("https://cnb.cool/only-owner"));
+        assert!(!is_cnb_releases_url(
+            "https://cnb.cool/allon2-2026/linx-agent/-/git/tree/main"
+        ));
+        assert!(!is_cnb_releases_url(
+            "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        ));
+        assert!(!is_cnb_releases_url(
+            "https://github.com/allon2/linx-agent/releases"
+        ));
+    }
+
+    /// CNB API 地址推导:仓库根 / releases 页 / latest 都归一成
+    /// api.cnb.cool/<owner>/<repo>/-/releases/latest。
+    #[test]
+    fn cnb_api_url_derivation() {
+        assert_eq!(
+            cnb_api_url("https://cnb.cool/allon2-2026/linx-agent"),
+            "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        );
+        assert_eq!(
+            cnb_api_url("https://cnb.cool/allon2-2026/linx-agent/-/releases"),
+            "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        );
+        assert_eq!(
+            cnb_api_url("https://cnb.cool/allon2-2026/linx-agent/-/releases/latest/"),
+            "https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest"
+        );
+    }
+
+    /// 令牌只在 CNB 域名附带(仓库页/releases 页/下载直链/API 直链),GitHub
+    /// 与其他域名绝不带——防止 CNB 令牌随请求发往第三方。
+    #[test]
+    fn bearer_only_for_cnb() {
+        let t = Some("tok-123");
+        assert_eq!(
+            attach_bearer("https://cnb.cool/allon2-2026/linx-agent/-/releases", t),
+            Some("Bearer tok-123".to_string())
+        );
+        assert_eq!(
+            attach_bearer(
+                "https://cnb.cool/allon2-2026/linx-agent/-/releases/download/v1/linx-agent-0.0.1.exe",
+                t
+            ),
+            Some("Bearer tok-123".to_string())
+        );
+        assert_eq!(
+            attach_bearer("https://api.cnb.cool/allon2-2026/linx-agent/-/releases/latest", t),
+            Some("Bearer tok-123".to_string())
+        );
+        assert_eq!(attach_bearer("https://github.com/a/b/releases", t), None);
+        assert_eq!(
+            attach_bearer("https://api.github.com/repos/a/b/releases/latest", t),
+            None
+        );
+        assert_eq!(attach_bearer("https://example.com/x", t), None);
+        // 空白/空令牌不附带。
+        assert_eq!(attach_bearer("https://cnb.cool/a/b", Some("  ")), None);
+        assert_eq!(attach_bearer("https://cnb.cool/a/b", None), None);
     }
 
     /// 平台资产匹配:本平台带后缀包与无后缀包(历史发布/本地包格式)都认,
