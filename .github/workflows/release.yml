@@ -63,7 +63,8 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: write # 发布 Release 与上传产物
+  actions: write  # sync-cnb-mirror 尾棒 gh workflow run 触发 sync-cnb.yml(GITHUB_TOKEN 默认无 dispatch 权限,403 Resource not accessible by integration)
 
 jobs:
   # 预备:算统一版本时间戳(一次),所有平台共用 → 各平台产物版本号一致;
