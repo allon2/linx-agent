@@ -571,7 +571,10 @@ jobs:
 
               # 3) 逐个产物直传:upload-url → PUT → confirm。同名附件已存在则跳过
               #    (续传);不存在时 overwrite:true 覆盖(重复打版同 tag 时刷新)。
-              for f in dist/*; do
+              #    顺序**先小后大**(ls -Sr 按大小升序):小文件秒传先落位,慢速
+              #    大包(AppImage ~90MiB 要 14.5 分钟)放最后——中途断流时其他
+              #    资产已全部到位,续传轮只补最后几个大包,不白等。
+              for f in $(ls -Sr dist/*); do
                 name=$(basename "$f")
                 size=$(stat -c%s "$f")
                 if jq -e --arg n "$name" '.assets[] | select(.name == $n)' have.json >/dev/null 2>&1; then
