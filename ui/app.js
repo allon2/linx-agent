@@ -258,6 +258,16 @@ async function refreshUpdatePanel() {
   document.getElementById("updateCheckResult").textContent = "";
   // 重新打开更新页:进度条复位隐藏(轮询若还在跑,下一轮 tick 会重新显示)。
   document.getElementById("downloadProgress").classList.add("hidden");
+  // 后端正有下载在跑(托盘「检查更新」/静默检查发起的,GUI 状态槽没写):
+  // 接管轮询,进度条照画——不然打开更新页看不到"正在下载"这回事。
+  // autoApplyAfterDownload 不动(托盘路径没有"下载完自动装"语义,完成只亮行)。
+  try {
+    const st = await invoke("update_download_status");
+    if (st && st.downloading && !updateDlTimer) {
+      autoApplyAfterDownload = false;
+      startPollDownload(st.version || "");
+    }
+  } catch (_) { /* 状态查不到就算了,不影响面板其余部分 */ }
   // 打开更新页即查一次本机已下载包(不联网),有则亮「重启以更新」行。
   await refreshDownloadedRow();
 }
@@ -354,6 +364,9 @@ async function checkUpdate() {
 // update_download_status;完成/失败后刷新「已下载」行并停止轮询。
 // 下载本身走停滞看门狗(30s 无数据才判死),慢链路不再像旧 120s 总超时那样误报。
 // 轮询间隙(2s)的字节差即下载速度,连同已下载/总大小/百分比画进进度条。
+// **只有 done/error 才是终态**(2026-12-16):后端把状态置为 downloading 前
+// 要先探测(1~3s),期间轮询读到 idle 不是"下载完了"——立即停轮询会让
+// 进度条再不出来(表现为"没有下载进度")。idle 就继续等。
 async function startPollDownload(ver) {
   if (updateDlTimer) clearInterval(updateDlTimer); // 已有轮询在跑:复用(版本以新点击为准)
   try {
@@ -382,13 +395,29 @@ async function startPollDownload(ver) {
       lastReceived = st.received;
       return; // 继续等
     }
+    if (!st.done && !st.error) return; // 空闲:探测还没完,继续等(见函数注释)
     clearInterval(updateDlTimer);
     updateDlTimer = null;
     prog.classList.add("hidden");
     if (st.done) {
+      // 「更新并重启」发起的下载:完成即用刚下好的包换文件重启,不再让
+      // 用户手动点一次「重启以更新」(按钮语义就是一步到位)。
+      if (autoApplyAfterDownload) {
+        autoApplyAfterDownload = false;
+        out.textContent = t("update_applying");
+        try {
+          await invoke("apply_downloaded", { localDir: updateSourceOverrides().localDir });
+          setTimeout(() => setStatus(t("restart_failed"), true), 8000);
+        } catch (e) {
+          out.textContent = t("update_check_failed") + ": " + String(e);
+          await refreshDownloadedRow();
+        }
+        return;
+      }
       out.textContent = t("update_downloaded_ready").replace("{v}", st.version || ver);
       await refreshDownloadedRow();
-    } else if (st.error) {
+    } else {
+      autoApplyAfterDownload = false;
       out.textContent = t("update_check_failed") + ": " + st.error;
       await refreshDownloadedRow();
     }
@@ -482,9 +511,14 @@ async function applyDownloaded() {
   }
 }
 
-// 更新并重启:先轻量探测拿版本号确认(不下载,秒回),确认后 apply_update
-// 一步到位(下载 + 校验 + 换文件 + 重启)。本机已有更新包时确认后直接装,
-// 不再联网。
+// 更新并重启:先轻量探测拿版本号确认(不下载,秒回),确认后**转后台下载
+// + 轮询进度(同「检查更新」链路),下载完成自动 apply_downloaded 换文件
+// 重启**。不再走 apply_update 一步到位黑盒——那时前端只有一行
+// 「正在应用更新并重启…」,几十 MB 包在慢链路下没有任何进度反馈
+// (表现为"点了更新并重启就没反应/不知道在下哪")。本机已有更新包时
+// 确认后直接装,不再联网。
+let autoApplyAfterDownload = false;
+
 async function updateAndRestart() {
   const out = document.getElementById("updateCheckResult");
   out.textContent = t("update_checking");
@@ -512,14 +546,10 @@ async function updateAndRestart() {
     }
     return;
   }
-  out.textContent = t("update_applying");
-  try {
-    await invoke("apply_update", updateSourceOverrides());
-    // 成功时旧进程很快退出;若还在,提示失败。
-    setTimeout(() => setStatus(t("restart_failed"), true), 8000);
-  } catch (e) {
-    out.textContent = t("update_check_failed") + ": " + String(e);
-  }
+  // 线上有新版:后台下载(带进度条),完成自动换文件重启。
+  autoApplyAfterDownload = true;
+  out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
+  await startPollDownload(r.version);
 }
 
 // 渲染更新页的「更新包来源」卡片(更新源下拉 / 下载 URL / 扫描目录 / 检查周期 /

@@ -558,8 +558,10 @@ struct AppState {
 /// 后台下载状态(GUI 轮询用;`start_update_download` 写,`update_download_status` 读)。
 /// 实时字节进度不存这里——在 [`updater::download_progress`] 的原子量里,
 /// 轮询时随手读,免得每次 copy 字节都改状态锁。
+/// 托盘路径(`tray::start_background_download`)也写这个槽(2026-12-16),
+/// 让 GUI 轮询能看到托盘发起的下载。
 #[derive(Clone)]
-struct UpdateDlState {
+pub struct UpdateDlState {
     downloading: bool,
     done: bool,
     error: Option<String>,
@@ -570,13 +572,14 @@ impl UpdateDlState {
     fn idle() -> Self {
         Self { downloading: false, done: false, error: None, version: None }
     }
-    fn downloading(ver: &str) -> Self {
+    /// 托盘路径也写状态槽,构造器随之 pub(tray.rs 用)。
+    pub fn downloading(ver: &str) -> Self {
         Self { downloading: true, done: false, error: None, version: Some(ver.to_string()) }
     }
-    fn done(ver: String) -> Self {
+    pub fn done(ver: String) -> Self {
         Self { downloading: false, done: true, error: None, version: Some(ver) }
     }
-    fn failed(e: String) -> Self {
+    pub fn failed(e: String) -> Self {
         Self { downloading: false, done: false, error: Some(e), version: None }
     }
 }
@@ -586,7 +589,7 @@ impl UpdateDlState {
 static UPDATE_DL_STATE: Mutex<Option<UpdateDlState>> = Mutex::new(None);
 
 /// 写后台下载状态。
-fn set_dl_state(s: UpdateDlState) {
+pub fn set_dl_state(s: UpdateDlState) {
     if let Ok(mut g) = UPDATE_DL_STATE.lock() {
         *g = Some(s);
     }
@@ -1260,6 +1263,10 @@ async fn start_update_download(
     if !updater::try_begin_download() {
         return Ok(serde_json::json!({"started": false, "reason": "downloading"}));
     }
+    // 占到下载槽就立刻把状态置为 downloading(version 等探测完再补)——
+    // 不然探测的 1~3s 里状态槽是 idle,前端轮询看到"没在下载"(2026-12-16
+    // 起前端对 idle 会继续等,但进度条画不出来,还是从源头消灭这个窗口)。
+    set_dl_state(UpdateDlState::downloading(""));
     // 探测放在下载线程里做:下载线程先探测(几 KB)再下载,失败原因统一记录。
     std::thread::spawn(move || {
         let dirs = updater::scan_dirs(None);
@@ -1273,8 +1280,10 @@ async fn start_update_download(
         let hit = match probe {
             Ok(Some(hit)) if !hit.asset_url.is_empty() => hit,
             Ok(_) => {
+                // 无新版/本机已有包:以 done(idle 的 done=false 语义会与
+                // "没开过下载"混淆)收尾,前端亮「已下载」行/提示。
                 updater::end_download();
-                set_dl_state(UpdateDlState::idle());
+                set_dl_state(UpdateDlState::done(String::new()));
                 return;
             }
             Err(e) => {
@@ -1297,9 +1306,26 @@ async fn start_update_download(
 
 /// 后台下载状态(GUI 轮询):`{downloading, done, error, version, received, total}`。
 /// received/total 仅在 downloading=true 时有意义(实时字节进度,前端算速度)。
+///
+/// **兜底(2026-12-16)**:`UPDATE_DL_STATE` 只在 GUI `start_update_download`
+/// 路径写入,且要等下载线程**探测完**才置 downloading(探测要 1~3s)——
+/// 竞态窗口/托盘-静默检查发起的下载里,状态槽是 idle 但 `DOWNLOADING`
+/// 原子量为 true。这时返回 downloading=true 的兜底行(字节进度从原子量
+/// 直读,version 未知给空),前端轮询不扑空、进度条照画。
 #[tauri::command]
 fn update_download_status() -> serde_json::Value {
     let st = update_dl_state();
+    if !st.downloading && updater::is_downloading() {
+        let (received, total) = updater::download_progress();
+        return serde_json::json!({
+            "downloading": true,
+            "done": false,
+            "error": null,
+            "version": st.version,
+            "received": received,
+            "total": total,
+        });
+    }
     // 下载中才附带实时进度;完成/失败态清零(前端不显示进度条)。
     let (received, total) = if st.downloading {
         updater::download_progress()

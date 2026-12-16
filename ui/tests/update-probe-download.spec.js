@@ -182,6 +182,94 @@ test('后台下载失败:显示错误', async ({ page }) => {
   await expect(page.locator('#updateCheckResult')).toContainText('下载中断', { timeout: 10000 });
 });
 
+// 竞态回归(2026-12-16):后端置 downloading 前要先探测(1~3s),期间轮询
+// 读到 idle(downloading=false 且无 done/error)不是"下载完了"——旧逻辑
+// 立即停轮询,进度条再也出不来(表现为"没有下载进度")。现在 idle 继续等。
+test('轮询先读到 idle:不终止,后续 downloading/完成照常显示', async ({ page }) => {
+  await setupUpdate(page, {
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'CNB Release: x',
+      asset_url: 'https://cnb.cool/asset-url-example',
+    }),
+    start_update_download: async () => ({ started: true }),
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      const n = window.__POLL_N__;
+      // 第 1、2 轮:探测还没完,状态槽 idle(无 downloading/done/error)。
+      if (n <= 2) return { downloading: false, done: false, error: null, received: 0, total: 0 };
+      // 第 3 轮:探测完,进入下载。
+      if (n === 3) return { downloading: true, done: false, error: null, received: 4194304, total: 18874368, version: '0.0.20991231000000' };
+      // 第 4 轮:完成。
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
+  });
+  await page.locator('#checkUpdateBtn').click();
+  await expect(page.locator('#updateCheckResult')).toContainText('正在后台下载');
+  // 第 3 轮的 downloading 状态要能显示出来(旧逻辑第 1 轮就死了)。
+  await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
+  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  await expect(page.locator('#downloadedRow')).toBeVisible();
+});
+
+// 托盘/静默检查发起的后台下载(不写 GUI 状态槽的兜底行也没拦住):打开
+// 更新页时轮询接管,进度照画,完成亮「已下载」行。
+test('打开更新页接管进行中的下载:进度照画,完成亮已下载行', async ({ page }) => {
+  await setupUpdate(page, {
+    // 打开更新页第一次问:正在下载(托盘发起,version 有值)。
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      if (window.__POLL_N__ < 3) {
+        return { downloading: true, done: false, error: null, received: 4194304, total: 18874368, version: '0.0.20991231000000' };
+      }
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
+  });
+  // 切到更新页即触发 refreshUpdatePanel → 接管轮询。
+  await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
+  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  await expect(page.locator('#downloadedRow')).toBeVisible();
+});
+
+// 「更新并重启」(2026-12-16 重构):确认后转后台下载(带进度条),下载完成
+// **自动 apply_downloaded 换文件重启**——不再 apply_update 黑盒等待。
+test('更新并重启:下载带进度,完成后自动 apply_downloaded', async ({ page }) => {
+  await setupUpdate(page, {
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'CNB Release: x',
+      asset_url: 'https://cnb.cool/asset-url-example',
+    }),
+    start_update_download: async () => {
+      window.__STARTED__ = true;
+      return { started: true };
+    },
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      if (window.__POLL_N__ < 3) {
+        return { downloading: true, done: false, error: null, received: 9437184, total: 18874368, version: '0.0.20991231000000' };
+      }
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
+    apply_downloaded: async () => {
+      window.__AUTO_APPLIED__ = true;
+      return null;
+    },
+  });
+  page.once('dialog', (d) => d.accept());
+  await page.locator('#updateRestartBtn').click();
+  await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
+  await expect(page.locator('#downloadProgressText')).toContainText('9.0 MB');
+  await page.waitForFunction(() => window.__AUTO_APPLIED__ === true, null, { timeout: 10000 });
+  // 自动装时文案走「正在应用更新并重启…」。
+  await expect(page.locator('#updateCheckResult')).toContainText('正在应用更新并重启');
+});
+
 // 「更新并重启」:本机已有包(asset_url 空)→ 确认后调 apply_downloaded,
 // 不联网不 apply_update。
 test('更新并重启:本机已有包走 apply_downloaded', async ({ page }) => {

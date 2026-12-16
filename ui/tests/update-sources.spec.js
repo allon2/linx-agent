@@ -196,13 +196,15 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   // url 不传(键缺席):下载 URL 输入框已撤,后端回落配置的 update.url。
   let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls[0]).toEqual({ cmd: 'check_update', source: 'auto', localDir: '', proxy: '', token: '' });
-  // 「更新并重启」:无更新时不弹确认、不调 apply_update。
+  // 「更新并重启」:无更新时不弹确认、不调 apply_update / start_update_download。
   await page.locator('#updateRestartBtn').click();
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls.filter((c) => c.cmd === 'apply_update')).toHaveLength(0);
-  // 有新版本:setMock 整表替换,两个 handler 都要带上。asset_url 非空 =
-  // 线上有包(2026-12-15 起为空走 apply_downloaded 本机包分支,见 probe-download 测试)。
+  expect(calls.filter((c) => c.cmd === 'start_update_download')).toHaveLength(0);
+  // 有新版本(2026-12-16 起「更新并重启」= 后台下载带进度 + 下载完自动
+  // apply_downloaded,不再 apply_update 一步到位黑盒)。asset_url 非空 =
+  // 线上有包;为空走 apply_downloaded 本机包分支,见 probe-download 测试。
   await setMock(page, {
     check_update: async () => ({
       available: true,
@@ -210,19 +212,37 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
       source: 'test',
       asset_url: 'https://example.com/linx-agent-0.0.20991231000000.exe',
     }),
-    apply_update: async (args) => {
+    start_update_download: async (args) => {
       window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
-      window.__UPD_CALLS__.push({ cmd: 'apply_update', ...args });
+      window.__UPD_CALLS__.push({ cmd: 'start_update_download', ...args });
+      return { started: true };
+    },
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      if (window.__POLL_N__ < 2) return { downloading: true, received: 1048576, total: 18874368, version: '0.0.20991231000000' };
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
+    apply_downloaded: async (args) => {
+      window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
+      window.__UPD_CALLS__.push({ cmd: 'apply_downloaded', ...args });
       return null;
     },
   });
   page.once('dialog', (d) => d.accept());
   await page.locator('#updateRestartBtn').click();
-  await page.waitForFunction(() => (window.__UPD_CALLS__ || []).some((c) => c.cmd === 'apply_update'));
+  // 下载中显示进度行;完成后自动调 apply_downloaded(换文件重启)。
+  await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000');
+  await page.waitForFunction(() => (window.__UPD_CALLS__ || []).some((c) => c.cmd === 'apply_downloaded'), null, { timeout: 10000 });
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
-  const apply = calls.filter((c) => c.cmd === 'apply_update');
-  expect(apply).toHaveLength(1);
-  expect(apply[0]).toEqual({ cmd: 'apply_update', source: 'auto', localDir: '', proxy: '', token: '' });
+  expect(calls.filter((c) => c.cmd === 'apply_update')).toHaveLength(0);
+  const start = calls.filter((c) => c.cmd === 'start_update_download');
+  expect(start).toHaveLength(1);
+  // 表单当前值语义与「检查更新」一致。
+  expect(start[0]).toEqual({ cmd: 'start_update_download', source: 'auto', localDir: '', proxy: '', token: '' });
+  const applyDl = calls.filter((c) => c.cmd === 'apply_downloaded');
+  expect(applyDl).toHaveLength(1);
+  expect(applyDl[0]).toEqual({ cmd: 'apply_downloaded', localDir: '' });
 });
 
 // 更新源模式随表单当前值传给后端:未保存就点「检查更新」也要按下拉当前值跑

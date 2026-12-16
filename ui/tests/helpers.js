@@ -108,5 +108,7 @@ export async function loadPage(page, mock = {}) {
   await page.waitForFunction(() => document.getElementById('serverInfo') !== null);
 }
 
-// 应用首页地址（file://，无需本地服务器）。
-export const INDEX_URL = 'file:///F:/pythonlogs/agent/ui/index.html';
+// 应用首页地址:playwright.config.js 按自身位置算好(__dirname 相对路径,
+// 主检出/worktree 都对)写进 INDEX_URL 环境变量,这里只读——helpers 被
+// Playwright 按 CJS 转译,import.meta 在这里不可用(见 config 注释)。
+export const INDEX_URL = process.env.INDEX_URL || 'file:///F:/pythonlogs/agent/ui/index.html';

@@ -8,6 +8,20 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [Unreleased] - 2026-12-16
+
+### EN
+
+#### Fixed
+- **Download progress is now visible on every path that downloads the update package** (fixes "no download progress"): three gaps in the 2026-12-15 progress feature. (1) The **"Update and Restart" button had no progress at all** — it called `apply_update`, a one-shot black box (probe + download + swap + restart) that showed only a static "Applying update and restarting…" line while tens of MB crawled in; it now goes through the same background-download + polling pipeline as "Check for Update" (progress bar with percent/bytes/speed), and when the download finishes it automatically applies the just-downloaded package and restarts (the button keeps its one-step semantics). (2) **A polling race could kill the progress loop**: the backend sets the download state only after its 1–3 s probe finishes, so the first poll could read "idle" and the old frontend stopped polling on it — the progress bar never appeared even though the download was running. The backend now marks the state as downloading immediately when the download slot is taken (version filled in after the probe), and the frontend treats idle as "keep waiting" — only `done`/`error` end the loop. (3) **Downloads started from the tray were invisible in the GUI**: the tray path never wrote the GUI download-state slot; it now does (start/done/failed), and opening the Update page takes over polling for an in-flight download so the progress bar shows up there too. The status query also returns a fallback "downloading" row straight from the atomic byte counters whenever the slot is idle but a download is actually running.
+- **Playwright tests no longer load the app from the wrong checkout**: `helpers.js` hardcoded the page URL to `file:///F:/pythonlogs/agent/ui/index.html`, so running the suite from a worktree (e.g. `C:\...\下载更新`) tested the **main checkout's** code — edits in the worktree came back as a wall of red unrelated to the change. The URL is now resolved by `playwright.config.js` relative to its own location and passed via the `INDEX_URL` env var (`import.meta` is unavailable in the CJS-transpiled helpers, so it can't self-locate there). 109/109 pass.
+
+### 中文
+
+#### 修复
+- **所有触发更新的路径都能看到下载进度**(修复"没有下载进度")——2026-12-15 进度功能的三个缺口:(1) **「更新并重启」完全没有进度**:它调 `apply_update` 一步到位(探测+下载+换文件+重启),前端只有一行静态「正在应用更新并重启…」,几十 MB 包在慢链路下没有任何反馈;现在与「检查更新」共用后台下载+轮询链路(百分比/字节/速度进度条),下载完成自动用刚下好的包换文件重启(按钮保持一步到位语义)。(2) **轮询竞态会让进度循环自杀**:后端要等 1~3s 探测完才把状态置为 downloading,期间轮询读到"空闲",旧前端立即停轮询——下载明明在跑,进度条却永远出不来。现在后端占到下载槽就立刻置 downloading(版本号探测完再补),前端把"空闲"当作"继续等",只有 done/error 才是终态。(3) **托盘发起的下载在 GUI 里是隐形的**:托盘路径从不写 GUI 下载状态槽;现在也写(开始/完成/失败),打开更新页时前端会接管轮询进行中的下载,进度照画。状态查询还加了兜底:状态槽空闲但 `DOWNLOADING` 原子量为 true 时,直接从原子字节计数器拼一行 downloading 返回。
+- **Playwright 测试不再加载错误检出的页面**:`helpers.js` 把首页地址写死为 `file:///F:/pythonlogs/agent/ui/index.html`,在 worktree(如 `C:\...\下载更新`)里跑测试测的是**主检出的旧代码**——worktree 里的改动换回来一片与改动无关的红。地址改由 `playwright.config.js` 按自身位置解析、经 `INDEX_URL` 环境变量传入(helpers 被 CJS 转译,`import.meta` 不可用,无法自定位)。109/109 通过。
+
 ## [Unreleased] - 2026-12-15
 
 ### EN

@@ -152,6 +152,9 @@ fn check_update_in_background(app: &AppHandle) {
 /// 后台下载更新包(托盘路径):DOWNLOADING 原子标记防重入;完成/失败都复位,
 /// 失败弹窗提示(检查流程已经弹过"正在下载",这里只报坏消息)。
 /// 成功后菜单亮「重启更新版本」,30 秒本地扫描监视器也会看到新包。
+/// 同时写 GUI 下载状态槽(`UPDATE_DL_STATE`,2026-12-16):用户此刻打开
+/// 「更新」页时前端轮询 `update_download_status` 能看到进度/终态——不写的话
+/// 托盘发起的下载在 GUI 里是隐形的,下载完轮询也等不到 done。
 /// (`app` 暂未用——下载在独立线程,弹窗走 tray_update::message_box 不需要
 /// AppHandle;保留参数以免后续要按窗口状态提示时改签名。)
 fn start_background_download(
@@ -164,6 +167,7 @@ fn start_background_download(
     if !crate::updater::try_begin_download() {
         return; // 已在下载
     }
+    crate::set_dl_state(crate::UpdateDlState::downloading(&ver));
     std::thread::spawn(move || {
         let res = crate::updater::download_update(
             &asset_url,
@@ -172,10 +176,12 @@ fn start_background_download(
         );
         crate::updater::end_download();
         match res {
-            Ok(_c) => {
+            Ok(c) => {
+                crate::set_dl_state(crate::UpdateDlState::done(crate::version_of_ts(c.build_ts)));
                 set_update_item_text(true);
             }
             Err(e) => {
+                crate::set_dl_state(crate::UpdateDlState::failed(format!("{ver} 下载失败: {e}")));
                 set_update_item_text(false);
                 crate::tray_update::message_box(
                     "下载更新失败",
