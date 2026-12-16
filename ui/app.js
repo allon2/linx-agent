@@ -1480,7 +1480,9 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   };
   const addModelRow = (e) => {
     const meta = metaOf(e.id);
-    const tr = el("tr", "model-item");
+    // 注意:选择框行是 <tr>,绝不能带 .model-item(flex 列表样式)——
+    // 否则 td 变 flex 子项,fixed 列宽全失效,表头表体错位。
+    const tr = el("tr", "picker-row");
     // 模型名(只读;改名在编辑弹窗的模型表格里做)。
     const nameTd = el("td");
     const nameSpan = el("span", "model-name-cell", e.id);

@@ -78,17 +78,19 @@ test('拉取后立即弹选择框:测试转后台,弹窗不等 test_models', asy
   });
   await page.locator('.models-actions button').first().click();
   // 选择弹窗立即出现(test_models 还挂着),表格 11 列、3 行。
+  // 行必须是普通 <tr>(不带 flex 的 .model-item,否则 td 错位、与表头对不齐)。
   const picker = page.locator('.modal.model-picker-modal');
   await expect(picker).toBeVisible({ timeout: 3000 });
   await expect(page.locator('.model-picker-modal .model-table thead th')).toHaveCount(11);
-  await expect(page.locator('.model-picker-modal .model-table tbody tr.model-item')).toHaveCount(3);
+  await expect(page.locator('.model-picker-modal .model-table tbody tr.picker-row')).toHaveCount(3);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item')).toHaveCount(0);
   // 测试中:行无着色。
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(0);
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(0);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-ok')).toHaveCount(0);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-fail')).toHaveCount(0);
   // 放行测试结果:行就地着色 + 「有效」列同步勾选,不重建弹窗。
   await page.evaluate(() => window.__RELEASE_TEST__());
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(2);
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-ok')).toHaveCount(2);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-fail')).toHaveCount(1);
   const deadRow = await rowByName(page, 'm-dead');
   const deadValid = await deadRow.evaluate((tr) => tr.querySelectorAll('td.cell-center input[type=checkbox]')[0].checked);
   expect(deadValid).toBe(false);
@@ -107,8 +109,8 @@ test('测试完成后应用:meta.valid 按实测值落(死模型不误标有效)
   const picker = page.locator('.modal.model-picker-modal');
   await expect(picker).toBeVisible();
   // 等后台测试落地(着色出现)。
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(1);
-  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-fail')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row.model-test-ok')).toHaveCount(1);
   // 给 m-ok 填别名与输入单价(弹窗内可编辑,应用后落 meta)。
   const okRow = await rowByName(page, 'm-ok');
   await okRow.evaluate((tr) => {

@@ -1081,6 +1081,10 @@ tr.model-invalid td .cell-input {
 .model-picker-table th:nth-child(11) { width: 6%; text-align: center; }
 .model-picker-table th:nth-child(6),
 .model-picker-table th:nth-child(7) { width: 9%; }
+/* 行 hover(行本身是普通 <tr>,勾选列 td 已居中)。 */
+.model-picker-table tbody tr:hover {
+  background: var(--hover);
+}
 .model-picker-table td .model-name-cell {
   font-family: Consolas, "Courier New", monospace;
   display: block;
