@@ -156,6 +156,15 @@ jobs:
       - name: 安装 Linux 系统依赖(Tauri 2 + 托盘 + AppImage)
         if: runner.os == 'Linux'
         run: |
+          # runner 预置的微软 apt 源(packages.microsoft.com)偶发 403 "no
+          # longer signed"(2026-12-16 linux-arm64 实证:CDN 抖动,半小时前
+          # 同镜像还正常),apt-get update 退出 100 挂掉整个 job。我们要装的
+          # 包全部来自 Ubuntu 官方源,微软源索引缺失毫无影响——先挪走它再
+          # update,403 从根上消失;arm64 交叉步骤自己管理额外源,不受影响。
+          sudo mkdir -p /etc/apt/disabled-sources
+          sudo find /etc/apt/sources.list.d/ -maxdepth 1 -name '*.list' \
+            -exec grep -l 'packages.microsoft.com' {} \; \
+            -exec mv {} /etc/apt/disabled-sources/ \; || true
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
