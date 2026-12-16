@@ -1,5 +1,6 @@
 // 更新页「已下载 <版本> — 重启以更新」行(Claude Desktop 风格):
-// check_downloaded 有已下载包时亮行、无则隐藏;「重启以更新」点击后
+// 行**常驻**——check_downloaded 有已下载包时亮「<版本> 已下载」+按钮,
+// 无包/查询失败显示占位文案、按钮隐藏;「重启以更新」点击后
 // 调 apply_downloaded(不做网络检查、不重新下载)。
 import { test, expect } from '@playwright/test';
 import { loadPage } from './helpers.js';
@@ -22,11 +23,15 @@ async function setupUpdate(page, extra = {}) {
   await page.locator('button[data-tab="update"]').click();
 }
 
-test('本机无已下载包:已下载行隐藏', async ({ page }) => {
+test('本机无已下载包:行常驻,占位文案可见、版本与按钮隐藏', async ({ page }) => {
   await setupUpdate(page, {
     check_downloaded: () => ({ downloaded: false }),
   });
-  await expect(page.locator('#downloadedRow')).toBeHidden();
+  await expect(page.locator('#downloadedRow')).toBeVisible();
+  await expect(page.locator('#downloadedPlaceholder')).toBeVisible();
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('暂无已下载的更新包');
+  await expect(page.locator('#downloadedVersion')).toBeHidden();
+  await expect(page.locator('#applyDownloadedBtn')).toBeHidden();
 });
 
 test('有已下载包:行显示「<版本> 已下载」与「重启以更新」', async ({ page }) => {
@@ -40,6 +45,8 @@ test('有已下载包:行显示「<版本> 已下载」与「重启以更新」'
   });
   const row = page.locator('#downloadedRow');
   await expect(row).toBeVisible();
+  // 有包:占位让位,版本+按钮亮起。
+  await expect(page.locator('#downloadedPlaceholder')).toBeHidden();
   await expect(page.locator('#downloadedVersion')).toHaveText('0.0.20261213144943 已下载');
   await expect(page.locator('#applyDownloadedBtn')).toBeVisible();
   // 悬停提示带包路径。
@@ -68,11 +75,14 @@ test('点「重启以更新」:确认后调 apply_downloaded', async ({ page }) 
   expect(done).toBe(true);
 });
 
-test('已下载包存在但 check_downloaded 报错:行隐藏不抛未捕获异常', async ({ page }) => {
+test('已下载包存在但 check_downloaded 报错:行常驻显示占位,不抛未捕获异常', async ({ page }) => {
   await setupUpdate(page, {
     check_downloaded: () => {
       throw new Error('scan failed');
     },
   });
-  await expect(page.locator('#downloadedRow')).toBeHidden();
+  await expect(page.locator('#downloadedRow')).toBeVisible();
+  await expect(page.locator('#downloadedPlaceholder')).toBeVisible();
+  await expect(page.locator('#downloadedVersion')).toBeHidden();
+  await expect(page.locator('#applyDownloadedBtn')).toBeHidden();
 });

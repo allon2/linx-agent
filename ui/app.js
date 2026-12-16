@@ -469,23 +469,35 @@ function fmtBytes(n) {
   return v + " B";
 }
 
-// 查本机已下载的新版本包,亮/灭「<版本> 已下载 — 重启以更新」行。
-// 只扫本地不联网;无已下载包时整行隐藏。
+// 已下载状态行(常驻):查本机已下载的新版本包。
+// 有包 → 隐藏占位、亮「<版本> 已下载」+「重启以更新」按钮;
+// 无包/查询失败 → 显示占位文案(「暂无已下载的更新包」),按钮隐藏。
+// 行本身不隐藏——用户随时能看到"本地有没有包"这一状态。
 async function refreshDownloadedRow() {
-  const row = document.getElementById("downloadedRow");
+  const ph = document.getElementById("downloadedPlaceholder");
   const verEl = document.getElementById("downloadedVersion");
+  const btn = document.getElementById("applyDownloadedBtn");
   try {
     const r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
     if (r && r.downloaded) {
+      ph.classList.add("hidden");
+      verEl.classList.remove("hidden");
+      btn.classList.remove("hidden");
       verEl.textContent = t("downloaded_ready").replace("{v}", r.version);
       verEl.title = r.path || "";
-      row.classList.remove("hidden");
     } else {
-      row.classList.add("hidden");
+      showNoDownloaded();
     }
   } catch (_) {
-    row.classList.add("hidden");
+    showNoDownloaded();
   }
+}
+
+// 已下载行切到「无包」态:亮占位文案,藏版本与按钮。
+function showNoDownloaded() {
+  document.getElementById("downloadedPlaceholder").classList.remove("hidden");
+  document.getElementById("downloadedVersion").classList.add("hidden");
+  document.getElementById("applyDownloadedBtn").classList.add("hidden");
 }
 
 // 「重启以更新」:用已下载的更新包直接换文件重启,不做网络检查、不重新下载。
@@ -4755,6 +4767,11 @@ function onLangChanged() {
     renderSettings();
   }
   applyTheme();
+  // 更新页「已下载」行:版本文本是 JS 填的(不在 data-i18n 表里),
+  // 切语言后重填一次占位由 applyI18n 管,这里补已下载态。
+  if (document.getElementById("downloadedVersion")?.classList.contains("hidden") === false) {
+    refreshDownloadedRow();
+  }
   if (document.querySelector(".side-item.active")?.dataset.tab === "logs") {
     refreshLogs();
     loadUsageStats();
