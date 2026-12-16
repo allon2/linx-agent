@@ -9,7 +9,17 @@
 # 本 workflow 把一个仅含 README.md 的孤儿提交强推为 CNB 的 main——覆盖并
 # **删除**历史上同步过的完整代码历史;stub 每次重建(内容+作者+日期固定,
 # SHA 确定),重复推送幂等,还能自动清掉任何误推到 CNB main 的代码;再把
-# 全部 v*/build-* 标签强推到 CNB(含最新 Release 刚创建的 tag)。
+# v*/build-* 标签推到 CNB(含最新 Release 刚创建的 tag)。
+#
+# **保留策略(2026-12-16 起)**:CNB 镜像只保留**最近 10 个** release 与 tag
+# (按 tag 名里的 14 位编译时间戳降序取前 10,v* 与 build-* 一起排)。理由:
+# 自更新器只读 releases 列表页第 1 页(每页 10 条)挑最新带平台资产的
+# release,保留 10 个语义零变化;历史包 GitHub 是真源,镜像只留够手动回退
+# 下载的量。超出保留集的 CNB 侧 release/tag 由本 workflow 的清理步骤删除
+# (删 release 不连带删 tag、删 tag 也不连带删 release——CNB 两者独立,须
+# 分别调 DELETE;API 见 api.cnb.cool swagger,权限 repo-release:rw,
+# CNB_TOKEN 已具备)。清理失败只发 warning 不红流水线(镜像同步成功即算
+# 成功,清理下轮还会重试)。
 #
 # 两条触发路径:
 # - workflow_call:release.yml 尾棒 job 以 uses: 调用,每轮打版自动跑。
@@ -58,7 +68,7 @@ jobs:
         with:
           fetch-depth: 0 # 全量历史 + 全部 tag:标签清单必须完整
 
-      - name: 重建 stub main 并推送全部标签到 CNB
+      - name: 重建 stub main 并推送保留集标签到 CNB
         env:
           CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
           CNB_URL: https://cnb.cool/allon2-2026/linx-agent.git
@@ -68,6 +78,17 @@ jobs:
           # "Git Username: cnb"),password=访问令牌。
           git config --global credential.helper ''
           git remote add cnb "https://cnb:${CNB_TOKEN}@${CNB_URL#https://}"
+
+          # 0) 保留集:v*/build-* 按 tag 名里的 14 位编译时间戳降序取前 10
+          #    (v0.0.<ts> 与 build-<ts> 一起排;GitHub 是真源,镜像只推这 10 个)。
+          #    提取 tag 名中第一段 14 位数字做键;取不到时间戳的(不应有)排最后
+          #    用全名兜底排序,保证管道安全。
+          git tag --list 'v*' 'build-*' | awk '{
+            ts=""; if (match($0, /[0-9]{14}/)) ts=substr($0, RSTART, RLENGTH);
+            print ts " " $0
+          }' | sort -r | head -10 | awk '{print $2}' > /tmp/keep-tags.txt
+          echo "保留集(10 个,时间戳降序):"
+          cat /tmp/keep-tags.txt
 
           # 1) stub main:仅含一份 README 说明页的孤儿提交(无父提交、不含
           #    任何源代码)。用 hash-object + 临时 index + commit-tree 直接造
@@ -99,9 +120,99 @@ jobs:
           git push cnb --force "$stub:refs/heads/main"
           echo "stub main 已重建(仅 README,孤儿提交 $stub);历史代码已从 CNB 删除"
 
-          # 2) 全部 v*/build-* 标签强推(--force 覆盖 CNB 侧同名校签)。
-          git tag --list 'v*' 'build-*' --format='%(refname)' | while read -r ref; do
-            git push cnb --force "$ref:$ref" || echo "推送 $ref 失败(继续)"
-          done
+          # 2) 保留集内的标签强推(--force 覆盖 CNB 侧同名校签)。
+          while read -r tag; do
+            git push cnb --force "refs/tags/$tag:refs/tags/$tag" || echo "推送 $tag 失败(继续)"
+          done < /tmp/keep-tags.txt
           git remote remove cnb
-          echo "CNB 镜像已同步: stub main(仅 README)+ $(git tag --list 'v*' 'build-*' | wc -l) 个标签"
+          echo "CNB 镜像已同步: stub main(仅 README)+ $(wc -l < /tmp/keep-tags.txt) 个标签(保留集)"
+          # 保留集传给后续清理步骤(release/tag 清理都以它为准)。
+          echo "KEEP_TAGS=$(paste -sd' ' /tmp/keep-tags.txt)" >> "$GITHUB_ENV"
+
+      # 清理 CNB 侧超出保留集的 release:CNB 删 release 不连带删 tag,须与
+      # 下一步分别调。保留集由上一步写入 KEEP_TAGS;is_latest 的 release
+      # 永不删(双保险,防保留集计算有漏时误杀最新版)。continue-on-error:
+      # 镜像同步成功即算成功,清理失败发 warning 下轮重试,不红整条流水线。
+      - name: 清理 CNB 超额 release(保留最近 10 个)
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -e
+          auth="Authorization: Bearer $CNB_TOKEN"
+          acc="Accept: application/vnd.cnb.api+json"
+          api_rel="https://api.cnb.cool/allon2-2026/linx-agent/-/releases"
+          page=1
+          deleted=0
+          # 防御性翻页拉全量(page_size=100,正常 12 个一页足够)。
+          while :; do
+            curl -sS -H "$auth" -H "$acc" "$api_rel?page=$page&page_size=100" -o rels.json
+            count=$(jq 'length' rels.json)
+            [ "$count" -gt 0 ] || break
+            jq -r '.[] | "\(.id) \(.tag_name) \(.is_latest)"' rels.json | while read -r id tag latest; do
+              keep=0
+              for k in $KEEP_TAGS; do [ "$k" = "$tag" ] && keep=1; done
+              if [ "$latest" = "true" ]; then
+                echo "跳过 $tag(is_latest 双保险,永不删)"
+              elif [ "$keep" = "1" ]; then
+                echo "保留 $tag"
+              else
+                code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" -H "$acc" \
+                  "$api_rel/$id" || echo 000)
+                if [ "$code" = "204" ] || [ "$code" = "200" ]; then
+                  echo "已删 release $tag (id=$id)"
+                else
+                  echo "::warning::删 release $tag 失败(HTTP $code),下轮重试"
+                fi
+              fi
+            done
+            # 翻页终止:不满一页说明拉完(再防死循环,page 上限 20)。
+            [ "$count" -lt 100 ] && break
+            page=$((page+1)); [ "$page" -gt 20 ] && break
+          done
+          echo "超额 release 清理完成(本轮共处理 $page 页)"
+
+      # 清理 CNB 侧超出保留集的 tag:只删 v*/build-* 命名空间内的(镜像语义
+      # 覆盖范围),其他名字的 tag 历史遗留只记日志不动。删 tag 不连带删
+      # release,与上一步互为独立操作。
+      - name: 清理 CNB 超额 tag(保留最近 10 个)
+        continue-on-error: true
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set -e
+          auth="Authorization: Bearer $CNB_TOKEN"
+          acc="Accept: application/vnd.cnb.api+json"
+          api_tags="https://api.cnb.cool/allon2-2026/linx-agent/-/git/tags"
+          page=1
+          # 防御性翻页拉全量。
+          while :; do
+            curl -sS -H "$auth" -H "$acc" "$api_tags?page=$page&page_size=100" -o tags.json
+            count=$(jq 'length' tags.json)
+            [ "$count" -gt 0 ] || break
+            # tag 对象取 .name(裸名,如 v0.0.20261215162536)。
+            jq -r '.[].name' tags.json | while read -r tag; do
+              case "$tag" in
+                v*|build-*) ;;
+                *) echo "跳过 $tag(非镜像命名空间,不动)"; continue ;;
+              esac
+              keep=0
+              for k in $KEEP_TAGS; do [ "$k" = "$tag" ] && keep=1; done
+              if [ "$keep" = "1" ]; then
+                echo "保留 $tag"
+              else
+                # tag 名进 URL 路径,CNB 裸名不含特殊字符(/ 在 refs/tags 后由
+                # CNB 平铺,tag 就是裸名)。
+                code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H "$auth" -H "$acc" \
+                  "$api_tags/$tag" || echo 000)
+                if [ "$code" = "204" ] || [ "$code" = "200" ]; then
+                  echo "已删 tag $tag"
+                else
+                  echo "::warning::删 tag $tag 失败(HTTP $code),下轮重试"
+                fi
+              fi
+            done
+            [ "$count" -lt 100 ] && break
+            page=$((page+1)); [ "$page" -gt 20 ] && break
+          done
+          echo "超额 tag 清理完成"
