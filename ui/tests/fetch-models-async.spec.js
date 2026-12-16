@@ -1,0 +1,147 @@
+// 「拉取模型」编排:拉取成功 → **立即弹选择框**,有效性测试转后台,
+// 结果落地后就地着色弹窗行;测试慢于应用时不误杀(未测模型默认 valid:true,
+// 结果写回草稿 model_meta 纠正)。回归:nvidia 上百模型同步测曾把弹窗卡
+// "测试中…"几分钟,用户以为没反应。
+import { test, expect } from '@playwright/test';
+import { loadPage } from './helpers.js';
+
+const UPSTREAMS = [{
+  name: 'nvidia', enabled: true, protocol: 'openai',
+  base_url: 'https://integrate.api.nvidia.com/v1', api_key: '', models: [], model_meta: {},
+}];
+
+async function setup(page, extra = {}) {
+  await loadPage(page, {
+    get_status: {
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [] },
+      upstreams: UPSTREAMS,
+      routes: [],
+      plugins: [],
+      local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null },
+      ...extra,
+    },
+    save_config: async () => undefined,
+    // 保存供应商:捕获草稿(挂 window,供用例断言落盘内容)。
+    save_upstream: async (args) => { window.__SAVED_UPSTREAM__ = args; return undefined; },
+    ...extra,
+  });
+  // 打开编辑弹窗。
+  await page.locator('.upstream-row .name-text').first().click();
+  await expect(page.locator('.modal.upstream-modal')).toBeVisible();
+}
+
+// 表格里按模型名找行:名字在 <input value> 里(hasText 匹配不到),直接查 DOM。
+// 等该行带上 model-invalid 样式(= meta.valid 为 false 且表格已按实测重绘)。
+async function waitInvalidRow(page, modelName, timeout = 5000) {
+  await page.waitForFunction(
+    (name) => {
+      const trs = [...document.querySelectorAll('.upstream-modal .model-table tbody tr')];
+      return trs.some((tr) => {
+        const inp = tr.querySelector('input.cell-input');
+        return inp && inp.value === name && /model-test-fail|model-invalid/.test(tr.className);
+      });
+    },
+    modelName,
+    { timeout },
+  );
+}
+
+// 拉取慢、测试更慢:弹窗必须在测试结束前就出现(不等 test_models 返回)。
+test('拉取后立即弹选择框:测试转后台,弹窗不等 test_models', async ({ page }) => {
+  await setup(page, {
+    fetch_models: async () => {
+      window.__FETCH_AT__ = Date.now();
+      return ['m-fast', 'm-slow', 'm-dead'];
+    },
+    test_models: async (args) => {
+      window.__TEST_RESOLVE__ = window.__TEST_RESOLVE__ || [];
+      // 挂住不返回:标记已被调用即可,由测试用例稍后手动放行。
+      window.__TEST_CALLED__ = true;
+      return new Promise((resolve) => { window.__RELEASE_TEST__ = () => resolve([
+        { model: 'm-fast', ok: true, status: 200 },
+        { model: 'm-slow', ok: true, status: 200 },
+        { model: 'm-dead', ok: false, status: 404, error: 'nope' },
+      ]); });
+    },
+  });
+  await page.locator('.models-actions button').first().click();
+  // 选择弹窗立即出现(test_models 还挂着)。
+  const picker = page.locator('.modal.model-picker-modal');
+  await expect(picker).toBeVisible({ timeout: 3000 });
+  await expect(page.locator('.model-picker-modal .model-item')).toHaveCount(3);
+  // 测试中:行无着色;按钮不卡"测试中…"(拉取按钮已恢复)。
+  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(0);
+  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(0);
+  // 放行测试结果:行就地着色,不重建弹窗(复选框状态保留)。
+  await page.evaluate(() => window.__RELEASE_TEST__());
+  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(2);
+  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(1);
+});
+
+// 测试完成先于「应用」:结果写进 meta.valid(死模型应用后表格里就标无效)。
+test('测试完成后应用:meta.valid 按实测值落(死模型不误标有效)', async ({ page }) => {
+  await setup(page, {
+    fetch_models: async () => ['m-ok', 'm-dead'],
+    test_models: async () => [
+      { model: 'm-ok', ok: true, status: 200 },
+      { model: 'm-dead', ok: false, status: 500, error: 'boom' },
+    ],
+  });
+  await page.locator('.models-actions button').first().click();
+  const picker = page.locator('.modal.model-picker-modal');
+  await expect(picker).toBeVisible();
+  // 等后台测试落地(着色出现)。
+  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(1);
+  // 勾选全部并应用。
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '全选' }).click();
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '应用' }).click();
+  await expect(picker).toBeHidden();
+  // 编辑弹窗表格(应用后重绘):死模型行带无效样式。
+  await waitInvalidRow(page, 'm-dead');
+  // 保存:落盘的草稿里 m-dead 的 valid=false、m-ok 的 valid=true。
+  await page.locator('.modal.upstream-modal .modal-foot button', { hasText: '保存' }).click();
+  await page.waitForFunction(() => window.__SAVED_UPSTREAM__ !== undefined, null, { timeout: 5000 });
+  const meta = await page.evaluate(() => window.__SAVED_UPSTREAM__.upstream.model_meta);
+  expect(meta['m-dead'].valid).toBe(false);
+  expect(meta['m-ok'].valid).toBe(true);
+});
+
+// 测试未完成就「应用」:未测模型不误杀(保持默认 valid:true),后台完成后
+// 结果写回 model_meta。
+test('测试未完成先应用:未测模型默认有效,结果落地后纠正 meta', async ({ page }) => {
+  await setup(page, {
+    fetch_models: async () => ['m-late-ok', 'm-late-dead'],
+    test_models: async () => new Promise((resolve) => { window.__RELEASE_TEST__ = () => resolve([
+      { model: 'm-late-ok', ok: true, status: 200 },
+      { model: 'm-late-dead', ok: false, status: 403, error: 'x' },
+    ]); }),
+  });
+  await page.locator('.models-actions button').first().click();
+  const picker = page.locator('.modal.model-picker-modal');
+  await expect(picker).toBeVisible();
+  // 不等测试(还挂着),直接全选应用。
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '全选' }).click();
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '应用' }).click();
+  await expect(picker).toBeHidden();
+  // 应用后弹窗关闭,refreshTestMarks 变空操作(overlay.isConnected=false)——
+  // 放行测试不应报错。
+  await page.evaluate(() => window.__RELEASE_TEST__());
+  // 后台完成写回草稿 meta 并重绘表格(onTested=refreshModelsPicker):
+  // m-late-dead 行变无效样式;m-late-ok 保持有效。
+  await waitInvalidRow(page, 'm-late-dead');
+  await page.waitForFunction(() => {
+    const trs = [...document.querySelectorAll('.upstream-modal .model-table tbody tr')];
+    const row = trs.find((tr) => tr.querySelector('input.cell-input')?.value === 'm-late-ok');
+    return row && !/model-test-fail|model-invalid/.test(row.className);
+  }, null, { timeout: 5000 });
+  // 保存:纠正后的 meta 落盘(m-late-dead 的 valid=false)。
+  await page.locator('.modal.upstream-modal .modal-foot button', { hasText: '保存' }).click();
+  await page.waitForFunction(() => window.__SAVED_UPSTREAM__ !== undefined, null, { timeout: 5000 });
+  const meta = await page.evaluate(() => window.__SAVED_UPSTREAM__.upstream.model_meta);
+  expect(meta['m-late-dead'].valid).toBe(false);
+  expect(meta['m-late-ok'].valid).toBe(true);
+});

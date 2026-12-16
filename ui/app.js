@@ -657,7 +657,9 @@ function buildUpstreamForm(u) {
   // 拉取模型/自动判断按钮放在模型表格前面，与搜索/全选/批量测试/删除同一工具条
   const modelsBtnRow = el("div", "models-actions");
   const fetchBtn = el("button", "btn small", t("btn_fetch_models"));
-  fetchBtn.addEventListener("click", () => fetchAndPickModels(u, fetchBtn, refreshModelsPicker));
+  fetchBtn.addEventListener("click", () =>
+    fetchAndPickModels(u, fetchBtn, refreshModelsPicker, refreshModelsPicker)
+  );
   modelsBtnRow.append(fetchBtn);
   const detectBtn = el("button", "btn small ghost", t("btn_detect_protocol"));
   detectBtn.addEventListener("click", async () => {
@@ -675,15 +677,19 @@ function buildUpstreamForm(u) {
   modelsBtnRow.append(detectBtn);
   modelsField.append(modelsBtnRow);
 
-  const modelsPicker = buildModelsPicker(u);
+  let modelsPicker = buildModelsPicker(u);
   modelsField.append(modelsPicker);
   // 表格的 renderRows 在 buildModelsPicker 内部——拉取弹窗应用后要重绘表格,
   // 用「重新构建整个 picker」代替(替换 DOM 节点,视觉一致)。
   // 注意:这里的 u 就是调用方传入的对象;编辑弹窗场景里传的是深拷贝草稿,
   // 新建场景里传的是孤立新对象——直接改它都是安全的。
+  // curPicker 每次替换后同步:replaceWith 后旧节点已脱离文档,还按旧变量
+  // 替换就是空操作(后台测试回调 + 应用回调先后都重绘时,第二次会落空,
+  // 表现为"应用了新模型表格却不显示")。
   const refreshModelsPicker = () => {
     const fresh = buildModelsPicker(u);
     modelsPicker.replaceWith(fresh);
+    modelsPicker = fresh;
   };
   const aliasHint = el("div", "hint", t("models_alias_hint"));
   modelsField.append(aliasHint);
@@ -1320,7 +1326,7 @@ function normalizeBaseUrl(raw) {
   return { url, changed: url !== orig };
 }
 
-async function fetchAndPickModels(u, btn, onApplied) {
+async function fetchAndPickModels(u, btn, onApplied, onTested) {
   if (!u.base_url || !u.base_url.trim()) {
     setStatus(t("fetch_models_fail") + ": 请先填写地址", true);
     alert(t("fetch_models_fail") + ": 请先填写地址");
@@ -1362,39 +1368,48 @@ async function fetchAndPickModels(u, btn, onApplied) {
     return;
   }
 
-  // 拉取成功后自动对每个模型执行有效性测试(最小对话请求),结果写回 meta.valid。
-  // 失败的模型不影响后续选择,仅在模型选择对话框里通过行标记体现。
-  // 一次 invoke 传整批模型(后端有界并发 8 个在飞),不再前端逐个串行等待
-  // ——N 个模型 × 上游慢时"测试中…"要卡 N × 超时上限,表现为"没反应"。
-  const testedMeta = {}; // modelId -> ok
-  const testBtnText = btn.textContent;
-  btn.textContent = t("testing_models");
-  btn.disabled = true;
-  try {
-    const ids = models.map((m) => (typeof m === "string" ? m : m.id));
+  // 拉取成功 → **立即弹选择框**,不让用户等批量测试(拉取本身已花几秒,
+  // 再同步测 N 个模型会把弹窗卡在"测试中…"几分钟——nvidia 上百个模型
+  // 实测)。有效性测试转后台跑,结果经 testedMeta(**对象引用**,弹窗行
+  // 实时可读)+ 测试完成回调落地。
+  const testedMeta = {}; // modelId -> ok(后台测试回填)
+  const ids = models.map((m) => (typeof m === "string" ? m : m.id));
+  setStatus(t("testing_models"), false);
+  // 后台跑测试,不 await——弹窗先行。整批失败(如地址错)按全无效落表。
+  // onTestsDone = openModelPicker 返回的「就地重着色弹窗行」函数(弹窗已
+  // 关时函数内部自查 overlay.isConnected,空操作——结果仍落 testedMeta,
+  // 应用时按最新值写 meta.valid)。
+  let onTestsDone = null;
+  (async () => {
+    let byId = {};
     try {
       const res = await invoke("test_models", {
         upstream: { ...u, models: ids },
       });
-      for (const r of res || []) testedMeta[r.model] = !!r.ok;
-      // 后端按入参顺序返回,但防御一下:没拿到结果的模型标未测(false 会
-      // 让行变红,未测比误标好;理论上不会走到)。
-      for (const id of ids) {
-        if (!(id in testedMeta)) testedMeta[id] = false;
-      }
+      for (const r of res || []) byId[r.model] = r;
     } catch (e) {
-      // 整批失败(如地址错):全部标无效。
-      ids.forEach((id) => (testedMeta[id] = false));
+      ids.forEach((id) => (byId[id] = { ok: false, error: String(e) }));
     }
-  } finally {
-    btn.disabled = false;
-    btn.textContent = testBtnText;
-  }
+    for (const id of ids) testedMeta[id] = !!(byId[id] && byId[id].ok);
+    // 结果写回草稿 model_meta(已有条目的模型):「应用」先于测试完成时,
+    // okBtn 写的默认 valid:true 被实测值纠正;之后任何重绘(表格/路由选型)
+    // 都按实测值。测试先完成、后应用则由 okBtn 落,两序都覆盖。
+    const metaMap = u.model_meta;
+    if (metaMap) for (const id of ids) if (metaMap[id]) metaMap[id].valid = testedMeta[id];
+    setStatus(t("fetch_models_ok").replace("{n}", models.length), false);
+    if (onTestsDone) {
+      try { onTestsDone(); } catch (_) {}
+    }
+    // 编辑弹窗的模型表格重绘(与 onApplied 同款;顶层没传就跳过)。
+    if (typeof onTested === "function") {
+      try { onTested(); } catch (_) {}
+    }
+  })();
 
   // onApplied:勾选应用后的重绘回调(编辑弹窗里传模型表格的 renderRows,
   // 让新模型立刻可见;顶层调用没有表格回调,传 null)。
-  openModelPicker(u, models, onApplied || null, testedMeta);
-  setStatus(t("fetch_models_ok").replace("{n}", models.length), false);
+  // onTested:后台有效性测试完成后的回调(编辑弹窗模型表格重绘)。
+  onTestsDone = openModelPicker(u, models, onApplied || null, testedMeta);
 }
 
 // 模型条目统一成 {id, context_window?, free?}:后端返回对象数组,老数据是纯字符串。
@@ -1416,7 +1431,10 @@ function modelCtxLabel(n) {
 // 弹出模型选择对话框:勾选需要的模型后应用。
 // onApplied:应用成功后的回调(编辑弹窗里的模型表格用重绘自己,
 // 否则勾选的新模型要关掉弹窗重开才显示)。
-// testedMeta:拉取后自动批量测试得到的 modelId -> ok 映射,用于行着色并写回 meta.valid。
+// testedMeta:拉取后**后台**批量测试的 modelId -> ok 映射(**引用**,测试
+// 仍在跑时弹窗已打开——行先渲染无着色,结果落地由返回的重着色函数补)。
+// 返回 refreshTestMarks(重着色弹窗内全部行;弹窗已关时调用是空操作),
+// fetchAndPickModels 在后台测试完成时执行它。
 function openModelPicker(u, models, onApplied, testedMeta) {
   const entries = toModelEntries(models);
   // 已选中的:现有的普通模型名(别名映射默认也勾上)。
@@ -1443,6 +1461,13 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   const boxes = [];
   const mmStates = {}; // id → 多模态复选框状态,应用时写入 model_meta。
   const metaOfEntry = new Map(entries.map((e) => [e.id, e]));
+  // 按 testedMeta 当前值给单行着色(后台测试进行中/完成后都走这里)。
+  const applyTestMark = (row, id) => {
+    if (!testedMeta || !Object.prototype.hasOwnProperty.call(testedMeta, id)) return;
+    const ok = !!testedMeta[id];
+    row.classList.toggle("model-test-ok", ok);
+    row.classList.toggle("model-test-fail", !ok);
+  };
   const addModelRow = (e) => {
     const row = el("label", "model-item");
     const cb = el("input");
@@ -1459,13 +1484,9 @@ function openModelPicker(u, models, onApplied, testedMeta) {
     if (e.free) {
       row.append(el("span", "model-free", t("label_model_free")));
     }
-    // 自动批量测试得到的有效性标记:行标记(有效/无效)。
-    const tested = testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, e.id);
-    if (tested) {
-      const ok = !!testedMeta[e.id];
-      row.classList.toggle("model-test-ok", ok);
-      row.classList.toggle("model-test-fail", !ok);
-    }
+    // 后台批量测试的有效性标记:已出结果就着色(测试进行中的行无标记,
+    // 结果落地后由 refreshTestMarks 统一补)。
+    applyTestMark(row, e.id);
     // 多模态复选框:上游带模态信息的默认勾上,可手动改。
     const mmCb = el("input", "model-item-mm");
     mmCb.type = "checkbox";
@@ -1498,6 +1519,14 @@ function openModelPicker(u, models, onApplied, testedMeta) {
     });
   };
   filter.addEventListener("input", applyFilter);
+
+  // 后台有效性测试完成:就地重着色全部行(弹窗已渲染,不重建)。返回给
+  // 调用方(fetchAndPickModels)在测试收尾时调用;弹窗已从 DOM 移除时
+  // 直接返回(行节点已不在,不用也无法着色)。
+  const refreshTestMarks = () => {
+    if (!overlay.isConnected) return;
+    boxes.forEach(({ cb, m }) => applyTestMark(cb.parentElement, m));
+  };
 
   // 手工添加不在列表里的模型(如上游刚发布、列表接口还没收录的)。
   const addRow = el("div", "model-picker-add-row");
@@ -1573,7 +1602,8 @@ function openModelPicker(u, models, onApplied, testedMeta) {
       }
       if (e.free) meta.free = true;
       if (mmStates[e.id] != null) meta.multimodal = mmStates[e.id];
-      // 拉取后自动批量测试的结果:写回「有效」列。
+      // 拉取后**后台**批量测试的结果:按当前已落地的值写回「有效」列
+      // (测试还在跑就先应用 = 未测模型保持默认 valid:true,不误杀)。
       if (testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, e.id)) {
         meta.valid = !!testedMeta[e.id];
       }
@@ -1587,6 +1617,7 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   overlay.append(modal);
   document.body.append(overlay);
   filter.focus();
+  return refreshTestMarks;
 }
 
 // ---- 路由 ----
