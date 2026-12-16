@@ -1,8 +1,8 @@
-// 更新页已下载状态行(Claude Desktop 式状态条,常驻):
-//   有包 → 「<版本> 已下载」+ 行内「重启以更新」链接(点击调 apply_downloaded,
+// 更新页已下载状态卡(Magpie 式独立卡片,常驻):
+//   有包 → 「<版本> 已下载」+「重启以更新」按钮(点击调 apply_downloaded,
 //          不做网络检查、不重新下载);
-//   无包/查询失败 → 「暂无已下载的更新包」+ 行内「检查」链接(点击走 checkUpdate)。
-// 行永远可见,两种状态整组切换。
+//   无包/查询失败 → 「暂无已下载的更新包」+「检查」按钮(点击走 checkUpdate)。
+// 卡片永远可见,两种状态整组切换。
 import { test, expect } from '@playwright/test';
 import { loadPage } from './helpers.js';
 
@@ -37,7 +37,7 @@ test('本机无已下载包:行常驻,占位文案+行内「检查」可见,版�
   await expect(page.locator('#applyDownloadedBtn')).toBeHidden();
 });
 
-test('无包态点行内「检查」:等同检查更新按钮(check_update 被调)', async ({ page }) => {
+test('无包态点卡内「检查」:等同检查更新按钮(check_update 被调)', async ({ page }) => {
   await setupUpdate(page, {
     check_downloaded: () => ({ downloaded: false }),
     check_update: async (args) => {
@@ -92,7 +92,7 @@ test('点「重启以更新」:确认后调 apply_downloaded', async ({ page }) 
   expect(done).toBe(true);
 });
 
-test('已下载包存在但 check_downloaded 报错:行常驻显示占位+「检查」,不抛未捕获异常', async ({ page }) => {
+test('已下载包存在但 check_downloaded 报错:卡片常驻显示占位+「检查」,不抛未捕获异常', async ({ page }) => {
   await setupUpdate(page, {
     check_downloaded: () => {
       throw new Error('scan failed');

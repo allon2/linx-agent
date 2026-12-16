@@ -1821,19 +1821,14 @@ svg.flow-links {
   flex-shrink: 0;
 }
 
-/* 已下载状态行(downloadRow):独立一块,单独占一行(上下留白 + 淡边框
-   + 浅底,与提示文字/按钮行隔开)。左 = 状态文案(hint 不限宽),右 = 行内
-   动作链接(「重启以更新」/「检查」)。覆写 .hint 的 min-width,状态条
-   不对齐标签列。 */
+/* 已下载状态卡(downloadRow):Magpie 式独立卡片,常驻显示——不在版本卡里
+   嵌行内块,整卡就是一行状态条:左 = 状态文案(hint 不限宽),右 = 动作按钮
+   (「重启以更新」/「检查」)。覆写 .hint 的 min-width,文案不对齐标签列。 */
 #downloadedRow {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 10px 0;
-  padding: 7px 10px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--bg);
+  padding: 10px 12px;
 }
 
 #downloadedRow .hint {
@@ -1861,11 +1856,7 @@ svg.flow-links {
   font-size: 20px;
 }
 
-/* 「已下载 <版本> — 重启以更新」行:版本号用强调色,整体在 hint 行高上 */
-#downloadedRow {
-  margin-top: 4px;
-}
-
+/* 「已下载 <版本> — 重启以更新」状态卡:版本号用强调色 */
 #downloadedRow .hint {
   min-width: 0;
   color: var(--accent);

@@ -469,12 +469,12 @@ function fmtBytes(n) {
   return v + " B";
 }
 
-// 已下载状态行(常驻,Claude Desktop 式状态条):查本机已下载的新版本包,
+// 已下载状态卡(常驻,Magpie 式独立卡片):查本机已下载的新版本包,
 // 两种状态整组切换——
-//   有包 → 「<版本> 已下载」+ 行内「重启以更新」链接;
-//   无包/查询失败 → 「暂无已下载的更新包」+ 行内「检查」链接(点了就走
-//   checkUpdate,顺手把"占位状态怎么解除"的路径也放进这一行)。
-// 行本身不隐藏——用户随时能看到"本地有没有包"这一状态。
+//   有包 → 「<版本> 已下载」+「重启以更新」按钮;
+//   无包/查询失败 → 「暂无已下载的更新包」+「检查」按钮(点了就走
+//   checkUpdate,顺手把"占位状态怎么解除"的路径也放进这张卡)。
+// 卡片本身不隐藏——用户随时能看到"本地有没有包"这一状态。
 async function refreshDownloadedRow() {
   const ph = document.getElementById("downloadedPlaceholder");
   const verEl = document.getElementById("downloadedVersion");
@@ -4854,7 +4854,7 @@ function main() {
   document.getElementById("checkUpdateBtn").addEventListener("click", checkUpdate);
   document.getElementById("updateRestartBtn").addEventListener("click", updateAndRestart);
   document.getElementById("applyDownloadedBtn").addEventListener("click", applyDownloaded);
-  // 已下载状态行的行内「检查」:无包时该链接可见,点了等同「检查更新」按钮。
+  // 已下载状态卡内的「检查」:无包时该按钮可见,点了等同「检查更新」按钮。
   document.getElementById("checkUpdateInlineBtn").addEventListener("click", checkUpdate);
   document.getElementById("copyBugInfoBtn").addEventListener("click", copyBugInfo);
   document.getElementById("restartAppBtn").addEventListener("click", async () => {

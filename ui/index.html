@@ -172,19 +172,6 @@
                 <span class="update-version" id="updateExe">—</span>
               </div>
               <p class="hint" data-i18n="update_hint"></p>
-              <!-- 已下载状态行(常驻,Claude Desktop 式状态条):左 = 状态文案,
-                   右 = 行内动作链接。有包:「<版本> 已下载」+「重启以更新」;
-                   无包/扫描失败:「暂无已下载的更新包」+「检查更新」。
-                   两种状态各有独立文案 span + 链接(整组切 hidden),占位与版本
-                   分开写是因为 applyI18n 按 data-i18n 整写 textContent,复用
-                   同一个 span 会在切语言时把 JS 填的版本号冲掉。 -->
-              <div class="update-version-row" id="downloadedRow">
-                <span class="hint" id="downloadedPlaceholder" data-i18n="downloaded_none"></span>
-                <span class="hint hidden" id="downloadedVersion"></span>
-                <span class="spacer"></span>
-                <button class="btn link hidden" id="applyDownloadedBtn" data-i18n="btn_apply_downloaded">重启以更新</button>
-                <button class="btn link" id="checkUpdateInlineBtn" data-i18n="btn_check_update_short">检查</button>
-              </div>
               <div class="update-version-row">
                 <span class="hint" id="updateCheckResult"></span>
               </div>
@@ -202,6 +189,19 @@
                 </div>
                 <div class="udp-bar"><div class="udp-bar-fill" id="downloadProgressBar"></div></div>
               </div>
+            </div>
+            <!-- 已下载状态卡(Magpie 式独立卡片,常驻):整卡是一个状态条——
+                 左 = 状态文案,右 = 动作按钮。有包:「<版本> 已下载」+「重启以更新」;
+                 无包/扫描失败:「暂无已下载的更新包」+「检查」。
+                 两种状态各有独立文案 span + 按钮(整组切 hidden),占位与版本
+                 分开写是因为 applyI18n 按 data-i18n 整写 textContent,复用
+                 同一个 span 会在切语言时把 JS 填的版本号冲掉。 -->
+            <div class="card update-card update-downloaded-card" id="downloadedRow">
+              <span class="hint" id="downloadedPlaceholder" data-i18n="downloaded_none"></span>
+              <span class="hint hidden" id="downloadedVersion"></span>
+              <span class="spacer"></span>
+              <button class="btn link hidden" id="applyDownloadedBtn" data-i18n="btn_apply_downloaded">重启以更新</button>
+              <button class="btn link" id="checkUpdateInlineBtn" data-i18n="btn_check_update_short">检查</button>
             </div>
             <!-- 更新包来源:更新源下拉 / 下载 URL / 扫描目录 / 检查周期,带独立保存按钮 -->
             <div class="card update-card" id="updateSourcesCard">
