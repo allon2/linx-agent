@@ -1457,75 +1457,144 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   filterRow.append(filter);
   body.append(filterRow);
 
-  const list = el("div", "model-list");
-  const boxes = [];
-  const mmStates = {}; // id → 多模态复选框状态,应用时写入 model_meta。
-  const metaOfEntry = new Map(entries.map((e) => [e.id, e]));
-  // 按 testedMeta 当前值给单行着色(后台测试进行中/完成后都走这里)。
-  const applyTestMark = (row, id) => {
+  // 与编辑弹窗模型表格同款列:模型|别名|上下文长度|有效|免费|输入单价|输出单价|图片|多模态|压缩|选中。
+  const table = el("table", "model-table model-picker-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_in_price", "label_model_out_price", "label_model_image", "label_model_multimodal", "label_model_compact", "label_model_selected"].forEach((k) =>
+    htr.append(el("th", null, t(k)))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  const rows = []; // {tr, m, selCb, validCb, ...} 按行收集,过滤/全选/应用/着色共用。
+  const metaOf = (id) => (u.model_meta || {})[id] || {};
+  // 按 testedMeta 当前值给单行着色并同步「有效」勾选(后台测试进行中/
+  // 完成后都走这里;测试未出结果的行不动)。
+  const applyTestMark = (rec, id) => {
     if (!testedMeta || !Object.prototype.hasOwnProperty.call(testedMeta, id)) return;
     const ok = !!testedMeta[id];
-    row.classList.toggle("model-test-ok", ok);
-    row.classList.toggle("model-test-fail", !ok);
+    rec.tr.classList.toggle("model-test-ok", ok);
+    rec.tr.classList.toggle("model-test-fail", !ok);
+    rec.validCb.checked = ok;
   };
   const addModelRow = (e) => {
-    const row = el("label", "model-item");
-    const cb = el("input");
-    cb.type = "checkbox";
-    cb.checked = chosen.has(e.id);
-    cb.addEventListener("change", () => {
-      if (cb.checked) chosen.add(e.id);
+    const meta = metaOf(e.id);
+    const tr = el("tr", "model-item");
+    // 模型名(只读;改名在编辑弹窗的模型表格里做)。
+    const nameTd = el("td");
+    const nameSpan = el("span", "model-name-cell", e.id);
+    nameSpan.title = e.id;
+    nameTd.append(nameSpan);
+    tr.append(nameTd);
+    // 别名(公开名),留空则公开名 = 模型名。
+    const aliasTd = el("td");
+    const aliasInput = el("input", "cell-input");
+    aliasInput.value = meta.alias || "";
+    aliasInput.placeholder = t("models_alias_placeholder");
+    aliasTd.append(aliasInput);
+    tr.append(aliasTd);
+    // 上下文长度(拉取带窗口信息的直接填上)。
+    const ctxTd = el("td");
+    const ctxInput = el("input", "cell-input");
+    ctxInput.value = meta.context_window ?? e.context_window ?? "";
+    ctxInput.placeholder = t("models_ctx_placeholder");
+    ctxTd.append(ctxInput);
+    tr.append(ctxTd);
+    // 是否有效(后台测试结果落地后由 refreshTestMarks 同步勾选与着色)。
+    const validTd = el("td", "cell-center");
+    const validCb = el("input");
+    validCb.type = "checkbox";
+    validCb.checked = meta.valid !== false;
+    validTd.append(validCb);
+    tr.append(validTd);
+    // 是否免费。
+    const freeTd = el("td", "cell-center");
+    const freeCb = el("input");
+    freeCb.type = "checkbox";
+    freeCb.checked = !!e.free || !!meta.free;
+    freeTd.append(freeCb);
+    tr.append(freeTd);
+    // 输入/输出单价(每百万 token,美元);留空走内置价表。
+    const priceCell = (fld, hintKey) => {
+      const td = el("td");
+      const inp = el("input", "cell-input");
+      inp.type = "number";
+      inp.step = "any";
+      inp.min = "0";
+      inp.value = meta[fld] ?? "";
+      inp.placeholder = t(hintKey);
+      td.append(inp);
+      tr.append(td);
+      return inp;
+    };
+    const inPrice = priceCell("input_price", "models_in_price_placeholder");
+    const outPrice = priceCell("output_price", "models_out_price_placeholder");
+    // 是否支持图片。
+    const imgTd = el("td", "cell-center");
+    const imgCb = el("input");
+    imgCb.type = "checkbox";
+    imgCb.checked = !!meta.image;
+    imgCb.title = t("label_model_image");
+    imgTd.append(imgCb);
+    tr.append(imgTd);
+    // 是否多模态(上游带模态信息的默认勾上,可手动改)。
+    const mmTd = el("td", "cell-center");
+    const mmCb = el("input");
+    mmCb.type = "checkbox";
+    mmCb.checked = !!e.multimodal || !!meta.multimodal;
+    mmCb.title = t("label_model_multimodal");
+    mmTd.append(mmCb);
+    tr.append(mmTd);
+    // 上下文压缩:拉取带上下文长度的默认勾上(网关在其超限时自动截断)。
+    const compactTd = el("td", "cell-center");
+    const compactCb = el("input");
+    compactCb.type = "checkbox";
+    compactCb.checked = e.context_window ? true : !!meta.compact;
+    compactCb.title = t("models_compact_hint");
+    compactTd.append(compactCb);
+    tr.append(compactTd);
+    // 选中(勾上 = 应用后进模型列表;已有的模型默认勾上)。
+    const selTd = el("td", "cell-center");
+    const selCb = el("input");
+    selCb.type = "checkbox";
+    selCb.checked = chosen.has(e.id);
+    selCb.addEventListener("change", () => {
+      if (selCb.checked) chosen.add(e.id);
       else chosen.delete(e.id);
     });
-    row.append(cb, el("span", "model-name", e.id));
-    if (e.context_window) {
-      row.append(el("span", "model-ctx", modelCtxLabel(e.context_window)));
-    }
-    if (e.free) {
-      row.append(el("span", "model-free", t("label_model_free")));
-    }
-    // 后台批量测试的有效性标记:已出结果就着色(测试进行中的行无标记,
+    selTd.append(selCb);
+    tr.append(selTd);
+
+    const rec = { tr, m: e.id, selCb, validCb, aliasInput, ctxInput, inPrice, outPrice, freeCb, imgCb, mmCb, compactCb };
+    // 后台批量测试标记:已出结果就着色(测试进行中的行无标记,
     // 结果落地后由 refreshTestMarks 统一补)。
-    applyTestMark(row, e.id);
-    // 多模态复选框:上游带模态信息的默认勾上,可手动改。
-    const mmCb = el("input", "model-item-mm");
-    mmCb.type = "checkbox";
-    mmCb.checked = !!e.multimodal;
-    mmCb.title = t("label_model_multimodal");
-    mmCb.addEventListener("change", () => {
-      mmStates[e.id] = mmCb.checked;
-    });
-    mmStates[e.id] = !!e.multimodal;
-    mmCb.addEventListener("click", (ev) => ev.stopPropagation());
-    row.append(mmCb);
-    list.append(row);
-    boxes.push({ cb, m: e.id });
+    applyTestMark(rec, e.id);
+    tbody.append(tr);
+    rows.push(rec);
   };
   entries.forEach(addModelRow);
-  body.append(list);
+  table.append(tbody);
+  body.append(table);
   modal.append(body);
 
-  // 过滤:关键字 + 类型条件叠加。
+  // 过滤:模型名 / 别名关键字。
   const applyFilter = () => {
     const q = filter.value.trim().toLowerCase();
-    const kind = kindSel.value;
-    boxes.forEach(({ cb, m }) => {
-      const e = metaOfEntry.get(m) || {};
-      let hit = !q || m.toLowerCase().includes(q);
-      if (hit && kind === "mm") hit = !!e.multimodal;
-      if (hit && kind === "free") hit = !!e.free;
-      if (hit && kind === "chosen") hit = chosen.has(m);
-      cb.parentElement.style.display = hit ? "" : "none";
+    rows.forEach((rec) => {
+      const alias = (rec.aliasInput.value || "").toLowerCase();
+      const hit = !q || rec.m.toLowerCase().includes(q) || alias.includes(q);
+      rec.tr.style.display = hit ? "" : "none";
     });
   };
   filter.addEventListener("input", applyFilter);
 
-  // 后台有效性测试完成:就地重着色全部行(弹窗已渲染,不重建)。返回给
-  // 调用方(fetchAndPickModels)在测试收尾时调用;弹窗已从 DOM 移除时
-  // 直接返回(行节点已不在,不用也无法着色)。
+  // 后台有效性测试完成:就地重着色全部行并同步「有效」勾选(弹窗已渲染,
+  // 不重建)。返回给调用方(fetchAndPickModels)在测试收尾时调用;弹窗已
+  // 从 DOM 移除时直接返回(行节点已不在,不用也无法着色)。
   const refreshTestMarks = () => {
     if (!overlay.isConnected) return;
-    boxes.forEach(({ cb, m }) => applyTestMark(cb.parentElement, m));
+    rows.forEach((rec) => applyTestMark(rec, rec.m));
   };
 
   // 手工添加不在列表里的模型(如上游刚发布、列表接口还没收录的)。
@@ -1536,21 +1605,20 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   const addManual = () => {
     const name = addInput.value.trim();
     if (!name) return;
-    if (boxes.some((b) => b.m === name)) {
-      // 已在列表里:直接勾上并选中。
-      const b = boxes.find((x) => x.m === name);
-      b.cb.checked = true;
+    const found = rows.find((x) => x.m === name);
+    if (found) {
+      // 已在列表里:直接勾上。
+      found.selCb.checked = true;
       chosen.add(name);
     } else {
       const entry = { id: name, context_window: null, free: false, multimodal: false };
       entries.push(entry);
-      metaOfEntry.set(name, entry);
       addModelRow(entry);
       chosen.add(name);
       // 手工输入的行勾上并滚动到位。
-      const last = boxes[boxes.length - 1];
-      last.cb.checked = true;
-      last.cb.parentElement.scrollIntoView({ block: "nearest" });
+      const last = rows[rows.length - 1];
+      last.selCb.checked = true;
+      last.tr.scrollIntoView({ block: "nearest" });
     }
     addInput.value = "";
     applyFilter();
@@ -1569,10 +1637,10 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   const selectAll = el("button", "btn small ghost", t("models_select_all"));
   selectAll.addEventListener("click", () => {
     // 只全选当前过滤后可见的行(与供应商模型表格一致)。
-    boxes.forEach(({ cb, m }) => {
-      if (cb.parentElement.style.display === "none") return;
-      cb.checked = true;
-      chosen.add(m);
+    rows.forEach((rec) => {
+      if (rec.tr.style.display === "none") return;
+      rec.selCb.checked = true;
+      chosen.add(rec.m);
     });
   });
   const cancelBtn = el("button", "btn small ghost", t("models_cancel"));
@@ -1590,22 +1658,32 @@ function openModelPicker(u, models, onApplied, testedMeta) {
     // 保留已有模型(含别名),把新勾选的加进来。
     const merged = [...new Set([...(u.models || []), ...chosen])];
     u.models = merged;
-    // 把拉取到的上下文窗口 / 免费标记写入 model_meta。
-    // 带上下文长度的模型默认勾选「压缩」(网关在其超限时自动截断)。
+    // 行上可编辑的列(别名/上下文/有效/免费/单价/图片/多模态/压缩)按当前
+    // 值写入 model_meta。没勾且原本不存在的新模型不建条目(上百模型全落
+    // meta 会撑爆配置);已有的模型即使没勾也保留其列值改动。
     const map = u.model_meta || (u.model_meta = {});
-    entries.forEach((e) => {
-      if (!chosen.has(e.id)) return;
-      const meta = map[e.id] || (map[e.id] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false });
-      if (e.context_window) {
-        meta.context_window = e.context_window;
-        meta.compact = true;
-      }
-      if (e.free) meta.free = true;
-      if (mmStates[e.id] != null) meta.multimodal = mmStates[e.id];
-      // 拉取后**后台**批量测试的结果:按当前已落地的值写回「有效」列
-      // (测试还在跑就先应用 = 未测模型保持默认 valid:true,不误杀)。
-      if (testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, e.id)) {
-        meta.valid = !!testedMeta[e.id];
+    rows.forEach((rec) => {
+      const existed = !!map[rec.m];
+      if (!chosen.has(rec.m) && !existed) return;
+      const e = entries.find((x) => x.id === rec.m) || {};
+      const meta = map[rec.m] || (map[rec.m] = { alias: null, context_window: null, valid: true, free: false, image: false, multimodal: false, compact: false });
+      // 别名/上下文/单价:按输入框当前值写(留空 = 清掉,公开名回落模型名)。
+      meta.alias = rec.aliasInput.value.trim() || null;
+      const ctx = Number(rec.ctxInput.value.trim());
+      meta.context_window = ctx > 0 ? ctx : null;
+      meta.compact = rec.compactCb.checked && !!meta.context_window;
+      meta.valid = rec.validCb.checked;
+      meta.free = rec.freeCb.checked || !!e.free;
+      const inP = Number(rec.inPrice.value);
+      meta.input_price = inP > 0 ? inP : null;
+      const outP = Number(rec.outPrice.value);
+      meta.output_price = outP > 0 ? outP : null;
+      meta.image = rec.imgCb.checked;
+      meta.multimodal = rec.mmCb.checked;
+      // 拉取后**后台**批量测试的结果优先(测试落地晚于本次重绘时,
+      // refreshTestMarks 已同步勾选;这里再读一遍当前值兜底)。
+      if (testedMeta && Object.prototype.hasOwnProperty.call(testedMeta, rec.m)) {
+        meta.valid = !!testedMeta[rec.m];
       }
     });
     // 先回调(编辑弹窗里的模型表格重绘,新模型立即可见),再重绘列表页。

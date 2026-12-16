@@ -2,6 +2,8 @@
 // 结果落地后就地着色弹窗行;测试慢于应用时不误杀(未测模型默认 valid:true,
 // 结果写回草稿 model_meta 纠正)。回归:nvidia 上百模型同步测曾把弹窗卡
 // "测试中…"几分钟,用户以为没反应。
+// 弹窗为与编辑弹窗同款的 11 列表格(模型|别名|上下文|有效|免费|单价×2|
+// 图片|多模态|压缩|选中),列值随应用写入 model_meta。
 import { test, expect } from '@playwright/test';
 import { loadPage } from './helpers.js';
 
@@ -33,8 +35,15 @@ async function setup(page, extra = {}) {
   await expect(page.locator('.modal.upstream-modal')).toBeVisible();
 }
 
-// 表格里按模型名找行:名字在 <input value> 里(hasText 匹配不到),直接查 DOM。
-// 等该行带上 model-invalid 样式(= meta.valid 为 false 且表格已按实测重绘)。
+// 选择弹窗里按模型名找行:名字在 span.model-name-cell 里,逐格取值比对。
+const rowByName = (page, modelName) =>
+  page.evaluateHandle((name) => {
+    return [...document.querySelectorAll('.model-picker-modal .model-table tbody tr')].find((tr) =>
+      tr.querySelector('td .model-name-cell')?.textContent === name
+    ) || null;
+  }, modelName);
+
+// 应用后编辑弹窗表格里等某行带上 model-invalid 样式(= meta.valid=false)。
 async function waitInvalidRow(page, modelName, timeout = 5000) {
   await page.waitForFunction(
     (name) => {
@@ -68,17 +77,21 @@ test('拉取后立即弹选择框:测试转后台,弹窗不等 test_models', asy
     },
   });
   await page.locator('.models-actions button').first().click();
-  // 选择弹窗立即出现(test_models 还挂着)。
+  // 选择弹窗立即出现(test_models 还挂着),表格 11 列、3 行。
   const picker = page.locator('.modal.model-picker-modal');
   await expect(picker).toBeVisible({ timeout: 3000 });
-  await expect(page.locator('.model-picker-modal .model-item')).toHaveCount(3);
-  // 测试中:行无着色;按钮不卡"测试中…"(拉取按钮已恢复)。
-  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(0);
-  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(0);
-  // 放行测试结果:行就地着色,不重建弹窗(复选框状态保留)。
+  await expect(page.locator('.model-picker-modal .model-table thead th')).toHaveCount(11);
+  await expect(page.locator('.model-picker-modal .model-table tbody tr.model-item')).toHaveCount(3);
+  // 测试中:行无着色。
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(0);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(0);
+  // 放行测试结果:行就地着色 + 「有效」列同步勾选,不重建弹窗。
   await page.evaluate(() => window.__RELEASE_TEST__());
-  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(2);
-  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(2);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(1);
+  const deadRow = await rowByName(page, 'm-dead');
+  const deadValid = await deadRow.evaluate((tr) => tr.querySelectorAll('td.cell-center input[type=checkbox]')[0].checked);
+  expect(deadValid).toBe(false);
 });
 
 // 测试完成先于「应用」:结果写进 meta.valid(死模型应用后表格里就标无效)。
@@ -94,20 +107,29 @@ test('测试完成后应用:meta.valid 按实测值落(死模型不误标有效)
   const picker = page.locator('.modal.model-picker-modal');
   await expect(picker).toBeVisible();
   // 等后台测试落地(着色出现)。
-  await expect(page.locator('.model-picker-modal .model-item.model-test-fail')).toHaveCount(1);
-  await expect(page.locator('.model-picker-modal .model-item.model-test-ok')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-fail')).toHaveCount(1);
+  await expect(page.locator('.model-picker-modal tbody tr.model-item.model-test-ok')).toHaveCount(1);
+  // 给 m-ok 填别名与输入单价(弹窗内可编辑,应用后落 meta)。
+  const okRow = await rowByName(page, 'm-ok');
+  await okRow.evaluate((tr) => {
+    tr.querySelectorAll('td input.cell-input')[0].value = 'OK公开名'; // 别名列
+    tr.querySelectorAll('td input.cell-input')[2].value = '3.5'; // 输入单价列
+  });
   // 勾选全部并应用。
   await page.locator('.model-picker-modal .modal-foot button', { hasText: '全选' }).click();
   await page.locator('.model-picker-modal .modal-foot button', { hasText: '应用' }).click();
   await expect(picker).toBeHidden();
   // 编辑弹窗表格(应用后重绘):死模型行带无效样式。
   await waitInvalidRow(page, 'm-dead');
-  // 保存:落盘的草稿里 m-dead 的 valid=false、m-ok 的 valid=true。
+  // 保存:落盘草稿里 m-dead valid=false、m-ok valid=true 且带别名/单价。
   await page.locator('.modal.upstream-modal .modal-foot button', { hasText: '保存' }).click();
   await page.waitForFunction(() => window.__SAVED_UPSTREAM__ !== undefined, null, { timeout: 5000 });
-  const meta = await page.evaluate(() => window.__SAVED_UPSTREAM__.upstream.model_meta);
-  expect(meta['m-dead'].valid).toBe(false);
-  expect(meta['m-ok'].valid).toBe(true);
+  const saved = await page.evaluate(() => window.__SAVED_UPSTREAM__.upstream);
+  expect(saved.model_meta['m-dead'].valid).toBe(false);
+  expect(saved.model_meta['m-ok'].valid).toBe(true);
+  expect(saved.model_meta['m-ok'].alias).toBe('OK公开名');
+  expect(saved.model_meta['m-ok'].input_price).toBe(3.5);
+  expect(saved.models).toEqual(expect.arrayContaining(['m-ok', 'm-dead']));
 });
 
 // 测试未完成就「应用」:未测模型不误杀(保持默认 valid:true),后台完成后
