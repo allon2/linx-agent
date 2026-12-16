@@ -77,7 +77,7 @@ jobs:
       ts: ${{ steps.ts.outputs.ts }}
       mm: ${{ steps.ts.outputs.mm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - id: ts
         shell: bash
         run: |
@@ -133,9 +133,9 @@ jobs:
       # 版本前两段(major.minor,读 Cargo.toml):Windows 资源/产物文件名用。
       APP_VERSION_MM: ${{ needs.prepare.outputs.mm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
 
@@ -342,7 +342,7 @@ jobs:
           fi
           ls -l dist
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: ${{ matrix.platform }}
           path: dist/*
@@ -357,11 +357,11 @@ jobs:
       # 发布的 tag(供 sync-cnb job 复用——ts 是 release 内部算出的最大平台时间戳)。
       tag: v${{ needs.prepare.outputs.mm }}.${{ steps.ver.outputs.ts }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # 全量历史:取「最近修改」的 commit 范围
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           merge-multiple: true
           path: dist
@@ -514,7 +514,7 @@ jobs:
       TAG: ${{ needs.release.outputs.tag }}
       CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           merge-multiple: true
           path: dist

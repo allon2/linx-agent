@@ -64,7 +64,7 @@ jobs:
       group: sync-cnb
       cancel-in-progress: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # 全量历史 + 全部 tag:标签清单必须完整
 
