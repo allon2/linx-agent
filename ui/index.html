@@ -172,14 +172,18 @@
                 <span class="update-version" id="updateExe">—</span>
               </div>
               <p class="hint" data-i18n="update_hint"></p>
-              <!-- 已下载状态行(常驻,Claude Desktop 风格):有包 = 左侧「<版本> 已下载」
-                   + 右侧「重启以更新」链接按钮;无包/扫描失败 = 占位文案、按钮隐藏。
-                   占位与已下载分两个 span:applyI18n 按 data-i18n 整写 textContent,
-                   复用同一个 span 会在切语言时把 JS 填的版本文本冲掉。 -->
+              <!-- 已下载状态行(常驻,Claude Desktop 式状态条):左 = 状态文案,
+                   右 = 行内动作链接。有包:「<版本> 已下载」+「重启以更新」;
+                   无包/扫描失败:「暂无已下载的更新包」+「检查更新」。
+                   两种状态各有独立文案 span + 链接(整组切 hidden),占位与版本
+                   分开写是因为 applyI18n 按 data-i18n 整写 textContent,复用
+                   同一个 span 会在切语言时把 JS 填的版本号冲掉。 -->
               <div class="update-version-row" id="downloadedRow">
                 <span class="hint" id="downloadedPlaceholder" data-i18n="downloaded_none"></span>
                 <span class="hint hidden" id="downloadedVersion"></span>
+                <span class="spacer"></span>
                 <button class="btn link hidden" id="applyDownloadedBtn" data-i18n="btn_apply_downloaded">重启以更新</button>
+                <button class="btn link" id="checkUpdateInlineBtn" data-i18n="btn_check_update_short">检查</button>
               </div>
               <div class="update-version-row">
                 <span class="hint" id="updateCheckResult"></span>

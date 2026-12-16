@@ -469,35 +469,34 @@ function fmtBytes(n) {
   return v + " B";
 }
 
-// 已下载状态行(常驻):查本机已下载的新版本包。
-// 有包 → 隐藏占位、亮「<版本> 已下载」+「重启以更新」按钮;
-// 无包/查询失败 → 显示占位文案(「暂无已下载的更新包」),按钮隐藏。
+// 已下载状态行(常驻,Claude Desktop 式状态条):查本机已下载的新版本包,
+// 两种状态整组切换——
+//   有包 → 「<版本> 已下载」+ 行内「重启以更新」链接;
+//   无包/查询失败 → 「暂无已下载的更新包」+ 行内「检查」链接(点了就走
+//   checkUpdate,顺手把"占位状态怎么解除"的路径也放进这一行)。
 // 行本身不隐藏——用户随时能看到"本地有没有包"这一状态。
 async function refreshDownloadedRow() {
   const ph = document.getElementById("downloadedPlaceholder");
   const verEl = document.getElementById("downloadedVersion");
-  const btn = document.getElementById("applyDownloadedBtn");
+  const applyBtn = document.getElementById("applyDownloadedBtn");
+  const checkBtn = document.getElementById("checkUpdateInlineBtn");
+  let r = null;
   try {
-    const r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
-    if (r && r.downloaded) {
-      ph.classList.add("hidden");
-      verEl.classList.remove("hidden");
-      btn.classList.remove("hidden");
-      verEl.textContent = t("downloaded_ready").replace("{v}", r.version);
-      verEl.title = r.path || "";
-    } else {
-      showNoDownloaded();
-    }
-  } catch (_) {
-    showNoDownloaded();
+    r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
+  } catch (_) { /* 查询失败按无包显示 */ }
+  if (r && r.downloaded) {
+    ph.classList.add("hidden");
+    checkBtn.classList.add("hidden");
+    verEl.classList.remove("hidden");
+    applyBtn.classList.remove("hidden");
+    verEl.textContent = t("downloaded_ready").replace("{v}", r.version);
+    verEl.title = r.path || "";
+  } else {
+    ph.classList.remove("hidden");
+    checkBtn.classList.remove("hidden");
+    verEl.classList.add("hidden");
+    applyBtn.classList.add("hidden");
   }
-}
-
-// 已下载行切到「无包」态:亮占位文案,藏版本与按钮。
-function showNoDownloaded() {
-  document.getElementById("downloadedPlaceholder").classList.remove("hidden");
-  document.getElementById("downloadedVersion").classList.add("hidden");
-  document.getElementById("applyDownloadedBtn").classList.add("hidden");
 }
 
 // 「重启以更新」:用已下载的更新包直接换文件重启,不做网络检查、不重新下载。
@@ -4855,6 +4854,8 @@ function main() {
   document.getElementById("checkUpdateBtn").addEventListener("click", checkUpdate);
   document.getElementById("updateRestartBtn").addEventListener("click", updateAndRestart);
   document.getElementById("applyDownloadedBtn").addEventListener("click", applyDownloaded);
+  // 已下载状态行的行内「检查」:无包时该链接可见,点了等同「检查更新」按钮。
+  document.getElementById("checkUpdateInlineBtn").addEventListener("click", checkUpdate);
   document.getElementById("copyBugInfoBtn").addEventListener("click", copyBugInfo);
   document.getElementById("restartAppBtn").addEventListener("click", async () => {
     if (!confirm(t("restart_confirm"))) return;

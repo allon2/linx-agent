@@ -1821,6 +1821,30 @@ svg.flow-links {
   flex-shrink: 0;
 }
 
+/* 已下载状态行(downloadRow):独立一块,单独占一行(上下留白 + 淡边框
+   + 浅底,与提示文字/按钮行隔开)。左 = 状态文案(hint 不限宽),右 = 行内
+   动作链接(「重启以更新」/「检查」)。覆写 .hint 的 min-width,状态条
+   不对齐标签列。 */
+#downloadedRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+#downloadedRow .hint {
+  min-width: 0;
+}
+
+#downloadedRow .btn.link {
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
 .update-version {
   font-family: Consolas, "Courier New", monospace;
   font-size: 15px;
