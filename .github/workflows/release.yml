@@ -519,9 +519,13 @@ jobs:
           merge-multiple: true
           path: dist
 
-      - name: 上传产物到 CNB Release
+      # 上传带 5 轮重试:CNB 直传偶发断流/API 抖动(慢链路 40 分钟一轮,任何
+      # 一步网络错误即前功尽弃),失败自动重试,最多 5 轮。重试是**续传**语义:
+      # 每轮先拉 CNB 已有资产清单,名字对得上的跳过,只传缺的——首轮 40 分钟、
+      # 后续轮只补缺口,不会 5×40 分钟爆掉 job 超时。步骤里不用 set -e:网络
+      # 调用逐个检查错误码,失败记本轮失败、进下一轮,由"资产清单校验"判成功。
+      - name: 上传产物到 CNB Release(失败重试 5 次)
         run: |
-          set -e
           # CNB API 有严格内容协商:Accept 必须是 application/json 或
           # application/vnd.cnb.api+json,curl 默认的 */* 会被 406 拒绝
           # (错误文本 "either of 'application/json' or
@@ -530,61 +534,99 @@ jobs:
           auth="Authorization: Bearer $CNB_TOKEN"
           acc="Accept: application/vnd.cnb.api+json"
           api_release="$CNB_API/$CNB_REPO/-/releases"
+          max_attempts=5
 
-          # release 不存在则创建(tag 不存在时 CNB 按 target_commitish 自动建;
-          # tag 本体由 sync-cnb.yml 的 workflow_run 镜像推送,这里只是兜底)。
-          code=$(curl -sS -o rel.json -w '%{http_code}' -H "$auth" -H "$acc" "$api_release/tags/$TAG" || echo 000)
-          if [ "$code" != "200" ]; then
-            echo "CNB 无 $TAG release(查询 HTTP $code),创建…"
-            jq -n --arg tag "$TAG" \
-              '{tag_name:$tag, name:("Linx Agent " + $tag), target_commitish:"main", make_latest:"true"}' \
-              > body.json
-            code=$(curl -sS -o rel.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
-              -H 'Content-Type: application/json' -d @body.json "$api_release" || echo 000)
-            if [ "$code" != "201" ]; then
-              echo "创建 release 失败(HTTP $code):"; cat rel.json; exit 1
-            fi
-          fi
-          release_id=$(jq -r '.id' rel.json)
-          echo "release_id=$release_id (tag=$TAG)"
+          attempt=1
+          while [ "$attempt" -le "$max_attempts" ]; do
+            echo "== CNB 同步:第 $attempt/$max_attempts 轮 =="
+            ok=1
 
-          # 逐个产物直传:upload-url → PUT → confirm。同名附件 overwrite 覆盖
-          # (重复打版同 tag 时刷新产物)。
-          for f in dist/*; do
-            name=$(basename "$f")
-            size=$(stat -c%s "$f")
-            echo "== $name ($size bytes)"
-            jq -n --arg n "$name" --argjson s "$size" \
-              '{asset_name:$n, size:$s, overwrite:true}' > up.json
-            code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
-              -H 'Content-Type: application/json' -d @up.json \
-              "$api_release/$release_id/asset-upload-url" || echo 000)
-            if [ "$code" != "201" ]; then
-              echo "获取上传地址失败(HTTP $code):"; cat upresp.json; exit 1
+            # 1) release 不存在则创建(tag 不存在时 CNB 按 target_commitish 自动建;
+            #    tag 本体由 sync-cnb.yml 的 workflow_run 镜像推送,这里只是兜底)。
+            code=$(curl -sS -o rel.json -w '%{http_code}' -H "$auth" -H "$acc" "$api_release/tags/$TAG" || echo 000)
+            if [ "$code" != "200" ]; then
+              echo "CNB 无 $TAG release(查询 HTTP $code),创建…"
+              jq -n --arg tag "$TAG" \
+                '{tag_name:$tag, name:("Linx Agent " + $tag), target_commitish:"main", make_latest:"true"}' \
+                > body.json
+              code=$(curl -sS -o rel.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
+                -H 'Content-Type: application/json' -d @body.json "$api_release" || echo 000)
+              if [ "$code" != "201" ]; then
+                echo "创建 release 失败(HTTP $code):"; cat rel.json
+                ok=0
+              fi
             fi
-            upload_url=$(jq -r '.upload_url' upresp.json)
-            verify_url=$(jq -r '.verify_url' upresp.json)
-            # PUT 预签名地址(不带 Bearer,预签名 URL 自带凭证)。
-            curl -sS --fail-with-body -X PUT --upload-file "$f" "$upload_url" >/dev/null
-            # 确认:verify_url 形如
-            # {api}/{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{path},
-            # 直接 POST 它即可(CNB 文档语义);忽略非 2xx(部分场景 PUT 落盘即生效)。
-            code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" "$verify_url" || echo 000)
-            echo "   confirm: HTTP $code"
+
+            if [ "$ok" = "1" ]; then
+              release_id=$(jq -r '.id' rel.json)
+              echo "release_id=$release_id (tag=$TAG)"
+
+              # 2) 已有资产清单(续传依据:名字对得上的本轮跳过)。
+              code=$(curl -sS -o have.json -w '%{http_code}' -H "$auth" -H "$acc" "$api_release/tags/$TAG" || echo 000)
+              if [ "$code" != "200" ]; then
+                echo "拉取已有资产清单失败(HTTP $code),本轮全量重传"; echo '{}' > have.json
+              fi
+              have_count=$(jq -r '.assets | length' have.json 2>/dev/null || echo 0)
+              echo "CNB 已有资产 $have_count 个"
+
+              # 3) 逐个产物直传:upload-url → PUT → confirm。同名附件已存在则跳过
+              #    (续传);不存在时 overwrite:true 覆盖(重复打版同 tag 时刷新)。
+              for f in dist/*; do
+                name=$(basename "$f")
+                size=$(stat -c%s "$f")
+                if jq -e --arg n "$name" '.assets[] | select(.name == $n)' have.json >/dev/null 2>&1; then
+                  echo "== $name 已在 CNB,跳过"
+                  continue
+                fi
+                echo "== $name ($size bytes)"
+                jq -n --arg n "$name" --argjson s "$size" \
+                  '{asset_name:$n, size:$s, overwrite:true}' > up.json
+                code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
+                  -H 'Content-Type: application/json' -d @up.json \
+                  "$api_release/$release_id/asset-upload-url" || echo 000)
+                if [ "$code" != "201" ]; then
+                  echo "获取上传地址失败(HTTP $code):"; cat upresp.json
+                  ok=0; continue
+                fi
+                upload_url=$(jq -r '.upload_url' upresp.json)
+                verify_url=$(jq -r '.verify_url' upresp.json)
+                # PUT 预签名地址(不带 Bearer,预签名 URL 自带凭证);失败记本轮失败,
+                # 下一轮重新传这一个(资产不在清单里,不会误跳过)。
+                if ! curl -sS --fail-with-body -X PUT --upload-file "$f" "$upload_url" >/dev/null; then
+                  echo "PUT 上传失败:$name"
+                  ok=0; continue
+                fi
+                # 确认:verify_url 形如
+                # {api}/{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{path},
+                # 直接 POST 它即可(CNB 文档语义);忽略非 2xx(部分场景 PUT 落盘即生效)。
+                code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" "$verify_url" || echo 000)
+                echo "   confirm: HTTP $code"
+              done
+
+              # 4) 校验:列出 release 资产,确认全部就位(名字对得上即算,大小不比对——
+              #    CNB 资产 size 字段历史上有延迟)。
+              curl -sS -H "$auth" -H "$acc" "$api_release/tags/$TAG" -o rel2.json
+              echo "CNB 端资产清单:"
+              jq -r '.assets[].name' rel2.json
+              missing=0
+              for f in dist/*; do
+                name=$(basename "$f")
+                jq -e --arg n "$name" '.assets[] | select(.name == $n)' rel2.json >/dev/null || { echo "缺 $name"; missing=1; }
+              done
+              if [ "$missing" = "0" ]; then
+                echo "CNB 镜像同步完成: $CNB_WEB/$CNB_REPO/-/releases/tag/$TAG"
+                exit 0
+              fi
+              ok=0
+            fi
+
+            echo "第 $attempt 轮未完成,稍后重试…"
+            attempt=$((attempt + 1))
+            [ "$attempt" -le "$max_attempts" ] && sleep 15
           done
 
-          # 校验:列出 release 资产,确认全部就位(名字对得上即算,大小不比对——
-          # CNB 资产 size 字段历史上有延迟)。
-          curl -sS -H "$auth" -H "$acc" "$api_release/tags/$TAG" -o rel2.json
-          echo "CNB 端资产清单:"
-          jq -r '.assets[].name' rel2.json
-          missing=0
-          for f in dist/*; do
-            name=$(basename "$f")
-            jq -e --arg n "$name" '.assets[] | select(.name == $n)' rel2.json >/dev/null || { echo "缺 $name"; missing=1; }
-          done
-          [ "$missing" = "0" ] || { echo "有产物未同步成功"; exit 1; }
-          echo "CNB 镜像同步完成: $CNB_WEB/$CNB_REPO/-/releases/tag/$TAG"
+          echo "重试 $max_attempts 轮后仍有产物未同步到 CNB"
+          exit 1
 
   # stub main(仅 README 占位)与全部标签镜像到 CNB——整条流水线的最后一棒。
   # 以 reusable workflow(workflow_call)调 sync-cnb.yml:uses: 调用展开为
