@@ -98,6 +98,73 @@ test('线上有新版:先显示后台下载结论,轮询完成后亮已下载行
   await expect(page.locator('#downloadedRow')).toBeVisible();
 });
 
+// 下载进度行:轮询拿到 downloading + received/total 时,进度区显示
+// 「正在下载 <版本> … <p>% · 已下载 / 总大小 · 速度」,完成后整区隐藏。
+test('下载中:进度行显示版本/百分比/字节/速度,完成后隐藏', async ({ page }) => {
+  await setupUpdate(page, {
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'CNB Release: x',
+      asset_url: 'https://cnb.cool/asset-url-example',
+    }),
+    start_update_download: async () => ({ started: true }),
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      // 第 1 轮:0 字节(速度无基数);第 2 轮:4MB(2s 间隔 → 2MB/s);
+      // 第 3 轮:一半;第 4 轮:完成。
+      const n = window.__POLL_N__;
+      if (n === 1) return { downloading: true, received: 0, total: 18874368 };
+      if (n === 2) return { downloading: true, received: 4194304, total: 18874368, version: '0.0.20991231000000' };
+      if (n === 3) return { downloading: true, received: 9437184, total: 18874368, version: '0.0.20991231000000' };
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
+  });
+  await page.locator('#checkUpdateBtn').click();
+  const text = page.locator('#downloadProgressText');
+  // 第 2 轮起有速度与百分比(22% = 4MB/18MB)。
+  await expect(text).toContainText('正在下载 0.0.20991231000000');
+  await expect(text).toContainText('4.0 MB / 18.0 MB');
+  await expect(text).toContainText('MB/s');
+  // 第 3 轮:50%。
+  await expect(text).toContainText('50%');
+  // 完成后:进度区整体隐藏。
+  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  await expect(page.locator('#downloadProgress')).toHaveClass(/hidden/);
+});
+
+// 总大小未知(total=0,服务器没给 Content-Length):不显示百分比,
+// 只显示已下载字节,进度条走条纹流动示意。
+test('下载中:总大小未知时只显示已下载字节,无百分比', async ({ page }) => {
+  await setupUpdate(page, {
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'CNB Release: x',
+      asset_url: 'https://cnb.cool/asset-url-example',
+    }),
+    start_update_download: async () => ({ started: true }),
+    update_download_status: async () => {
+      window.__POLL_N__ = (window.__POLL_N__ || 0) + 1;
+      if (window.__POLL_N__ < 3) {
+        return { downloading: true, received: 2097152, total: 0, version: '0.0.20991231000000' };
+      }
+      return { downloading: false, done: true, version: '0.0.20991231000000', received: 0, total: 0 };
+    },
+    check_downloaded: () => ({ downloaded: false }),
+  });
+  await page.locator('#checkUpdateBtn').click();
+  const text = page.locator('#downloadProgressText');
+  await expect(text).toContainText('正在下载 0.0.20991231000000');
+  await expect(text).toContainText('2.0 MB');
+  await expect(text).not.toContainText('%');
+  const bar = page.locator('#downloadProgressBar');
+  await expect(bar).toHaveClass(/udp-indeterminate/);
+  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  await expect(page.locator('#downloadProgress')).toHaveClass(/hidden/);
+});
+
 // 下载失败:轮询收到 error → 提示失败。
 test('后台下载失败:显示错误', async ({ page }) => {
   await setupUpdate(page, {

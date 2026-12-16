@@ -44,7 +44,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// 启动来源 exe 路径(--from 参数):自搬迁/更新重启时传递。
 /// 其所在目录是「本地新版本」的默认扫描位置(如 target\release);
@@ -564,6 +564,23 @@ pub fn end_download() {
     DOWNLOADING.store(false, Ordering::SeqCst)
 }
 
+/// 下载进度(已下载字节数)。**总大小**从 HTTP Content-Length 拿不到时为 0。
+/// 原子量:下载线程每读一段就写,GUI 轮询线程随时读,无需加锁。
+static DL_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static DL_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// 开始新一轮下载前清零进度。
+fn reset_download_progress() {
+    DL_RECEIVED.store(0, Ordering::Relaxed);
+    DL_TOTAL.store(0, Ordering::Relaxed);
+}
+
+/// 当前下载进度(字节):`(已下载, 总大小)`;总大小 0 = 服务器没给
+/// Content-Length(此时只能看已下载字节数,算不了百分比)。
+pub fn download_progress() -> (u64, u64) {
+    (DL_RECEIVED.load(Ordering::Relaxed), DL_TOTAL.load(Ordering::Relaxed))
+}
+
 /// 构造带可选代理的 blocking HTTP 客户端(更新检查用,30s 超时)。
 ///
 /// 代理支持 `http://` / `https://` / `socks5://` / `socks5h://`(reqwest 的
@@ -632,6 +649,11 @@ pub fn download_update(
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("下载失败: {e}"))?;
+    // 进度上报初始化:总大小取 Content-Length(拿不到 = 0,前端不显示百分比)。
+    reset_download_progress();
+    if let Some(len) = resp.content_length() {
+        DL_TOTAL.store(len, Ordering::Relaxed);
+    }
     // 流式写盘:每读到一段就 flush,停滞看门狗按单次 read 生效(client
     // timeout 对 blocking Response 的 Read impl 是**每次 read** 的超时,
     // 不是总时长——只要还在出数据就不会触发)。
@@ -649,6 +671,7 @@ pub fn download_update(
             break;
         }
         total += n;
+        DL_RECEIVED.store(total as u64, Ordering::Relaxed);
         file.write_all(&buf[..n])
             .map_err(|e| format!("写临时文件失败: {e}"))?;
     }

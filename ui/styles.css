@@ -1829,6 +1829,52 @@ svg.flow-links {
   font-weight: 600;
 }
 
+/* 后台下载进度(更新页):文字行 + 细进度条,夹在按钮行与「更新包来源」卡片间。 */
+.update-download-progress {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.update-download-progress .udp-text {
+  color: var(--muted);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.udp-bar {
+  height: 4px;
+  border-radius: 2px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.udp-bar-fill {
+  height: 100%;
+  width: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  transition: width 0.6s ease;
+}
+
+/* 总大小未知(Content-Length 缺失)的进行中示意:条纹流动。 */
+.udp-bar-fill.udp-indeterminate {
+  width: 100%;
+  background: repeating-linear-gradient(
+    90deg,
+    var(--accent) 0 12px,
+    transparent 12px 24px
+  );
+  animation: udp-slide 1.2s linear infinite;
+  opacity: 0.55;
+}
+
+@keyframes udp-slide {
+  from { background-position: 0 0; }
+  to { background-position: 24px 0; }
+}
+
 /* 批量测试结果:有效=绿、无效=红(整行着色,悬停提示里有错误信息) */
 tr.model-test-ok td {
   background: rgba(74, 222, 128, 0.12);

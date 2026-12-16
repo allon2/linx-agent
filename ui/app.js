@@ -256,6 +256,8 @@ async function refreshUpdatePanel() {
     fillUpdateSources();
   }
   document.getElementById("updateCheckResult").textContent = "";
+  // 重新打开更新页:进度条复位隐藏(轮询若还在跑,下一轮 tick 会重新显示)。
+  document.getElementById("downloadProgress").classList.add("hidden");
   // 打开更新页即查一次本机已下载包(不联网),有则亮「重启以更新」行。
   await refreshDownloadedRow();
 }
@@ -351,6 +353,7 @@ async function checkUpdate() {
 // 后台下载更新包并轮询状态:发起 start_update_download,每 2 秒问一次
 // update_download_status;完成/失败后刷新「已下载」行并停止轮询。
 // 下载本身走停滞看门狗(30s 无数据才判死),慢链路不再像旧 120s 总超时那样误报。
+// 轮询间隙(2s)的字节差即下载速度,连同已下载/总大小/百分比画进进度条。
 async function startPollDownload(ver) {
   if (updateDlTimer) clearInterval(updateDlTimer); // 已有轮询在跑:复用(版本以新点击为准)
   try {
@@ -361,6 +364,8 @@ async function startPollDownload(ver) {
     return;
   }
   const out = document.getElementById("updateCheckResult");
+  const prog = document.getElementById("downloadProgress");
+  let lastReceived = 0;
   updateDlTimer = setInterval(async () => {
     let st;
     try {
@@ -368,9 +373,18 @@ async function startPollDownload(ver) {
     } catch (_) {
       return; // 单次查询失败忽略,下轮再问
     }
-    if (st.downloading) return; // 继续等
+    if (st.downloading) {
+      // 速度 = 与上一轮(2s 前)的字节差;上一轮为 0/回退(新一轮下载)时不显示。
+      const speed = lastReceived > 0 && st.received >= lastReceived
+        ? Math.round((st.received - lastReceived) / 2)
+        : 0;
+      renderDownloadProgress(st, speed);
+      lastReceived = st.received;
+      return; // 继续等
+    }
     clearInterval(updateDlTimer);
     updateDlTimer = null;
+    prog.classList.add("hidden");
     if (st.done) {
       out.textContent = t("update_downloaded_ready").replace("{v}", st.version || ver);
       await refreshDownloadedRow();
@@ -379,6 +393,51 @@ async function startPollDownload(ver) {
       await refreshDownloadedRow();
     }
   }, 2000);
+}
+
+// 渲染后台下载进度行:「正在下载 <版本> … <p>% · 已下载 / 总大小 · 速度」
+// + 进度条填充。speed = 与上轮轮询的字节差换算的字节/秒(0 = 首轮/未知,不显示)。
+// 总大小未知(total=0,服务器没给 Content-Length)时只显示
+// 已下载字节数与速度,不算百分比(条不定宽,用条纹流动示意进行中)。
+function renderDownloadProgress(st, speed) {
+  const prog = document.getElementById("downloadProgress");
+  const txt = document.getElementById("downloadProgressText");
+  const bar = document.getElementById("downloadProgressBar");
+  prog.classList.remove("hidden");
+  const recv = Number(st.received) || 0;
+  const total = Number(st.total) || 0;
+  const v = st.version || "";
+  const recvS = fmtBytes(recv);
+  let pct;
+  if (total > 0) {
+    const p = Math.min(100, Math.round((recv / total) * 100));
+    bar.style.width = p + "%";
+    bar.classList.remove("udp-indeterminate");
+    pct = `${p}% · ${recvS} / ${fmtBytes(total)}`;
+  } else {
+    bar.style.width = "100%";
+    bar.classList.add("udp-indeterminate");
+    pct = recvS;
+  }
+  if (speed > 0) pct += ` · ${fmtBytes(speed)}/s`;
+  txt.textContent = t("update_downloading_progress")
+    .replace("{v}", v)
+    .replace("{info}", pct);
+}
+
+// 字节数格式化:B / KB / MB / GB(1 位小数,整数不带小数点),进度行用。
+function fmtBytes(n) {
+  const v = Number(n) || 0;
+  if (v >= 1024 * 1024 * 1024) {
+    const g = v / (1024 * 1024 * 1024);
+    return (g >= 100 ? g.toFixed(0) : g.toFixed(1)) + " GB";
+  }
+  if (v >= 1024 * 1024) {
+    const m = v / (1024 * 1024);
+    return (m >= 100 ? m.toFixed(0) : m.toFixed(1)) + " MB";
+  }
+  if (v >= 1024) return (v / 1024).toFixed(0) + " KB";
+  return v + " B";
 }
 
 // 查本机已下载的新版本包,亮/灭「<版本> 已下载 — 重启以更新」行。

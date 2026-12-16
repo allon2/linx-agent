@@ -188,6 +188,14 @@
                 <button class="btn" id="restartAppBtn" data-i18n="btn_restart_app">重启应用</button>
                 <button class="btn ghost" id="copyBugInfoBtn" data-i18n="btn_copy_bug_info">复制诊断信息</button>
               </div>
+              <!-- 下载进度(后台下载时显示):「正在下载 <版本> … <百分比> · 已下载 / 总大小 · 速度」
+                   + 细进度条。轮询 update_download_status 时收到 downloading 才亮,完成/失败即隐藏。 -->
+              <div class="update-download-progress hidden" id="downloadProgress">
+                <div class="udp-text">
+                  <span id="downloadProgressText"></span>
+                </div>
+                <div class="udp-bar"><div class="udp-bar-fill" id="downloadProgressBar"></div></div>
+              </div>
             </div>
             <!-- 更新包来源:更新源下拉 / 下载 URL / 扫描目录 / 检查周期,带独立保存按钮 -->
             <div class="card update-card" id="updateSourcesCard">

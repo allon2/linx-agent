@@ -556,6 +556,8 @@ struct AppState {
 }
 
 /// 后台下载状态(GUI 轮询用;`start_update_download` 写,`update_download_status` 读)。
+/// 实时字节进度不存这里——在 [`updater::download_progress`] 的原子量里,
+/// 轮询时随手读,免得每次 copy 字节都改状态锁。
 #[derive(Clone)]
 struct UpdateDlState {
     downloading: bool,
@@ -1293,15 +1295,24 @@ async fn start_update_download(
     Ok(serde_json::json!({"started": true}))
 }
 
-/// 后台下载状态(GUI 轮询):`{downloading, done, error, version}`。
+/// 后台下载状态(GUI 轮询):`{downloading, done, error, version, received, total}`。
+/// received/total 仅在 downloading=true 时有意义(实时字节进度,前端算速度)。
 #[tauri::command]
 fn update_download_status() -> serde_json::Value {
     let st = update_dl_state();
+    // 下载中才附带实时进度;完成/失败态清零(前端不显示进度条)。
+    let (received, total) = if st.downloading {
+        updater::download_progress()
+    } else {
+        (0, 0)
+    };
     serde_json::json!({
         "downloading": st.downloading,
         "done": st.done,
         "error": st.error,
         "version": st.version,
+        "received": received,
+        "total": total,
     })
 }
 
