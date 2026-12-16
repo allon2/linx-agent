@@ -79,6 +79,16 @@ export const tauriInitScript = (mock = {}) => {
             return null;
           },
         },
+        // 事件 mock:注册进 callbacks 表,测试里直接调用模拟 Rust 侧 emit。
+        event: {
+          callbacks: {},
+          listen: async (name, cb) => {
+            (window.__TAURI__.event.callbacks[name] =
+              window.__TAURI__.event.callbacks[name] || []).push(cb);
+            return () => {};
+          },
+          emit: async () => {},
+        },
       };
     })();
   `;

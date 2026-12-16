@@ -1,13 +1,15 @@
 //! 系统托盘:窗口关闭后隐藏到托盘,网关继续在后台运行。
 //!
 //! - 托盘图标左键点击 → 显示/激活主窗口。
+//! - 鼠标悬浮托盘图标 → 弹「今日用量」悬浮卡片(无边框小窗口,见下方
+//!   「托盘悬浮用量卡片」注释块)。
 //! - 右键菜单:「显示窗口」/「退出」。
 //! - 主窗口点关闭按钮 → 在 `on_window_event` 里拦截 `CloseRequested`,
 //!   调 `api.prevent_close()` 后隐藏窗口(不退出进程)。
 
 use std::sync::OnceLock;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// 托盘菜单项 id。
 pub const MENU_SHOW: &str = "tray-show";
@@ -18,6 +20,13 @@ pub const MENU_CHECK_UPDATE: &str = "tray-check-update";
 pub const MENU_UPDATE_RESTART: &str = "tray-update-restart";
 /// 托盘图标 id(用于退出前隐藏图标)。
 const TRAY_ID: &str = "main-tray";
+/// 托盘悬浮用量卡片窗口 label。
+const TRAY_USAGE_LABEL: &str = "tray-usage";
+/// 卡片逻辑尺寸(物理像素按缩放换算;内容紧凑,宽度对齐 Magpie 风格)。
+const TRAY_USAGE_W: f64 = 260.0;
+const TRAY_USAGE_H: f64 = 96.0;
+/// 卡片与托盘图标之间的间距(逻辑 px)。
+const TRAY_USAGE_GAP: f64 = 6.0;
 
 /// 「重启(更新版本)」菜单项的全局引用:发现新版本时改文案用。
 ///
@@ -342,15 +351,31 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             }
             _ => {}
         })
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
+        .on_tray_icon_event(|tray, event| match event {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
                 ..
-            } = event
-            {
+            } => {
+                // 点图标:先收掉悬浮卡片再开主窗口,避免卡片盖在窗口上面。
+                hide_usage_popup(tray.app_handle());
                 show_main_window(tray.app_handle());
             }
+            // 悬浮:弹出用量卡片(渲染完成后再定位显示,见 tray-usage-ready)。
+            TrayIconEvent::Enter { .. } => {
+                show_usage_popup(tray.app_handle());
+            }
+            // 移动中:卡片已可见就直接跳过(悬浮期间图标 rect 不变,无需重发);
+            // 未可见(首次进入、页面还在渲染)时补发显示请求兜底。
+            TrayIconEvent::Move { .. } => {
+                show_usage_popup(tray.app_handle());
+            }
+            // 离开:隐藏卡片(tray-icon 在 Windows 上用 15ms 定时器探测离开,
+            // 图标被隐藏/锁屏等场景也会可靠触发)。
+            TrayIconEvent::Leave { .. } => {
+                hide_usage_popup(tray.app_handle());
+            }
+            _ => {}
         })
         .build(app)?;
 
@@ -401,6 +426,186 @@ pub fn hide_tray(app: &AppHandle) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_visible(false);
     }
+}
+
+// ---- 托盘悬浮用量卡片 ----
+//
+// 鼠标悬浮托盘图标 → 弹一张「今日用量」小卡片(Magpie 风格):
+//   Linx Agent
+//   今天: 62M token (输入 61M · 输出 1.0M)
+//   ≈$7.71 · 767 个请求
+//
+// 实现要点:
+// - 独立无边框 WebviewWindow(原生 tooltip 塞不下富内容);鼠标穿透
+//   (set_ignore_cursor_events),不抢焦点(focusable(false)),永远置顶。
+// - Enter/Move 里只发「显示请求」事件,数据由页面自己 invoke
+//   `get_tray_usage`(前端给本地零点,时区零误差),渲染完回发
+//   `tray-usage-ready` 才定位显示——避免空白卡片闪一下。
+// - 页面加载完后窗口常驻内存只 show/hide,Enter 第二次起零创建开销。
+
+/// 请求显示悬浮卡片(页面加载完后调用有效;页面没就绪时页面启动逻辑会兜底)。
+fn show_usage_popup(app: &AppHandle) {
+    // 标记「想要显示」:Leave 时清除。页面加载完成的重发/回执都要过这道门——
+    // 否则 Enter(创建窗口,页面还没加载)→ 立刻 Leave → 页面加载完重发,
+    // 鼠标早离开卡片却弹出来挂住。
+    crate::TRAY_USAGE_WANTED.store(true, std::sync::atomic::Ordering::Release);
+    // 已在显示中:Move 高频触发,直接跳过(位置已对;悬浮期间图标 rect 不变,
+    // 任务栏自动隐藏的展开发生在鼠标进入图标之前)。
+    if let Some(win) = app.get_webview_window(TRAY_USAGE_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            return;
+        }
+    }
+    // 首次悬浮:窗口还没建,先建(不可见、不抢焦点、鼠标穿透、置顶)。
+    if app.get_webview_window(TRAY_USAGE_LABEL).is_none() {
+        let builder = tauri::webview::WebviewWindowBuilder::new(
+            app,
+            TRAY_USAGE_LABEL,
+            tauri::WebviewUrl::App("tray-usage.html".into()),
+        )
+        .decorations(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .closable(false)
+        .focusable(false)
+        .focused(false)
+        .visible(false)
+        .transparent(true)
+        .shadow(false)
+        .inner_size(TRAY_USAGE_W, TRAY_USAGE_H)
+        // 页面加载完成:重发当前代次。Enter 可能发生在页面加载前
+        // (emit 落空,页面还没注册 listen),此后鼠标静止就再无 Move 事件,
+        // 不重发的话卡片永远弹不出来。
+        .on_page_load(|win, payload| {
+            if payload.event() == tauri::webview::PageLoadEvent::Finished {
+                let gen = crate::TRAY_USAGE_GEN.load(std::sync::atomic::Ordering::Acquire);
+                if gen > 0 {
+                    let _ = win
+                        .app_handle()
+                        .emit_to(TRAY_USAGE_LABEL, "tray-usage-show", gen);
+                }
+            }
+        });
+        if let Err(e) = builder.build() {
+            eprintln!("[tray] 创建悬浮用量卡片失败: {e}");
+            return;
+        }
+        // 鼠标穿透:卡片不挡鼠标,悬浮链路不会因指针落在卡片上而中断
+        // (否则卡片恰好盖住托盘图标时 Move/Leave 时序会乱)。
+        if let Some(win) = app.get_webview_window(TRAY_USAGE_LABEL) {
+            let _ = win.set_ignore_cursor_events(true);
+        }
+    }
+    // 页面就绪后收到 show 事件会自己渲染数据并回发 ready;这里只投递「要显示」。
+    // 带上代次:每次 show 自增,页面回执 tray_usage_ready(gen) 与当前代次比对,
+    // 慢渲染的旧代次不覆盖新定位。
+    let gen = crate::TRAY_USAGE_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let _ = app.emit_to(TRAY_USAGE_LABEL, "tray-usage-show", gen);
+}
+
+/// 隐藏悬浮卡片(不销毁窗口,Enter 再来直接复用)。
+fn hide_usage_popup(app: &AppHandle) {
+    // 清「想要显示」:此时若有在途的渲染回执,position_and_show 会拒绝显示。
+    crate::TRAY_USAGE_WANTED.store(false, std::sync::atomic::Ordering::Release);
+    if let Some(win) = app.get_webview_window(TRAY_USAGE_LABEL) {
+        let _ = win.hide();
+    }
+}
+
+/// 悬浮卡片页面回发「渲染完成」:计算位置并显示。
+///
+/// 位置规则:卡片出现在托盘图标 rect 垂直居中一侧(任务栏在下方→卡片在上,
+/// 在上方→卡片在下;任务栏在左右→卡片在图标右侧),再夹到所在显示器的工作
+/// 区内。托盘 rect 与事件坐标都是物理像素,与 set_position(Physical) 同单位。
+pub fn position_and_show_usage_popup(app: &AppHandle) {
+    // Leave 已发生(Enter→Leave 竞态):不再显示。
+    if !crate::TRAY_USAGE_WANTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let Some(win) = app.get_webview_window(TRAY_USAGE_LABEL) else {
+        return;
+    };
+    // 图标 rect:tauri 的 Rect.position/size 是逻辑/物理双型枚举,先统一
+    // 解成物理像素(tray 的 rect 本来就是物理值,to_physical 不丢精度)。
+    let Some(rect) = app
+        .tray_by_id(TRAY_ID)
+        .and_then(|t| t.rect().ok())
+        .flatten()
+    else {
+        return;
+    };
+    // 先按 1.0 拿原始物理值;scale 后面从显示器再取(tray rect 不带 scale)。
+    let rect_pos = rect.position.to_physical::<f64>(1.0);
+    let rect_size = rect.size.to_physical::<f64>(1.0);
+    let icon_cx = rect_pos.x + rect_size.width / 2.0;
+    let icon_cy = rect_pos.y + rect_size.height / 2.0;
+    // 所在显示器的工作区(排除任务栏),多显示器/DPI 都按物理像素处理。
+    let monitor = app
+        .monitor_from_point(icon_cx, icon_cy)
+        .ok()
+        .flatten()
+        .or_else(|| app.primary_monitor().ok().flatten());
+    let wa = monitor.as_ref().map(|m| m.work_area());
+    // 窗口物理尺寸:按显示器缩放把逻辑尺寸换算成物理(拿不到 scale 用 1.0)。
+    let scale = monitor.as_ref().map(|m| m.scale_factor()).unwrap_or(1.0);
+    let w = TRAY_USAGE_W * scale;
+    let h = TRAY_USAGE_H * scale;
+
+    // 工作区各边(f64,物理像素)。
+    let (wa_l, wa_t, wa_r, wa_b) = match wa {
+        Some(w) => (
+            w.position.x as f64,
+            w.position.y as f64,
+            w.position.x as f64 + w.size.width as f64,
+            w.position.y as f64 + w.size.height as f64,
+        ),
+        None => (0.0, 0.0, 0.0, 0.0),
+    };
+
+    // 卡片放哪一侧:任务栏在屏幕底部→放图标上方;顶部→下方;左/右→图标右侧。
+    let (mut x, mut y) = if wa.is_some() {
+        let above_taskbar = icon_cy > (wa_t + wa_b) / 2.0;
+        let taskbar_at_bottom = (rect_pos.y + rect_size.height) >= wa_b - 2.0;
+        let taskbar_at_top = rect_pos.y <= wa_t + 2.0;
+        if taskbar_at_bottom && above_taskbar {
+            // 底部任务栏:卡片底部对齐图标顶部上方 GAP 处。
+            (icon_cx - w / 2.0, rect_pos.y - TRAY_USAGE_GAP * scale - h)
+        } else if taskbar_at_top {
+            (
+                icon_cx - w / 2.0,
+                rect_pos.y + rect_size.height + TRAY_USAGE_GAP * scale,
+            )
+        } else {
+            // 左右任务栏:放图标右侧,垂直居中。
+            (
+                rect_pos.x + rect_size.width + TRAY_USAGE_GAP * scale,
+                icon_cy - h / 2.0,
+            )
+        }
+    } else {
+        (icon_cx - w / 2.0, rect_pos.y - TRAY_USAGE_GAP * scale - h)
+    };
+
+    // 夹到工作区内(留 4px 边距)。
+    if wa.is_some() {
+        let margin = 4.0;
+        let left = wa_l + margin;
+        let right = wa_r - margin - w;
+        let top = wa_t + margin;
+        let bottom = wa_b - margin - h;
+        if right > left {
+            x = x.clamp(left, right);
+        }
+        if bottom > top {
+            y = y.clamp(top, bottom);
+        }
+    }
+
+    let _ = win.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let _ = win.show();
 }
 
 /// 显示并激活主窗口(从托盘恢复时用)。
@@ -461,5 +666,24 @@ mod tests {
     #[test]
     fn tray_id_is_stable() {
         assert_eq!(super::TRAY_ID, "main-tray");
+    }
+
+    /// 悬浮卡片窗口 label 与 capabilities/default.json 里的授权列表一致
+    /// (窗口不在授权列表里,页面 invoke/event 会静默失败)。
+    #[test]
+    fn tray_usage_label_matches_capability() {
+        assert_eq!(super::TRAY_USAGE_LABEL, "tray-usage");
+        let caps = include_str!("../capabilities/default.json");
+        assert!(
+            caps.contains(&format!("\"{}\"", super::TRAY_USAGE_LABEL)),
+            "capabilities/default.json 应包含 \"tray-usage\" 窗口"
+        );
+    }
+
+    /// 卡片尺寸为正、间距非负(位置计算的输入假设)。
+    #[test]
+    fn tray_usage_geometry_positive() {
+        assert!(super::TRAY_USAGE_W > 0.0 && super::TRAY_USAGE_H > 0.0);
+        assert!(super::TRAY_USAGE_GAP >= 0.0);
     }
 }

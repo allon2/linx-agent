@@ -535,7 +535,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats
+            get_usage_stats, get_tray_usage, tray_usage_ready
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -833,6 +833,34 @@ fn get_sensitive_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_jso
 fn get_usage_stats(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     Ok(state.gateway.usage.stats())
 }
+
+/// 托盘悬浮卡片的今日用量:`since` = 前端本地「今天 00:00」(unix 秒)。
+/// 前端给零点就不涉及后端时区换算(本机进程,前端时钟即本机时区)。
+#[tauri::command]
+fn get_tray_usage(
+    state: tauri::State<'_, AppState>,
+    since: u64,
+) -> Result<serde_json::Value, String> {
+    Ok(state.gateway.usage.stats_since(since))
+}
+
+/// 悬浮卡片页面渲染完成回执:此时才定位显示,避免空白卡片闪现。
+/// `gen` = show 代次(卡片页面在 show 事件里自增并带回来,过期代次忽略——
+/// 防止慢渲染的旧代次覆盖新一轮 show 的定位)。
+#[tauri::command]
+fn tray_usage_ready(app: tauri::AppHandle, gen: u64) {
+    if gen >= TRAY_USAGE_GEN.load(std::sync::atomic::Ordering::Acquire) {
+        crate::tray::position_and_show_usage_popup(&app);
+    }
+}
+
+/// 悬浮卡片显示代次:每次「要显示」自增,页面回执带同代次才生效。
+static TRAY_USAGE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 悬浮卡片「想要显示」标记:Enter 置位、Leave 清除。
+/// 页面加载完成的重发与渲染回执都过这道门,防 Enter→Leave 竞态下卡片错显挂住。
+static TRAY_USAGE_WANTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 删除指定索引的敏感信息记录。
 #[tauri::command]

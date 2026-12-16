@@ -197,6 +197,18 @@ impl UsageStore {
             "by_model": by_model.into_iter().map(|(n, a)| a.to_json(json!(n))).collect::<Vec<_>>(),
         })
     }
+
+    /// 汇总 `since`(unix 秒,含)之后的记录,供托盘悬浮卡片等轻量消费端取数。
+    ///
+    /// `since` 由前端给(本地「今天 00:00」)——本机进程,前端时钟即本机时区,
+    /// 不用后端再猜时区。返回与 [`UsageStore::stats`] 的 `total` 同构的 JSON。
+    pub fn stats_since(&self, since: u64) -> Value {
+        let mut total = Agg::default();
+        for r in self.snapshot().iter().filter(|r| r.time >= since) {
+            total.add(r);
+        }
+        total.to_json(json!("since"))
+    }
 }
 
 /// 聚合桶(按天/密钥/模型各一份)。
@@ -508,6 +520,23 @@ mod tests {
         assert!(models.contains(&"gpt-4o"));
         // 成本有价可查(priced == 请求数;gpt-4o 在内置表里)。
         assert_eq!(s["total"]["priced"], 3);
+    }
+
+    #[test]
+    fn stats_since_filters_by_time() {
+        let store = UsageStore::new(None, 10);
+        let mut old = rec("claude-sonnet-5-5", 200, 10_000, 1_000);
+        old.time = 1_000_000_000; // 远早于 since。
+        let mut new = rec("claude-sonnet-5-5", 200, 20_000, 2_000);
+        new.time = 2_000_000_000;
+        store.record(old);
+        store.record(new);
+        let s = store.stats_since(1_500_000_000);
+        assert_eq!(s["requests"], 1);
+        assert_eq!(s["input_tokens"], 20_000);
+        assert_eq!(s["output_tokens"], 2_000);
+        // since=0 = 全量。
+        assert_eq!(store.stats_since(0)["requests"], 2);
     }
 
     #[test]
