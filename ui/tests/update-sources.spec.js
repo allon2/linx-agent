@@ -201,9 +201,15 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls.filter((c) => c.cmd === 'apply_update')).toHaveLength(0);
-  // 有新版本:setMock 整表替换,两个 handler 都要带上。
+  // 有新版本:setMock 整表替换,两个 handler 都要带上。asset_url 非空 =
+  // 线上有包(2026-12-15 起为空走 apply_downloaded 本机包分支,见 probe-download 测试)。
   await setMock(page, {
-    check_update: async () => ({ available: true, version: '0.0.20991231000000', source: 'test' }),
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'test',
+      asset_url: 'https://example.com/linx-agent-0.0.20991231000000.exe',
+    }),
     apply_update: async (args) => {
       window.__UPD_CALLS__ = window.__UPD_CALLS__ || [];
       window.__UPD_CALLS__.push({ cmd: 'apply_update', ...args });

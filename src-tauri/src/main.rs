@@ -27,7 +27,7 @@ mod usage;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 /// 编译时间字符串(`yyyymmddhhmmss`,编译机本地时间,build.rs 注入)。
@@ -532,6 +532,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             set_antigravity_model,
             get_version, restart_app,
             check_update, apply_update, check_downloaded, apply_downloaded,
+            start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
             get_usage_stats
@@ -552,6 +553,50 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
 /// GUI 侧共享状态。
 struct AppState {
     gateway: Arc<server::GatewayState>,
+}
+
+/// 后台下载状态(GUI 轮询用;`start_update_download` 写,`update_download_status` 读)。
+#[derive(Clone)]
+struct UpdateDlState {
+    downloading: bool,
+    done: bool,
+    error: Option<String>,
+    version: Option<String>,
+}
+
+impl UpdateDlState {
+    fn idle() -> Self {
+        Self { downloading: false, done: false, error: None, version: None }
+    }
+    fn downloading(ver: &str) -> Self {
+        Self { downloading: true, done: false, error: None, version: Some(ver.to_string()) }
+    }
+    fn done(ver: String) -> Self {
+        Self { downloading: false, done: true, error: None, version: Some(ver) }
+    }
+    fn failed(e: String) -> Self {
+        Self { downloading: false, done: false, error: Some(e), version: None }
+    }
+}
+
+/// 全局后台下载状态(单槽:同一时刻至多一个更新包在下载,由
+/// updater::try_begin_download 保证互斥,这里只存展示用的结果)。
+static UPDATE_DL_STATE: Mutex<Option<UpdateDlState>> = Mutex::new(None);
+
+/// 写后台下载状态。
+fn set_dl_state(s: UpdateDlState) {
+    if let Ok(mut g) = UPDATE_DL_STATE.lock() {
+        *g = Some(s);
+    }
+}
+
+/// 读后台下载状态(无记录 = 空闲)。
+fn update_dl_state() -> UpdateDlState {
+    UPDATE_DL_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .unwrap_or_else(UpdateDlState::idle)
 }
 
 /// 读网关状态(供前端渲染)。
@@ -1132,11 +1177,17 @@ fn restart_app(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// 检查更新(「更新」页「检查更新」按钮 + 托盘菜单)。
+/// 检查更新(「更新」页「检查更新」按钮)。
 ///
-/// 返回 `{available, version, build_ts, source}`:
-/// 扫描本地目录(exe 目录 + 启动来源目录 + 配置的 local_dir)与配置的
-/// 下载 URL,取编译时间新的;没有更新 available=false。
+/// **轻量探测(2026-12-15 重构)**:只扫本地目录 + 查线上版本元数据
+/// (GitHub API / CNB 页面数据,几 KB 请求,秒回),**不下载资产**——
+/// 旧流程把几十 MB 包下载完才算"检查完",慢链路下按钮转圈几分钟还报超时
+/// (表现为"检测更新没通过")。发现新版本后前端调 [`start_update_download`]
+/// 后台下载,下载进度由 [`update_download_status`] 轮询。
+///
+/// 返回 `{available, version, source, asset_url}`:
+/// available=true 时 asset_url 非空 = 线上有新版待下载;asset_url 为空 =
+/// 本机已有更新包(可直接「重启以更新」)。
 ///
 /// `proxy`/`url`/`local_dir` 覆盖:GUI「更新」页表单改动未保存时,点
 /// 「检查更新」应按**页面当前值**跑(清空 = 直连),不能回落到配置里
@@ -1162,18 +1213,19 @@ async fn check_update(
     let token = resolve_update_override(token, None, update_token(&state));
     tauri::async_runtime::spawn_blocking(move || {
         let dirs = updater::scan_dirs(local_dir.as_deref());
-        match updater::check_for_update(
+        match updater::probe_for_update(
             src,
             url.as_deref(),
             &dirs,
             proxy.as_deref(),
             token.as_deref(),
         ) {
-            Ok(Some(c)) => Ok(serde_json::json!({
+            Ok(Some(hit)) => Ok(serde_json::json!({
                 "available": true,
-                "build_ts": c.build_ts,
-                "version": version_of_ts(c.build_ts),
-                "source": c.source,
+                "build_ts": hit.build_ts,
+                "version": version_of_ts(hit.build_ts),
+                "source": hit.source,
+                "asset_url": hit.asset_url,
             })),
             Ok(None) => Ok(serde_json::json!({"available": false})),
             Err(e) => Err(e),
@@ -1181,6 +1233,76 @@ async fn check_update(
     })
     .await
     .map_err(|e| format!("检查更新线程失败: {e}"))?
+}
+
+/// 后台下载更新包(「检查更新」发现新版本后由前端发起;托盘路径同款)。
+///
+/// 立即返回 `started: true/false`(false = 已有下载在进行);下载在独立线程
+/// 执行,进度/完成由 [`update_download_status`] 轮询 + 本地扫描感知
+/// (落盘成规范更新包后「已下载」行自动亮起)。失败原因留存在
+/// [`UPDATE_DL_STATE`],状态查询时带回给前端。
+#[tauri::command]
+async fn start_update_download(
+    state: tauri::State<'_, AppState>,
+    proxy: Option<String>,
+    url: Option<String>,
+    token: Option<String>,
+    source: Option<String>,
+) -> Result<serde_json::Value, String> {
+    // asset_url 由 check_update 探测给出;这里再按同参解析一次源地址拿资产
+    // URL(探测结果不落配置,重查一次元数据开销是几 KB)。
+    let src = resolve_update_source(source, update_source(&state));
+    let url = resolve_update_override(url, None, update_url(&state));
+    let proxy = resolve_update_override(proxy, None, update_proxy(&state));
+    let token = resolve_update_override(token, None, update_token(&state));
+    if !updater::try_begin_download() {
+        return Ok(serde_json::json!({"started": false, "reason": "downloading"}));
+    }
+    // 探测放在下载线程里做:下载线程先探测(几 KB)再下载,失败原因统一记录。
+    std::thread::spawn(move || {
+        let dirs = updater::scan_dirs(None);
+        let probe = updater::probe_for_update(
+            src,
+            url.as_deref(),
+            &dirs,
+            proxy.as_deref(),
+            token.as_deref(),
+        );
+        let hit = match probe {
+            Ok(Some(hit)) if !hit.asset_url.is_empty() => hit,
+            Ok(_) => {
+                updater::end_download();
+                set_dl_state(UpdateDlState::idle());
+                return;
+            }
+            Err(e) => {
+                updater::end_download();
+                set_dl_state(UpdateDlState::failed(e));
+                return;
+            }
+        };
+        let ver = version_of_ts(hit.build_ts);
+        set_dl_state(UpdateDlState::downloading(&ver));
+        let res = updater::download_update(&hit.asset_url, proxy.as_deref(), token.as_deref());
+        updater::end_download();
+        match res {
+            Ok(c) => set_dl_state(UpdateDlState::done(version_of_ts(c.build_ts))),
+            Err(e) => set_dl_state(UpdateDlState::failed(format!("{ver} 下载失败: {e}"))),
+        }
+    });
+    Ok(serde_json::json!({"started": true}))
+}
+
+/// 后台下载状态(GUI 轮询):`{downloading, done, error, version}`。
+#[tauri::command]
+fn update_download_status() -> serde_json::Value {
+    let st = update_dl_state();
+    serde_json::json!({
+        "downloading": st.downloading,
+        "done": st.done,
+        "error": st.error,
+        "version": st.version,
+    })
 }
 
 /// 应用更新并重启(托盘「重启更新版本」/ 更新页「更新并重启」按钮)。

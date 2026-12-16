@@ -318,22 +318,67 @@ function updateSourceOverrides() {
   };
 }
 
-// 检查更新:扫本机目录 + 配置的下载 URL,结果显示在更新页。
+// 检查更新:扫本机目录 + 按更新源轻量探测线上版本(不下载,秒回)。
+// 发现新版本(线上)→ 立即显示结论并转后台下载(轮询状态,完成后亮「已下载」行);
+// 本机已有包 → 直接提示可「重启以更新」;无新版 → 已是最新。
+let updateDlTimer = null;
+
 async function checkUpdate() {
   const out = document.getElementById("updateCheckResult");
   out.textContent = t("update_checking");
   try {
     const r = await invoke("check_update", updateSourceOverrides());
-    out.textContent = r.available
-      ? t("update_found").replace("{v}", r.version).replace("{src}", r.source)
-      : t("update_none");
-    // 检查(含下载)完成后刷新「已下载」行:URL 检查会把包下载落盘,
-    // 之后同一行直接可「重启以更新」。
-    await refreshDownloadedRow();
+    if (!r.available) {
+      out.textContent = t("update_none");
+      await refreshDownloadedRow();
+      return;
+    }
+    if (!r.asset_url) {
+      // 本机已有更新包:无需下载,提示直接「重启以更新」。
+      out.textContent = t("update_found_local").replace("{v}", r.version);
+      await refreshDownloadedRow();
+      return;
+    }
+    // 线上有新版:立即给出结论(不等下载),转后台下载 + 轮询状态。
+    out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
+    await startPollDownload(r.version);
   } catch (e) {
     out.textContent = t("update_check_failed") + ": " + String(e);
     await refreshDownloadedRow();
   }
+}
+
+// 后台下载更新包并轮询状态:发起 start_update_download,每 2 秒问一次
+// update_download_status;完成/失败后刷新「已下载」行并停止轮询。
+// 下载本身走停滞看门狗(30s 无数据才判死),慢链路不再像旧 120s 总超时那样误报。
+async function startPollDownload(ver) {
+  if (updateDlTimer) clearInterval(updateDlTimer); // 已有轮询在跑:复用(版本以新点击为准)
+  try {
+    await invoke("start_update_download", updateSourceOverrides());
+  } catch (e) {
+    document.getElementById("updateCheckResult").textContent =
+      t("update_check_failed") + ": " + String(e);
+    return;
+  }
+  const out = document.getElementById("updateCheckResult");
+  updateDlTimer = setInterval(async () => {
+    let st;
+    try {
+      st = await invoke("update_download_status");
+    } catch (_) {
+      return; // 单次查询失败忽略,下轮再问
+    }
+    if (st.downloading) return; // 继续等
+    clearInterval(updateDlTimer);
+    updateDlTimer = null;
+    if (st.done) {
+      out.textContent = t("update_downloaded_ready").replace("{v}", st.version || ver);
+      await refreshDownloadedRow();
+    } else if (st.error) {
+      out.textContent = t("update_check_failed") + ": " + st.error;
+      await refreshDownloadedRow();
+    }
+  }, 2000);
 }
 
 // 查本机已下载的新版本包,亮/灭「<版本> 已下载 — 重启以更新」行。
@@ -378,9 +423,10 @@ async function applyDownloaded() {
   }
 }
 
-// 更新并重启:先确认,再由后端替换运行中的 exe 并拉起新版本。
+// 更新并重启:先轻量探测拿版本号确认(不下载,秒回),确认后 apply_update
+// 一步到位(下载 + 校验 + 换文件 + 重启)。本机已有更新包时确认后直接装,
+// 不再联网。
 async function updateAndRestart() {
-  // 先检查拿版本号给用户确认;没更新直接提示。
   const out = document.getElementById("updateCheckResult");
   out.textContent = t("update_checking");
   let r;
@@ -396,6 +442,17 @@ async function updateAndRestart() {
   }
   out.textContent = t("update_found").replace("{v}", r.version).replace("{src}", r.source);
   if (!confirm(t("update_confirm").replace("{v}", r.version))) return;
+  // 本机已有更新包:直接用已下载的包换文件重启(不联网)。
+  if (!r.asset_url) {
+    out.textContent = t("update_applying");
+    try {
+      await invoke("apply_downloaded", { localDir: updateSourceOverrides().localDir });
+      setTimeout(() => setStatus(t("restart_failed"), true), 8000);
+    } catch (e) {
+      out.textContent = t("update_check_failed") + ": " + String(e);
+    }
+    return;
+  }
   out.textContent = t("update_applying");
   try {
     await invoke("apply_update", updateSourceOverrides());

@@ -40,8 +40,11 @@
 //! exe 改名 `linx-agent.exe.old.*`,再把新 exe 复制到原路径;下次启动清理 .old 残留。
 
 use std::env::current_exe;
+use std::io::Read as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 启动来源 exe 路径(--from 参数):自搬迁/更新重启时传递。
 /// 其所在目录是「本地新版本」的默认扫描位置(如 target\release);
@@ -535,7 +538,33 @@ fn download_dir(exe_dir: &Path) -> PathBuf {
     exe_dir.join("update")
 }
 
-/// 构造带可选代理的 blocking HTTP 客户端(更新检查/下载用)。
+/// 下载停滞看门狗秒数:单次 read 超过这个秒数没读到字节 = 连接卡死,判失败。
+/// **不是总时长上限**——慢链路(如 CNB ~100 KB/s)只要在出数据就下多久都行。
+/// 也作为 HTTP 客户端的 connect/响应超时(连接建立 + 首字节 30s 内必须完成)。
+const DOWNLOAD_STALL_SECS: u64 = 30;
+
+/// 后台下载是否正在进行(托盘「检查更新」/静默检查触发后置 true,完成/失败
+/// 置回 false)。托盘菜单据此在「检查更新」与「正在下载更新…」之间切换,
+/// 避免"检查进行中又点一次"造成重复下载;重启更新判断不受影响(下载完成
+/// 才会点亮「重启更新版本」)。
+static DOWNLOADING: AtomicBool = AtomicBool::new(false);
+
+/// 后台下载是否进行中。
+pub fn is_downloading() -> bool {
+    DOWNLOADING.load(Ordering::Relaxed)
+}
+
+/// 尝试占用后台下载槽(原子防重入):false = 已有下载在进行。
+pub fn try_begin_download() -> bool {
+    DOWNLOADING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+}
+
+/// 释放后台下载槽(下载完成/失败后调用)。
+pub fn end_download() {
+    DOWNLOADING.store(false, Ordering::SeqCst)
+}
+
+/// 构造带可选代理的 blocking HTTP 客户端(更新检查用,30s 超时)。
 ///
 /// 代理支持 `http://` / `https://` / `socks5://` / `socks5h://`(reqwest 的
 /// `socks` feature)。显式 `.no_proxy()` 关掉环境变量代理(与 server.rs 的
@@ -556,10 +585,17 @@ fn proxy_blocking_client(
     builder.build().map_err(|e| e.to_string())
 }
 
-/// 从 URL 下载新版本 exe,**落成规范的带版本号更新包**后返回候选。
+/// 从 URL 下载新版本 exe,**流式落盘**成规范的带版本号更新包后返回候选。
 ///
 /// 走配置的更新代理(`proxy`,None/空 = 直连);`token` 为更新源访问令牌
 /// (仅对 CNB 域名生效,见 [`attach_bearer`]);失败返回 Err。
+///
+/// **超时语义(2026-12-15 重构)**:不再用「120s 总超时」整包吞下——CNB 镜像
+/// 上传带宽 ~100 KB/s 级,18 MB 包 2 分钟下不完,「检查更新」被整体判死
+/// (表现为"检测更新没通过")。改为流式写盘 + **停滞看门狗**:单次 read 超
+/// [`DOWNLOAD_STALL_SECS`] 秒没读到任何字节才算失败;只要链路还在出数据,
+/// 慢链路下多久都行。手动检查/静默检查都已把下载挪到后台线程,不存在
+/// "下载卡住 UI"的回归面。
 ///
 /// 落盘位置:exe 目录下的 `update\` 子目录(见 [`download_dir`])——下载的包
 /// 不散在程序目录。临时文件与最终包同目录,保证改名是同盘原子操作。
@@ -587,23 +623,43 @@ pub fn download_update(
     let mut tmp_os = dir.join(versioned_package_name(cur_ts)).into_os_string();
     tmp_os.push(".download.tmp");
     let tmp = PathBuf::from(tmp_os);
-    let client = proxy_blocking_client(120, proxy)?;
+    let client = proxy_blocking_client(DOWNLOAD_STALL_SECS, proxy)?;
     let mut req = client.get(url);
     if let Some(v) = attach_bearer(url, token) {
         req = req.header("Authorization", v);
     }
-    let resp = req
+    let mut resp = req
         .send()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("下载失败: {e}"))?;
-    let bytes = resp.bytes().map_err(|e| format!("下载失败: {e}"))?;
-    if bytes.len() < 1024 {
+    // 流式写盘:每读到一段就 flush,停滞看门狗按单次 read 生效(client
+    // timeout 对 blocking Response 的 Read impl 是**每次 read** 的超时,
+    // 不是总时长——只要还在出数据就不会触发)。
+    let mut file = std::fs::File::create(&tmp).map_err(|e| format!("创建临时文件失败: {e}"))?;
+    let mut total = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = resp
+            .read(&mut buf)
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("下载中断(单次停滞超过 {DOWNLOAD_STALL_SECS}s 或连接错误): {e}")
+            })?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        file.write_all(&buf[..n])
+            .map_err(|e| format!("写临时文件失败: {e}"))?;
+    }
+    let _ = file.flush();
+    drop(file);
+    if total < 1024 {
+        let _ = std::fs::remove_file(&tmp);
         return Err(format!(
-            "下载内容太小({} 字节),不像有效的 exe",
-            bytes.len()
+            "下载内容太小({total} 字节),不像有效的 exe"
         ));
     }
-    std::fs::write(&tmp, &bytes).map_err(|e| format!("写临时文件失败: {e}"))?;
     let ts = read_build_stamp(&tmp).ok_or_else(|| {
         let _ = std::fs::remove_file(&tmp);
         "下载的文件里没有编译标记,不是本应用的新版本".to_string()
@@ -846,6 +902,12 @@ fn asset_matches_platform(name: &str) -> bool {
 /// `Ok(None)`(其余错误=网络/API 故障,照旧上抛给 UI 显示)。
 const NO_NEWER_SENTINEL: &str = "NO_NEWER_VERSION:";
 
+/// 「该地址不支持轻量版本探测」的哨兵前缀:普通直链没有独立的元数据接口,
+/// 探测即下载。`resolve_update_probe` 用它标记,`resolve_update_from_url`
+/// 据此退回直接下载(语义与拆分前完全一致);`check_for_update`/托盘路径
+/// 收到它按查询故障处理(直链场景用户走「更新并重启」一步到位)。
+pub const PROBE_UNSUPPORTED_SENTINEL: &str = "PROBE_UNSUPPORTED:";
+
 fn latest_asset(
     api_url: &str,
     proxy: Option<&str>,
@@ -987,23 +1049,55 @@ pub fn resolve_update_from_url(
     proxy: Option<&str>,
     token: Option<&str>,
 ) -> Result<Option<Candidate>, String> {
+    match resolve_update_probe(url, proxy, token) {
+        // GitHub/CNB 页面地址:探测已挑好资产,下载它。
+        Ok(Some((asset_url, asset_name, kind))) => {
+            let mut c = download_update(&asset_url, proxy, token)?;
+            c.source = format!("{kind}: {asset_name}");
+            Ok(Some(c))
+        }
+        // 已是最新。
+        Ok(None) => Ok(None),
+        // 探测不支持(普通直链)= 探测即下载,退回旧行为直接下载整个 URL。
+        Err(e) if e.starts_with(PROBE_UNSUPPORTED_SENTINEL) => {
+            download_update(url, proxy, token).map(Some)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 轻量探测线上最新版本(不下载):解析更新源地址,挑出当前平台的资产,
+/// 返回 (资产 URL, 资产名, 来源标签)。无新版返回 Ok(None)。
+///
+/// 与 [`resolve_update_from_url`] 的差别:只查元数据(GitHub API / CNB 页面
+/// 数据都是几 KB 的请求,秒回),不触发几十 MB 的资产下载——「检查更新」
+/// 先用它快速给出结论,发现新版本再由调用方决定何时下载。
+///
+/// 普通直链没有独立的元数据接口,探测 = 下载本身:返回带
+/// [`PROBE_UNSUPPORTED_SENTINEL`] 前缀的 Err,`resolve_update_from_url`
+/// 据此退回直接下载(调用方也可据此走「一步到位」路径)。
+pub fn resolve_update_probe(
+    url: &str,
+    proxy: Option<&str>,
+    token: Option<&str>,
+) -> Result<Option<(String, String, &'static str)>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
         let (asset_url, asset_name, _pick) = latest_asset(&api, proxy, token)?;
-        let mut c = download_update(&asset_url, proxy, token)?;
-        c.source = format!("GitHub Release: {asset_name}");
-        Ok(Some(c))
+        Ok(Some((asset_url, asset_name, "GitHub Release")))
     } else if is_cnb_releases_url(url) {
         // 令牌可选:公开仓库的页面数据与资产下载都匿名可用(实测 307→200
         // 拿全量 release JSON、`/-/releases/download/...` 直接 200/206)。
         // 配了令牌优先走 api.cnb.cool(私有仓库只有这条路),失败退回网页
         // 通道;没配令牌直接走网页通道,不再报「需要访问令牌」。
         let (asset_url, asset_name) = cnb_resolve_with_fallback(url, proxy, token)?;
-        let mut c = download_update(&asset_url, proxy, token)?;
-        c.source = format!("CNB Release: {asset_name}");
-        Ok(Some(c))
+        Ok(Some((asset_url, asset_name, "CNB Release")))
     } else {
-        download_update(url, proxy, token).map(Some)
+        // 普通直链:没有独立元数据,探测即下载——哨兵标记「不支持探测」,
+        // 由 resolve_update_from_url 退回直接下载,不算查询故障。
+        Err(format!(
+            "{PROBE_UNSUPPORTED_SENTINEL}该地址不支持版本探测,直接下载"
+        ))
     }
 }
 
@@ -1253,6 +1347,96 @@ pub fn check_for_update(
     } else {
         Err(errors.join("; "))
     }
+}
+
+/// 轻量检查更新(不下载)的结果:发现的新版本待办。
+#[derive(Debug, Clone)]
+pub struct ProbeHit {
+    /// 新版本编译时间戳(本地候选 = 包内标记;线上候选 = 资产名里的时间戳)。
+    pub build_ts: u64,
+    /// 来源描述("GitHub Release: <资产名>" / 本地目录)。
+    pub source: String,
+    /// 待下载的资产 URL;**空串 = 本地已有包,无需下载**(菜单直接亮
+    /// 「重启更新版本」)。
+    pub asset_url: String,
+}
+
+/// 轻量检查更新(不下载):先扫本地目录,再按更新源模式**只查版本元数据**,
+/// 返回待办([`ProbeHit`])。
+///
+/// 与 [`check_for_update`] 的差别:线上路径走 [`resolve_update_probe`](几 KB
+/// 元数据请求,秒回),不做几十 MB 的资产下载——托盘「检查更新」/静默检查用
+/// 它快速给出结论,发现新版本后立即弹提示,下载转后台进行
+/// ([`download_update`] 的停滞看门狗保证慢链路也能下完)。
+pub fn probe_for_update(
+    source: UpdateSource,
+    url: Option<&str>,
+    dirs: &[PathBuf],
+    proxy: Option<&str>,
+    token: Option<&str>,
+) -> Result<Option<ProbeHit>, String> {
+    let _ = (proxy, token); // 探测本身已用;下载由调用方用原参数发起
+    // 本地已下载的包优先(与 check_for_update 同语义)。
+    if let Some(c) = find_local_update(dirs) {
+        return Ok(Some(ProbeHit {
+            build_ts: c.build_ts,
+            source: c.source,
+            asset_url: String::new(),
+        }));
+    }
+    let (u, allow_fallback) = resolve_source(source, url);
+    let mut errors: Vec<String> = Vec::new();
+    match resolve_update_probe(&u, proxy, token) {
+        Ok(Some((asset_url, asset_name, kind))) => {
+            return Ok(Some(ProbeHit {
+                build_ts: probe_ts_from_name(&asset_name)?,
+                source: format!("{kind}: {asset_name}"),
+                asset_url,
+            }));
+        }
+        Ok(None) => return Ok(None),
+        // 「线上版本不比当前新」= 已是最新(正常结论),不是查询故障。
+        Err(e) if e.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
+        Err(e) => {
+            // 自动容灾:GitHub 源失败 → 转 CNB 镜像重试(语义同 check_for_update)。
+            if allow_fallback {
+                errors.push(format!("GitHub: {e}"));
+                match resolve_update_probe(default_cnb_update_url(), proxy, token) {
+                    Ok(Some((asset_url, asset_name, kind))) => {
+                        return Ok(Some(ProbeHit {
+                            build_ts: probe_ts_from_name(&asset_name)?,
+                            source: format!("{kind}: {asset_name}"),
+                            asset_url,
+                        }));
+                    }
+                    Ok(None) => return Ok(None),
+                    Err(e2) if e2.starts_with(NO_NEWER_SENTINEL) => return Ok(None),
+                    Err(e2) => errors.push(format!("CNB 镜像: {e2}")),
+                }
+            } else {
+                errors.push(e);
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(None)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+/// 从资产名解析版本时间戳(探测结果给 UI 显示版本号用)。
+/// 资产名 = `<bin>-<mm>.<数字>[平台后缀]<扩展名>`,数字段即编译时间。
+fn probe_ts_from_name(asset_name: &str) -> Result<u64, String> {
+    let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
+    let lower = asset_name.to_lowercase();
+    let digits: String = lower[prefix.len()..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits
+        .parse::<u64>()
+        .map_err(|_| format!("资产名里没有版本时间戳: {asset_name}"))
 }
 
 /// 应用更新:用候选替换正在运行的版本,然后重启。

@@ -36,14 +36,54 @@ fn set_update_item_text(has_update: bool) {
     }
 }
 
-/// 托盘后台更新检查:有新版本 → 菜单项改名「重启更新版本」并弹提示;
-/// 没有 → 菜单项保持「重启」。只提示,不自动重启。
+/// 托盘菜单改为「正在下载更新…」(探测到新版本、包还没下完的过渡态)。
+/// 下载完成后由 start_background_download / 30 秒本地扫描转亮「重启更新版本」。
+fn set_menu_downloading() {
+    if let Some(item) = UPDATE_ITEM.get() {
+        let _ = item.set_text("正在下载更新…");
+    }
+}
+
+/// 托盘后台更新检查(2026-12-15 重构):**先轻量探测版本(秒回),有新版立即
+/// 弹提示,更新包转后台下载**——下载完成菜单才亮「重启更新版本」。
+/// 不再像旧流程那样把几十 MB 包下载完才弹框(慢链路下"检查更新"要等几分钟,
+/// 超时还报"检查失败")。
+///
+/// 流程:probe_for_update(几 KB 元数据,秒回)
+/// → 无新版:菜单保持「重启」,弹「已是最新」
+/// → 本地已有包:直接亮「重启更新版本」,弹「已就绪」
+/// → 线上有新版:弹「发现新版本,正在后台下载…」,菜单改「正在下载更新…」,
+///   后台 download_update(停滞看门狗 30s,慢链路也能下完),完成后亮
+///   「重启更新版本」。
 fn check_update_in_background(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let (has_update, msg) = match crate::tray_update::read_update_settings(&app) {
-            Some((source, url, local_dir, proxy, token, _interval)) => {
-                let dirs = crate::updater::scan_dirs(local_dir.as_deref());
+        let Some((source, url, local_dir, proxy, token, _interval)) =
+            crate::tray_update::read_update_settings(&app)
+        else {
+            crate::tray_update::message_box("检查更新", "网关未就绪,请稍后再试。");
+            return;
+        };
+        // 下载已在进行:不重复发起,提示当前状态即可。
+        if crate::updater::is_downloading() {
+            crate::tray_update::message_box(
+                "检查更新",
+                "新版本正在后台下载,完成后菜单会变为「重启更新版本」。",
+            );
+            return;
+        }
+        let dirs = crate::updater::scan_dirs(local_dir.as_deref());
+        let hit = match crate::updater::probe_for_update(
+            source,
+            url.as_deref(),
+            &dirs,
+            proxy.as_deref(),
+            token.as_deref(),
+        ) {
+            Ok(hit) => hit,
+            // 探测不支持(普通直链):退回旧的一步到位语义(查版本+下载),
+            // 下载走停滞看门狗,慢链路不再误报。
+            Err(e) if e.contains(crate::updater::PROBE_UNSUPPORTED_SENTINEL) => {
                 match crate::updater::check_for_update(
                     source,
                     url.as_deref(),
@@ -51,27 +91,105 @@ fn check_update_in_background(app: &AppHandle) {
                     proxy.as_deref(),
                     token.as_deref(),
                 ) {
-                    Ok(Some(c)) => (
-                        true,
-                        format!(
-                            "发现新版本 {}\n来源: {}\n\n点托盘菜单「重启更新版本」安装。",
-                            crate::version_of_ts(c.build_ts),
-                            c.source
-                        ),
-                    ),
-                    Ok(None) => (false, "已是最新版本。".to_string()),
-                    Err(e) => (false, format!("检查更新失败:\n{e}")),
+                    Ok(Some(c)) => {
+                        set_update_item_text(true);
+                        crate::tray_update::message_box(
+                            "检查更新",
+                            &format!(
+                                "发现新版本 {}\n来源: {}\n\n点托盘菜单「重启更新版本」安装。",
+                                crate::version_of_ts(c.build_ts),
+                                c.source
+                            ),
+                        );
+                    }
+                    Ok(None) => {
+                        crate::tray_update::message_box("检查更新", "已是最新版本。");
+                    }
+                    Err(e2) => {
+                        crate::tray_update::message_box("检查更新", &format!("检查更新失败:\n{e2}"))
+                    }
                 }
+                return;
             }
-            None => (false, "网关未就绪,请稍后再试。".to_string()),
+            Err(e) => {
+                set_update_item_text(false);
+                crate::tray_update::message_box("检查更新", &format!("检查更新失败:\n{e}"));
+                return;
+            }
         };
-        set_update_item_text(has_update);
-        crate::tray_update::message_box("检查更新", &msg);
+        let Some(hit) = hit else {
+            set_update_item_text(false);
+            crate::tray_update::message_box("检查更新", "已是最新版本。");
+            return;
+        };
+        if hit.asset_url.is_empty() {
+            // 本地已有下载好的包:无需下载,直接点亮安装入口。
+            set_update_item_text(true);
+            crate::tray_update::message_box(
+                "检查更新",
+                &format!(
+                    "新版本 {} 已就绪(本机已有更新包)。\n\n点托盘菜单「重启更新版本」安装。",
+                    crate::version_of_ts(hit.build_ts)
+                ),
+            );
+            return;
+        }
+        // 线上有新版:立即弹提示,下载转后台。
+        let ver = crate::version_of_ts(hit.build_ts);
+        let src = hit.source.clone();
+        let asset_url = hit.asset_url;
+        set_update_item_text(false);
+        crate::tray_update::message_box(
+            "检查更新",
+            &format!(
+                "发现新版本 {ver}\n来源: {src}\n\n正在后台下载,完成后菜单会变为「重启更新版本」。",
+            ),
+        );
+        start_background_download(app, asset_url, proxy, token, ver);
+    });
+}
+
+/// 后台下载更新包(托盘路径):DOWNLOADING 原子标记防重入;完成/失败都复位,
+/// 失败弹窗提示(检查流程已经弹过"正在下载",这里只报坏消息)。
+/// 成功后菜单亮「重启更新版本」,30 秒本地扫描监视器也会看到新包。
+/// (`app` 暂未用——下载在独立线程,弹窗走 tray_update::message_box 不需要
+/// AppHandle;保留参数以免后续要按窗口状态提示时改签名。)
+fn start_background_download(
+    _app: AppHandle,
+    asset_url: String,
+    proxy: Option<String>,
+    token: Option<String>,
+    ver: String,
+) {
+    if !crate::updater::try_begin_download() {
+        return; // 已在下载
+    }
+    std::thread::spawn(move || {
+        let res = crate::updater::download_update(
+            &asset_url,
+            proxy.as_deref(),
+            token.as_deref(),
+        );
+        crate::updater::end_download();
+        match res {
+            Ok(_c) => {
+                set_update_item_text(true);
+            }
+            Err(e) => {
+                set_update_item_text(false);
+                crate::tray_update::message_box(
+                    "下载更新失败",
+                    &format!("新版本 {ver} 下载失败:\n{e}\n\n可稍后重试「检查更新」。"),
+                );
+            }
+        }
     });
 }
 
 /// 启动时静默检查一次更新,之后按配置的检查周期(默认 24 小时)定时复查。
-/// 不弹窗:有新版本只改菜单文案为「重启更新版本」。
+/// 不弹窗:发现新版本只改菜单文案。**同样只探测不下载**(2026-12-15 重构):
+/// 探测秒回、流量几 KB;发现新版本后台预下载,下载完成菜单亮「重启更新版本」,
+/// 用户点菜单时包已就绪、重启即装。
 /// 放后台线程,不阻塞启动;检查周期为 0(关闭自动检查)时只查启动这一次。
 fn silent_update_check(app: &AppHandle) {
     let app = app.clone();
@@ -84,14 +202,25 @@ fn silent_update_check(app: &AppHandle) {
                 return;
             };
             let dirs = crate::updater::scan_dirs(local_dir.as_deref());
-            if let Ok(Some(_)) = crate::updater::check_for_update(
+            match crate::updater::probe_for_update(
                 source,
                 url.as_deref(),
                 &dirs,
                 proxy.as_deref(),
                 token.as_deref(),
             ) {
-                set_update_item_text(true);
+                // 本地已有包:直接亮菜单。
+                Ok(Some(hit)) if hit.asset_url.is_empty() => set_update_item_text(true),
+                // 线上有新版:亮「正在下载更新…」并后台预下载;下载成功期间
+                // 30 秒本地扫描监视器会把菜单转亮「重启更新版本」。
+                Ok(Some(hit)) => {
+                    set_update_item_text(false);
+                    set_menu_downloading();
+                    let ver = crate::version_of_ts(hit.build_ts);
+                    start_background_download(app.clone(), hit.asset_url, proxy, token, ver);
+                }
+                Ok(None) => {}
+                Err(_) => {} // 静默检查:网络失败不打扰用户,下个周期再试
             }
             // 0 = 关闭自动检查:睡到天荒地老(等价只查启动这一次)。
             if interval == 0 {
@@ -187,8 +316,14 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             }
             MENU_UPDATE_RESTART => {
                 // 菜单文案为「重启更新版本」时(说明已发现新版本)执行更新重启;
-                // 为「重启」时只重启应用。
-                if is_update_available(app) {
+                // 为「正在下载更新…」时不动作(包还没下完,download_and_restart
+                // 里没有可用候选,弹错框反而困惑);为「重启」时只重启应用。
+                if is_menu_downloading() {
+                    crate::tray_update::message_box(
+                        "更新",
+                        "新版本正在后台下载,完成后菜单会变为「重启更新版本」。",
+                    );
+                } else if is_update_available(app) {
                     crate::tray_update::download_and_restart(app);
                 } else {
                     restart_app(app);
@@ -227,6 +362,15 @@ fn is_update_available(_app: &AppHandle) -> bool {
         .get()
         .and_then(|item| item.text().ok())
         .map(|t| t.contains("更新版本"))
+        .unwrap_or(false)
+}
+
+/// 菜单是否处于「正在下载更新…」过渡态(探测到新版本、包还没下完)。
+fn is_menu_downloading() -> bool {
+    UPDATE_ITEM
+        .get()
+        .and_then(|item| item.text().ok())
+        .map(|t| t.contains("正在下载"))
         .unwrap_or(false)
 }
 
