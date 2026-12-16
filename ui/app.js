@@ -1520,9 +1520,8 @@ function openModelPicker(u, models, onApplied, testedMeta) {
   const table = el("table", "model-table model-picker-table");
   const thead = el("thead");
   const htr = el("tr");
-  ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_in_price", "label_model_out_price", "label_model_image", "label_model_multimodal", "label_model_compact", "label_model_selected"].forEach((k) =>
-    htr.append(el("th", null, t(k)))
-  );
+  const PICKER_COLS = ["label_model_name", "label_model_alias", "label_model_ctx", "label_model_valid", "label_model_free", "label_model_in_price", "label_model_out_price", "label_model_image", "label_model_multimodal", "label_model_compact", "label_model_selected"];
+  PICKER_COLS.forEach((k) => htr.append(el("th", null, t(k))));
   thead.append(htr);
   table.append(thead);
   const tbody = el("tbody");
@@ -1649,6 +1648,88 @@ function openModelPicker(u, models, onApplied, testedMeta) {
     });
   };
   filter.addEventListener("input", applyFilter);
+
+  // ---- 表头点击排序 ----
+  // 11 列全部可排序:点表头按该列升序,再点降序,再点回升序。比较值从**行内
+  // 实时值**取(输入框/勾选框),排序只是 tbody.append 重排行节点——勾选状态
+  // (chosen)、行的过滤显示状态都不动。空值永远垫底(升序/降序都一样),
+  // 别名列空 = 回落模型名(与公开名规则一致)。
+  // sortKey: 各列取值器;排序状态存列索引 + 方向。
+  let sortCol = -1; // -1 = 未排序(保持拉取顺序)
+  let sortDir = 1; // 1 = 升序,-1 = 降序
+  // 拉取顺序存行记录上(取消排序时按它恢复;rows 已被排序打乱,DOM 顺序
+  // 停在最后一次排序的结果,必须显式还原)。
+  rows.forEach((rec, i) => (rec.origIdx = i));
+  const sortKeyOf = (rec, col) => {
+    switch (col) {
+      case 0: return rec.m.toLowerCase(); // 模型名
+      case 1: return (rec.aliasInput.value.trim() || rec.m).toLowerCase(); // 别名(空=模型名)
+      case 2: { // 上下文长度:数值列,空值垫底
+        const n = Number(rec.ctxInput.value);
+        return Number.isFinite(n) && n > 0 ? n : null;
+      }
+      case 5: { // 输入单价:数值列
+        const n = Number(rec.inPrice.value);
+        return rec.inPrice.value.trim() !== "" && Number.isFinite(n) ? n : null;
+      }
+      case 6: { // 输出单价:数值列
+        const n = Number(rec.outPrice.value);
+        return rec.outPrice.value.trim() !== "" && Number.isFinite(n) ? n : null;
+      }
+      default: { // 勾选列(3有效 4免费 7图片 8多模态 9压缩 10选中):勾上 = 1
+        const cb = [rec.validCb, rec.freeCb, null, null, rec.imgCb, rec.mmCb, rec.compactCb, rec.selCb][col - 3];
+        return cb && cb.checked ? 1 : 0;
+      }
+    }
+  };
+  const applySort = () => {
+    if (sortCol < 0) {
+      // 取消排序:按拉取顺序重排回去。
+      rows.sort((a, b) => a.origIdx - b.origIdx);
+      rows.forEach((rec) => tbody.append(rec.tr));
+      return;
+    }
+    const col = sortCol;
+    const dir = sortDir;
+    rows.sort((a, b) => {
+      const va = sortKeyOf(a, col);
+      const vb = sortKeyOf(b, col);
+      // 空值(null)永远垫底,不随方向翻转。
+      const aNull = va === null;
+      const bNull = vb === null;
+      if (aNull && bNull) return 0;
+      if (aNull || bNull) return aNull ? 1 : -1;
+      if (va < vb) return -1 * dir;
+      if (va > vb) return 1 * dir;
+      return 0;
+    });
+    rows.forEach((rec) => tbody.append(rec.tr));
+  };
+  PICKER_COLS.forEach((_, col) => {
+    const th = htr.children[col];
+    th.classList.add("sortable");
+    th.title = t("models_sort_hint");
+    th.addEventListener("click", () => {
+      if (sortCol === col) {
+        if (sortDir === 1) {
+          sortDir = -1; // 升 → 降
+        } else {
+          sortCol = -1; // 降 → 取消排序(回到拉取顺序)
+          sortDir = 1;
+          htr.children[col].classList.remove("sort-asc", "sort-desc");
+          applySort();
+          return;
+        }
+      } else {
+        sortCol = col;
+        sortDir = 1;
+      }
+      // 指示箭头只留当前列。
+      [...htr.children].forEach((x) => x.classList.remove("sort-asc", "sort-desc"));
+      htr.children[col].classList.add(sortDir === 1 ? "sort-asc" : "sort-desc");
+      applySort();
+    });
+  });
 
   // 后台有效性测试完成:就地重着色全部行并同步「有效」勾选(弹窗已渲染,
   // 不重建)。返回给调用方(fetchAndPickModels)在测试收尾时调用;弹窗已

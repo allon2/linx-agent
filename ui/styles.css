@@ -1097,6 +1097,25 @@ tr.model-invalid td .cell-input {
   padding: 3px 5px;
 }
 
+/* 表头点击排序:可排序列手型光标 + 悬停提色;排序列带 ▲/▼ 指示。 */
+.model-picker-table th.sortable {
+  cursor: pointer;
+  user-select: none;
+}
+.model-picker-table th.sortable:hover {
+  color: var(--text);
+}
+.model-picker-table th.sort-asc::after {
+  content: " ▲";
+  font-size: 9px;
+  color: var(--accent);
+}
+.model-picker-table th.sort-desc::after {
+  content: " ▼";
+  font-size: 9px;
+  color: var(--accent);
+}
+
 /* 模型名称占剩余宽度，上下文长度标注靠右。 */
 .model-name {
   flex: 1;

@@ -169,3 +169,95 @@ test('测试未完成先应用:未测模型默认有效,结果落地后纠正 me
   expect(meta['m-late-dead'].valid).toBe(false);
   expect(meta['m-late-ok'].valid).toBe(true);
 });
+
+// ---- 表头点击排序 ----
+// 弹窗表格 11 列表头全部可点排序:升序 → 降序 → 取消(回拉取顺序)。
+// 排序按行内实时值,DOM 重排不动勾选状态;空值(上下文/单价)垫底。
+// 顺序断言辅助:当前可见行的模型名序列。
+const orderOf = (page) =>
+  page.evaluate(() =>
+    [...document.querySelectorAll('.model-picker-modal .model-table tbody tr')]
+      .filter((tr) => tr.style.display !== 'none')
+      .map((tr) => tr.querySelector('.model-name-cell')?.textContent)
+  );
+
+test('表头排序:模型名/上下文/勾选列,升-降-取消三轮', async ({ page }) => {
+  await setup(page, {
+    fetch_models: async () => [
+      // 故意乱序 + 上下文长度差异 + 一个空上下文(垫底)。
+      { id: 'zeta', context_window: 1000 },
+      { id: 'alpha', context_window: 3000 },
+      { id: 'mid', context_window: 2000 },
+      { id: 'nolen' }, // 无上下文长度
+    ],
+    test_models: async () => [],
+  });
+  await page.locator('.models-actions button').first().click();
+  const picker = page.locator('.modal.model-picker-modal');
+  await expect(picker).toBeVisible();
+  await expect(page.locator('.model-picker-modal tbody tr.picker-row')).toHaveCount(4);
+  // 拉取顺序。
+  expect(await orderOf(page)).toEqual(['zeta', 'alpha', 'mid', 'nolen']);
+
+  // 模型名列:升序。
+  await page.locator('.model-picker-modal thead th').nth(0).click();
+  expect(await orderOf(page)).toEqual(['alpha', 'mid', 'nolen', 'zeta']);
+  await expect(page.locator('.model-picker-modal thead th').nth(0)).toHaveClass(/sort-asc/);
+  // 再点:降序。
+  await page.locator('.model-picker-modal thead th').nth(0).click();
+  expect(await orderOf(page)).toEqual(['zeta', 'nolen', 'mid', 'alpha']);
+  await expect(page.locator('.model-picker-modal thead th').nth(0)).toHaveClass(/sort-desc/);
+  // 第三点:取消排序,回到拉取顺序。
+  await page.locator('.model-picker-modal thead th').nth(0).click();
+  expect(await orderOf(page)).toEqual(['zeta', 'alpha', 'mid', 'nolen']);
+  await expect(page.locator('.model-picker-modal thead th').nth(0)).not.toHaveClass(/sort-asc|sort-desc/);
+
+  // 上下文长度列(数值):升序把空值(nolen)垫底;降序仍垫底。
+  await page.locator('.model-picker-modal thead th').nth(2).click();
+  expect(await orderOf(page)).toEqual(['zeta', 'mid', 'alpha', 'nolen']);
+  await page.locator('.model-picker-modal thead th').nth(2).click();
+  expect(await orderOf(page)).toEqual(['alpha', 'mid', 'zeta', 'nolen']);
+
+  // 勾选列(有效):上一列停在下文降序(alpha, mid, zeta, nolen)。勾 mid 后
+  // 升序 = 没勾在前(稳定保序:alpha, zeta, nolen),勾上的 mid 沉底;降序反转。
+  const midRow = await rowByName(page, 'mid');
+  await midRow.evaluate((tr) => { tr.querySelectorAll('td.cell-center input[type=checkbox]')[0].checked = true; });
+  await page.locator('.model-picker-modal thead th').nth(3).click();
+  expect(await orderOf(page)).toEqual(['alpha', 'zeta', 'nolen', 'mid']);
+  await page.locator('.model-picker-modal thead th').nth(3).click();
+  expect(await orderOf(page)).toEqual(['mid', 'alpha', 'zeta', 'nolen']);
+});
+
+// 排序 + 过滤叠加:过滤后排序只动可见行,勾选状态不丢。
+test('排序与过滤叠加:勾选状态不丢,全选只中可见行', async ({ page }) => {
+  await setup(page, {
+    fetch_models: async () => ['b-one', 'a-two', 'c-three'],
+    test_models: async () => [],
+  });
+  await page.locator('.models-actions button').first().click();
+  const picker = page.locator('.modal.model-picker-modal');
+  await expect(picker).toBeVisible();
+  // 排序:模型名升序 → a-two, b-one, c-three。
+  await page.locator('.model-picker-modal thead th').nth(0).click();
+  expect(await orderOf(page)).toEqual(['a-two', 'b-one', 'c-three']);
+  // 勾选 a-two(排序后位置第一)。
+  const aRow = await rowByName(page, 'a-two');
+  await aRow.evaluate((tr) => { tr.querySelector('td:last-child input[type=checkbox]').checked = true; });
+  // 过滤 "two":只剩 a-two;全选只中它。
+  await page.locator('.model-picker-modal .model-picker-filter-row input').fill('two');
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '全选' }).click();
+  // 清过滤并点「选中」列排序:勾选状态不丢——升序没勾在前(a-two 沉底),
+  // 降序反转后 a-two 到顶。
+  await page.locator('.model-picker-modal .model-picker-filter-row input').fill('');
+  await page.locator('.model-picker-modal thead th').nth(10).click();
+  expect(await orderOf(page)).toEqual(['b-one', 'c-three', 'a-two']);
+  await page.locator('.model-picker-modal thead th').nth(10).click();
+  expect(await orderOf(page)).toEqual(['a-two', 'b-one', 'c-three']);
+  // 应用后只有 a-two 是新勾选(其余原本就不存在未勾)。
+  await page.locator('.model-picker-modal .modal-foot button', { hasText: '应用' }).click();
+  await expect(picker).toBeHidden();
+  await page.locator('.modal.upstream-modal .modal-foot button', { hasText: '保存' }).click();
+  await page.waitForFunction(() => window.__SAVED_UPSTREAM__ !== undefined, null, { timeout: 5000 });
+  const saved = await page.evaluate(() => window.__SAVED_UPSTREAM__.upstream);
+  expect(saved.models).toEqual(['a-two']);
+});
