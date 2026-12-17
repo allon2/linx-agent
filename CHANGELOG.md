@@ -8,6 +8,18 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 
 ---
 
+## [Unreleased] - 2026-12-17
+
+### EN
+
+#### Changed
+- **The download-progress block moved into the "downloaded" card** (Update page): it used to be a standalone block between the version card's buttons and the update-sources card, so the eye had to jump between two cards to follow a download. It now renders inside the downloaded-status card, right below the state row (`<version> downloaded — Restart and Update` / placeholder + Check) — download and downloaded are two stages of the same thing and now live on the same card. The card switched from a single flex row to a column: `.udc-row` holds the state row, `#downloadProgress` (text line + thin bar) shows only while a download is running, exactly as before. The button was also reworded from "Restart to Update" to **"Restart and Update"**.
+
+### 中文
+
+#### 变更
+- **下载进度块挪进「已下载」卡片**(更新页):此前是版本卡按钮行与「更新包来源」卡之间的独立块,盯一次下载要在两张卡之间来回看。现在渲染进已下载状态卡,位于状态行(`<版本> 已下载 — 重启并更新` / 占位 + 检查)**下一行**——下载与已下载是同一件事的两个阶段,同卡展示。卡片从单行 flex 改两行列布局:`.udc-row` 承载状态行,`#downloadProgress`(文字行 + 细进度条)仅下载进行中亮,行为不变。按钮文案由「重启以更新」改为**「重启并更新」**。
+
 ## [Unreleased] - 2026-12-16
 
 ### EN

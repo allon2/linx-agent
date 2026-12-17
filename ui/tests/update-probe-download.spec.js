@@ -134,6 +134,33 @@ test('下载中:进度行显示版本/百分比/字节/速度,完成后隐藏', 
   await expect(page.locator('#downloadProgress')).toHaveClass(/hidden/);
 });
 
+// 进度行位置:在「已下载」卡片内部、状态行(重启并更新)的下一行(2026-12-17 挪位)。
+test('下载进度行在已下载卡片内,位于状态行下一行', async ({ page }) => {
+  await setupUpdate(page, {
+    check_update: async () => ({
+      available: true,
+      version: '0.0.20991231000000',
+      source: 'CNB Release: x',
+      asset_url: 'https://cnb.cool/asset-url-example',
+    }),
+    start_update_download: async () => ({ started: true }),
+    update_download_status: async () => ({ downloading: true, received: 9437184, total: 18874368, version: '0.0.20991231000000' }),
+  });
+  await page.locator('#checkUpdateBtn').click();
+  await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000');
+  // 结构断言:进度块是已下载卡的直接子节点,且排在状态行(.udc-row)之后。
+  const inside = await page.evaluate(() => {
+    const card = document.getElementById('downloadedRow');
+    const prog = document.getElementById('downloadProgress');
+    if (!card || !prog || prog.parentElement !== card) return false;
+    const kids = [...card.children];
+    return kids.indexOf(prog) > kids.indexOf(card.querySelector('.udc-row'));
+  });
+  expect(inside).toBe(true);
+  // 状态行的动作按钮文案 = 「重启并更新」。
+  await expect(page.locator('#downloadedRow .udc-row #applyDownloadedBtn')).toHaveText('重启并更新');
+});
+
 // 总大小未知(total=0,服务器没给 Content-Length):不显示百分比,
 // 只显示已下载字节,进度条走条纹流动示意。
 test('下载中:总大小未知时只显示已下载字节,无百分比', async ({ page }) => {

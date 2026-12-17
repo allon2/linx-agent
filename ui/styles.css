@@ -1839,14 +1839,21 @@ svg.flow-links {
   flex-shrink: 0;
 }
 
-/* 已下载状态卡(downloadRow):Magpie 式独立卡片,常驻显示——不在版本卡里
-   嵌行内块,整卡就是一行状态条:左 = 状态文案(hint 不限宽),右 = 动作按钮
-   (「重启以更新」/「检查」)。覆写 .hint 的 min-width,文案不对齐标签列。 */
+/* 已下载状态卡(downloadRow):Magpie 式独立卡片,常驻显示——两行结构:
+   第一行 = 状态条(.udc-row,左 = 状态文案,右 = 动作按钮「重启并更新」/「检查」);
+   第二行 = 下载进度(#downloadProgress,后台下载时才亮)。覆写 .hint 的
+   min-width,文案不对齐标签列。 */
 #downloadedRow {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+}
+
+#downloadedRow .udc-row {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 10px 12px;
 }
 
 #downloadedRow .hint {
@@ -1881,9 +1888,9 @@ svg.flow-links {
   font-weight: 600;
 }
 
-/* 后台下载进度(更新页):文字行 + 细进度条,夹在按钮行与「更新包来源」卡片间。 */
+/* 后台下载进度(已下载卡第二行):文字行 + 细进度条。进度行在卡内:
+   与状态行同卡展示(下载与已下载是同一件事的两个阶段)。 */
 .update-download-progress {
-  margin-top: 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
