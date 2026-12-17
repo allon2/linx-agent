@@ -34,8 +34,12 @@ use std::time::{Duration, SystemTime};
 /// 服务器共享状态。
 pub struct GatewayState {
     pub config: std::sync::Mutex<Config>,
-    /// 配置文件路径(保存时写这里)。
-    pub config_path: std::path::PathBuf,
+    /// 配置文件路径(保存时写这里)。RwLock:「设置数据目录」迁移后要把
+    /// config.json 一起带走,路径随迁更新(进程内所有保存方读最新值)。
+    pub config_path: std::sync::RwLock<std::path::PathBuf>,
+    /// 数据根目录(进程启动时由 `data_home_dir()` 解析缓存;「设置数据目录」
+    /// 迁移成功后更新,日志/用量/备份各消费方**运行中不重解析**,保持一致)。
+    pub data_home: std::sync::RwLock<std::path::PathBuf>,
     /// 插件管理器(与插件调用方共享)。
     pub plugins: Arc<Mutex<PluginManager>>,
     /// 请求日志(GUI 展示用)。CLI 最小内存模式下不分配。
@@ -89,7 +93,8 @@ impl GatewayState {
         };
         Arc::new(Self {
             config: std::sync::Mutex::new(config),
-            config_path,
+            config_path: std::sync::RwLock::new(config_path.clone()),
+            data_home: std::sync::RwLock::new(crate::config::data_home_dir()),
             plugins: Arc::new(Mutex::new(PluginManager::default())),
             logs: Mutex::new(if minimal { None } else { Some(Vec::new()) }),
             log_capacity: cap,
@@ -101,6 +106,16 @@ impl GatewayState {
             usage: UsageStore::new(Some(crate::usage::default_usage_dir()), usage_days),
             http_clients: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// 配置文件路径快照(「设置数据目录」迁移后路径会变,读锁取当前值)。
+    pub fn config_path(&self) -> std::path::PathBuf {
+        self.config_path.read().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// 数据根目录快照。
+    pub fn data_home(&self) -> std::path::PathBuf {
+        self.data_home.read().map(|p| p.clone()).unwrap_or_default()
     }
 
     /// 读取当天的文件日志尾部(GUI 用)。
@@ -216,7 +231,7 @@ impl GatewayState {
     /// 返回 `Ok(true)` 表示重载成功(返回摘要信息),`Ok(false)` 表示文件与
     /// 当前内存配置一致(无变化),`Err` 表示加载失败(内存配置保持不变)。
     pub fn reload_config(&self) -> Result<Option<String>, String> {
-        let fresh = Config::load(&self.config_path)?;
+        let fresh = Config::load(&self.config_path())?;
         {
             let cur = self.config.lock().map_err(|_| "配置锁失败".to_string())?;
             let fresh_text = serde_json::to_string(&fresh).unwrap_or_default();
@@ -2951,11 +2966,11 @@ fn spawn_config_reloader(state: Arc<GatewayState>) {
     let state2 = state;
     tokio::spawn(async move {
         let mut last_mtime: Option<std::time::SystemTime> =
-            std::fs::metadata(&state2.config_path).and_then(|m| m.modified()).ok();
+            std::fs::metadata(state2.config_path()).and_then(|m| m.modified()).ok();
         let mut tick = tokio::time::interval(Duration::from_secs(2));
         loop {
             tick.tick().await;
-            let mtime = std::fs::metadata(&state2.config_path)
+            let mtime = std::fs::metadata(state2.config_path())
                 .and_then(|m| m.modified())
                 .ok();
             if mtime == last_mtime {
@@ -2989,7 +3004,7 @@ fn try_reload(state: &GatewayState) {
 /// 健康检查。
 pub async fn health(State(state): State<Arc<GatewayState>>) -> Response {
     let last_reload = state.last_reload.lock().ok().and_then(|t| *t);
-    let config_mtime = std::fs::metadata(&state.config_path)
+    let config_mtime = std::fs::metadata(state.config_path())
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -3075,7 +3090,7 @@ pub async fn update_config(
                 }
             }
             cfg.expand_env();
-            let path = state.config_path.clone();
+            let path = state.config_path();
             let save_result = cfg.save(&path);
             if let Ok(mut c) = state.config.lock() {
                 *c = cfg;

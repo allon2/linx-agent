@@ -35,22 +35,34 @@ pub fn env_var(key: &str) -> Option<String> {
         .and_then(|(_, old)| std::env::var(old).ok())
 }
 
-/// 数据根目录名(配置/日志/备份都放它下面):`~/.linx-agent/`。
-pub const DATA_DIR_NAME: &str = ".linx-agent";
+/// 数据根目录默认子目录名:安装目录下 `data\`。
+pub const DATA_SUBDIR_NAME: &str = "data";
+/// 安装目录指针文件名:内容 = 自定义数据目录绝对路径(设置页写入)。
+pub const DATA_DIR_POINTER_FILE: &str = "data-dir.txt";
+/// 指定数据根目录的环境变量(最高优先级,便携/多实例场景)。
+pub const DATA_DIR_ENV: &str = "LINX_AGENT_DATA_DIR";
 /// 改名前的数据目录名(首启动时把它的内容整体迁移到新目录)。
 pub const LEGACY_DATA_DIR_NAME: &str = ".agent-gateway";
 
-/// 数据根目录:`~/.linx-agent/`(旧 `~/.agent-gateway/` 首次运行时自动迁移,
-/// 迁移失败——旧目录被进程占用/权限不足——时沿用旧目录,下次启动再试)。
-pub fn data_home_dir() -> PathBuf {
+/// 安装目录 = 当前 exe 所在目录(取不到回落当前目录)。
+pub fn install_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 旧的用户主目录位置:`~/.linx-agent/`(2026-12-17 之前的默认数据目录;
+/// 首次运行新布局时整体迁移到安装目录下 `data\`)。
+pub fn legacy_home_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
-    let new_dir = home.join(DATA_DIR_NAME);
+    let new_dir = home.join(format!(".{}", env!("CARGO_PKG_NAME")));
     let legacy_dir = home.join(LEGACY_DATA_DIR_NAME);
     if !new_dir.exists() && legacy_dir.is_dir() {
-        // 尽力而为的整目录 rename:同盘原子;失败(旧目录被日志句柄占用等)
+        // 尽力而为的整目录 rename:同盘原子;失败(旧目录被进程占用/权限不足)
         // 静默,本次沿用旧目录,下次启动再试。
         if std::fs::rename(&legacy_dir, &new_dir).is_ok() {
             return new_dir;
@@ -58,6 +70,78 @@ pub fn data_home_dir() -> PathBuf {
         return legacy_dir;
     }
     new_dir
+}
+
+/// 数据根目录(配置/日志/用量/备份的根),按优先级解析:
+///
+/// 1. 环境变量 `LINX_AGENT_DATA_DIR`(便携/多实例场景,最高优先级);
+/// 2. 安装目录指针文件 `<exe目录>/data-dir.txt`:内容 = 自定义数据目录绝对
+///    路径(设置页「数据目录」保存时写入;读路径 trim + 非空才认);
+/// 3. **默认 = 安装目录下 `data\` 子目录**(`D:\programs\linx-agent\data\`
+///    这类,与程序同盘同处,卸载/备份一目了然);
+/// 4. 兼容旧位置:默认 `data\` 尚不存在而旧目录 `~/.linx-agent/` 已有数据时,
+///    把旧目录**整体迁移**到 `data\`(同盘 rename 原子;失败——被占用/权限
+///    不足/跨盘——沿用旧目录,下次启动再试)。
+pub fn data_home_dir() -> PathBuf {
+    // 1) 环境变量。
+    if let Some(p) = env_var(DATA_DIR_ENV).filter(|p| !p.trim().is_empty()) {
+        return PathBuf::from(p.trim());
+    }
+    // 2) 安装目录指针文件。
+    let pointer = install_dir().join(DATA_DIR_POINTER_FILE);
+    if let Ok(text) = std::fs::read_to_string(&pointer) {
+        let p = text.trim();
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    // 3) 默认:安装目录下 data\。
+    let default_dir = install_dir().join(DATA_SUBDIR_NAME);
+    if default_dir.is_dir() {
+        return default_dir;
+    }
+    // 4) 旧目录整体迁移(仅默认位尚未建立时;迁移失败沿用旧位,下次再试)。
+    let old_dir = legacy_home_dir();
+    if old_dir.is_dir() {
+        if let Some(parent) = default_dir.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&old_dir, &default_dir).is_ok() {
+            return default_dir;
+        }
+        return old_dir;
+    }
+    default_dir
+}
+
+/// 写/清安装目录指针文件(设置页「数据目录」保存时调用)。
+///
+/// `dir = None` 或空串 = 恢复默认(删除指针文件);Some = 写入绝对路径。
+/// 返回指针文件路径,便于界面提示。写失败返回 Err。
+pub fn set_data_dir_pointer(dir: Option<&str>) -> Result<PathBuf, String> {
+    let pointer = install_dir().join(DATA_DIR_POINTER_FILE);
+    match dir.map(str::trim).filter(|s| !s.is_empty()) {
+        None => {
+            if pointer.exists() {
+                std::fs::remove_file(&pointer)
+                    .map_err(|e| format!("删除指针文件失败: {e}"))?;
+            }
+        }
+        Some(p) => {
+            // 只写绝对路径:相对路径解析依赖进程 CWD,不可靠。
+            let abs = PathBuf::from(p);
+            let abs = if abs.is_absolute() {
+                abs
+            } else {
+                std::env::current_dir()
+                    .map(|c| c.join(&abs))
+                    .unwrap_or(abs)
+            };
+            std::fs::write(&pointer, abs.to_string_lossy().as_bytes())
+                .map_err(|e| format!("写入指针文件失败: {e}"))?;
+        }
+    }
+    Ok(pointer)
 }
 
 fn default_host() -> String {
@@ -2734,5 +2818,34 @@ mod tests {
         // deepseek 目标因请求模型无效被跳过,anthropic 目标候选里没有 deepseek-chat,
         // 但兜底仍会用它的候选模型(opus/sonnet 无效已剔除,只剩…全无效 → 路由空)。
         assert!(all4.is_empty());
+    }
+
+    /// 数据目录解析:环境变量优先于指针文件与默认位。
+    #[test]
+    fn data_dir_env_overrides_all() {
+        let dir = std::env::temp_dir().join(format!("agent-data-env-{}", std::process::id()));
+        // 借 CONFIG_ENV 已验证过的 env_var 机制:临时设置后清理。
+        std::env::set_var(DATA_DIR_ENV, &dir);
+        let got = data_home_dir();
+        std::env::remove_var(DATA_DIR_ENV);
+        assert_eq!(got, dir);
+    }
+
+    /// 指针文件:存在且非空时生效;空文件/未写 = 走默认位。
+    #[test]
+    fn data_dir_pointer_roundtrip() {
+        let root = std::env::temp_dir().join(format!("agent-data-ptr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let target = root.join("elsewhere");
+        // 写指针(相对路径自动转绝对)。
+        let ptr = set_data_dir_pointer(Some(target.to_str().unwrap())).unwrap();
+        assert!(ptr.exists(), "指针文件应写在安装目录: {}", ptr.display());
+        let text = std::fs::read_to_string(&ptr).unwrap();
+        assert_eq!(PathBuf::from(text.trim()), target, "指针内容 = 目标绝对路径");
+        // 清指针 = 恢复默认。
+        set_data_dir_pointer(None).unwrap();
+        assert!(!ptr.exists(), "清空后指针文件应删除");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

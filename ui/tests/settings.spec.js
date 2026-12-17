@@ -326,3 +326,47 @@ test('日志页：空日志显示“暂无请求”，清空按钮存在', async
   await expect(page.locator('#logsList')).toContainText('暂无请求');
   await expect(page.locator('#clearLogsBtn')).toBeVisible();
 });
+
+// ---- 数据目录卡片 ----
+
+function dataCard(page) {
+  return page.locator('.full-row').filter({ has: page.locator('h3:has-text("数据目录")') });
+}
+
+test('数据目录卡片:显示当前目录,空输入点迁移给提示不调命令', async ({ page }) => {
+  let called = 0;
+  await setupSettings(page, { data_dir: 'D:\\programs\\linx-agent\\data' });
+  await page.addInitScript(() => {});
+  // set_data_dir mock:计数器放在 window 上(闭包拿不出来)。
+  await setMock(page, { set_data_dir: async () => { window.__DD_CALLS__ = (window.__DD_CALLS__ || 0) + 1; return 'X:\\new'; } });
+  const card = dataCard(page);
+  await expect(card).toBeVisible();
+  // 当前目录显示。
+  await expect(card.locator('.local-url-text')).toHaveText('D:\\programs\\linx-agent\\data');
+  // 空输入点「迁移到新位置」→ 只提示,不调命令。
+  page.on('dialog', (d) => d.accept());
+  await card.locator('button:has-text("迁移到新位置")').click();
+  await page.waitForTimeout(100);
+  expect(await page.evaluate(() => window.__DD_CALLS__ || 0)).toBe(0);
+  // 填路径后点迁移 → 命令被调。
+  await card.locator('input[type="text"]').fill('X:\\new');
+  await card.locator('button:has-text("迁移到新位置")').click();
+  await page.waitForTimeout(200);
+  expect(await page.evaluate(() => window.__DD_CALLS__ || 0)).toBe(1);
+});
+
+test('数据目录卡片:恢复默认走 set_data_dir 空串', async ({ page }) => {
+  await setupSettings(page, { data_dir: 'D:\\programs\\linx-agent\\data' });
+  await setMock(page, {
+    set_data_dir: async (args) => {
+      window.__DD_ARGS__ = args;
+      return 'D:\\programs\\linx-agent\\data';
+    },
+  });
+  const card = dataCard(page);
+  page.on('dialog', (d) => d.accept());
+  await card.locator('button:has-text("恢复默认")').click();
+  await page.waitForTimeout(200);
+  const args = await page.evaluate(() => window.__DD_ARGS__);
+  expect(args.dir).toBe('');
+});

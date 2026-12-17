@@ -205,7 +205,7 @@ fn print_help() {
     println!("  linx-agent --version             显示版本");
     println!();
     println!("选项:");
-    println!("  -c, --config <路径>         配置文件路径(默认 ~/.linx-agent/config.json)");
+    println!("  -c, --config <路径>         配置文件路径(默认 <数据目录>/config.json;数据目录默认安装目录下 data\\,可设 LINX_AGENT_DATA_DIR 覆盖)");
     println!("      --host <地址>           监听地址(默认 127.0.0.1,可用 LINX_AGENT_HOST 覆盖)");
     println!("  -p, --port <端口>           监听端口(默认 8787,可用 LINX_AGENT_PORT 覆盖)");
     println!();
@@ -535,7 +535,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, set_data_dir
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -677,7 +677,9 @@ fn get_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, St
             "args": p.args,
             "description": p.description,
         })).collect::<Vec<_>>(),
-        "config_path": state.gateway.config_path.to_string_lossy(),
+        "config_path": state.gateway.config_path().to_string_lossy(),
+        // 数据根目录(配置/日志/用量/备份的根;设置页「数据目录」显示)。
+        "data_dir": state.gateway.data_home().to_string_lossy(),
         "classifier": cfg.classifier,
         "logging": serde_json::json!({
             "enabled": cfg.logging.enabled,
@@ -742,7 +744,7 @@ fn save_config(
     parsed.expand_env();
     parsed.migrate_legacy();
     // 磁盘写入在锁外进行,避免长时间占用配置锁。
-    parsed.save(&state.gateway.config_path)?;
+    parsed.save(&state.gateway.config_path())?;
     // 写回内存:带超时,避免与并发请求争锁时永久挂起。
     let mut c = try_config_lock(&state.gateway.config, 5000)?;
     *c = parsed;
@@ -779,7 +781,7 @@ fn save_upstream(
     c.upsert_upstream(u);
     let cfg = c.clone();
     drop(c);
-    cfg.save(&state.gateway.config_path)?;
+    cfg.save(&state.gateway.config_path())?;
     let mut c = state.gateway.config.lock().map_err(|_| "配置锁失败".to_string())?;
     *c = cfg;
     drop(c);
@@ -831,6 +833,73 @@ fn get_hourly_requests(
     now: u64,
 ) -> Result<serde_json::Value, String> {
     Ok(state.gateway.hourly_requests(day_start, now))
+}
+
+/// 设置页「数据目录」:保存自定义位置并**立即迁移**。
+///
+/// `dir` 为空 = 恢复默认(删安装目录指针文件,数据回安装目录下 `data\`)。
+/// 保存 = 写指针文件 + 把当前数据目录**整体搬迁**到新位置(rename 原子;
+/// 跨盘/被占用时报错回滚,指针文件已写、下次启动重试)。返回迁移后的实际
+/// 数据目录,供界面提示。**配置文件本身也随迁**,保存成功后按新路径写盘。
+#[tauri::command]
+fn set_data_dir(
+    state: tauri::State<'_, AppState>,
+    dir: String,
+) -> Result<String, String> {
+    // 迁移前先把当前配置写盘(迁移会把 config.json 一并带走,别丢刚保存的改动)。
+    {
+        let cfg = state.gateway.config.lock().map_err(|_| "配置锁失败".to_string())?;
+        cfg.save(&state.gateway.config_path())?;
+    }
+    let from = state.gateway.data_home();
+    let trimmed = dir.trim().to_string();
+    // 写指针文件(空 = 恢复默认)。写到安装目录,与数据目录当前位置无关。
+    config::set_data_dir_pointer(if trimmed.is_empty() { None } else { Some(&trimmed) })?;
+    // 目标位置 = 新解析链算出的目录。
+    let to = config::data_home_dir();
+    if to == from {
+        return Ok(to.to_string_lossy().to_string());
+    }
+    // 整体搬迁:rename 原子;跨盘 rename 失败时退化为复制+删除(尽力而为)。
+    if let Some(parent) = to.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::rename(&from, &to).is_err() {
+        // 跨盘/被占用:复制树(保留旧目录作兜底,复制失败则报错回滚指针)。
+        if copy_dir_recursive(&from, &to).is_err() {
+            // 回滚:恢复指针为旧值。
+            config::set_data_dir_pointer(Some(&from.to_string_lossy())).ok();
+            return Err(format!(
+                "迁移数据目录失败:{} → {}(目录被占用或跨盘复制失败,已恢复原设置)",
+                from.display(),
+                to.display()
+            ));
+        }
+        // 复制成功:旧目录改名留作备份(不直接删,防丢数据)。
+        let backup = from.with_extension("bak");
+        let _ = std::fs::remove_dir_all(&backup);
+        let _ = std::fs::rename(&from, &backup);
+    }
+    // 配置文件路径随迁:新目录下的 config.json(旧 config_path 指向旧目录)。
+    *state.gateway.config_path.write().map_err(|_| "路径锁失败".to_string())? = to.join("config.json");
+    *state.gateway.data_home.write().map_err(|_| "路径锁失败".to_string())? = to.clone();
+    Ok(to.to_string_lossy().to_string())
+}
+
+/// 递归复制目录(硬链接不可用时兜底;小数据量——配置/日志/用量——足够)。
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 /// 获取被安全分类器拦截的敏感信息记录列表。
@@ -1066,7 +1135,7 @@ fn set_default_route(
         publish_routes = c.server.publish_models.effective().1;
         let snapshot = c.clone();
         drop(c);
-        snapshot.save(&state.gateway.config_path)?;
+        snapshot.save(&state.gateway.config_path())?;
     }
     // 同步写 Claude Code settings.json(存在才写;没装的客户端跳过)。
     // 只在「发布路由」开启时前缀名才会命中同名路由;否则保持原默认模型。

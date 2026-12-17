@@ -852,6 +852,22 @@ tr.model-invalid td .cell-input {
   font-family: inherit;
 }
 
+/* 数据目录行:裸 input(不在 .field 里)与 .field input 同款。 */
+.local-url-row input[type="text"] {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+  font-family: inherit;
+  flex: 1;
+  min-width: 0;
+}
+.local-url-row input[type="text"]:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .field input:focus,
 .field select:focus,
 .field textarea:focus {

@@ -3732,6 +3732,60 @@ function renderSettings() {
   urlCard.append(el("div", "hint", t("local_urls_hint")));
   form.append(urlCard);
 
+  // ---- 数据目录 ----
+  // 配置/日志/用量/备份的根目录:默认安装目录下 data\,可改为任意位置
+  // (保存 = 后端写指针文件 + 整体迁移)。安装目录本机通常是 D:\programs\linx-agent。
+  const dataCard = el("div", "local-url-card full-row");
+  dataCard.append(el("h3", null, t("data_dir_title")));
+  const curDataDir = (status && status.data_dir) || "";
+  const dataPathRow = el("div", "local-url-row");
+  dataPathRow.append(el("code", "local-url-text", curDataDir));
+  dataCard.append(dataPathRow);
+  const dataHint = el("div", "hint", t("data_dir_hint"));
+  dataCard.append(dataHint);
+  const dataBtnRow = el("div", "local-url-row");
+  const dataInput = el("input");
+  dataInput.type = "text";
+  dataInput.placeholder = curDataDir;
+  dataInput.value = "";
+  dataBtnRow.append(dataInput);
+  const dataSave = el("button", "btn small", t("data_dir_save"));
+  dataSave.addEventListener("click", async () => {
+    const dir = dataInput.value.trim();
+    if (!dir) {
+      setStatus(t("data_dir_hint"), true);
+      return;
+    }
+    if (!confirm(t("data_dir_confirm").replace("{dir}", dir))) return;
+    dataSave.disabled = true;
+    try {
+      const moved = await invoke("set_data_dir", { dir });
+      setStatus(t("data_dir_moved").replace("{dir}", moved), false);
+      await loadAll();
+    } catch (e) {
+      setStatus(String(e), true);
+    } finally {
+      dataSave.disabled = false;
+    }
+  });
+  const dataReset = el("button", "btn small ghost", t("data_dir_reset"));
+  dataReset.addEventListener("click", async () => {
+    if (!confirm(t("data_dir_reset_confirm"))) return;
+    dataReset.disabled = true;
+    try {
+      const moved = await invoke("set_data_dir", { dir: "" });
+      setStatus(t("data_dir_reset_done").replace("{dir}", moved), false);
+      await loadAll();
+    } catch (e) {
+      setStatus(String(e), true);
+    } finally {
+      dataReset.disabled = false;
+    }
+  });
+  dataBtnRow.append(dataSave, dataReset);
+  dataCard.append(dataBtnRow);
+  form.append(dataCard);
+
   // ---- 本机密钥管理(多条具名密钥) ----
   const keyCard = el("div", "local-key-card full-row");
   const keyHead = el("div", "panel-head");
