@@ -93,9 +93,15 @@ test('线上有新版:先显示后台下载结论,轮询完成后亮已下载行
   await page.locator('#checkUpdateBtn').click();
   // 结论先出(不等下载完):「正在后台下载」。
   await expect(page.locator('#updateCheckResult')).toContainText('正在后台下载');
-  // 轮询后完成:提示下载完成 + 「已下载」行亮起。
+  // 「已下载」卡片状态行同时亮同一句发现提示(2026-12-17:提示进卡片)。
+  await expect(page.locator('#downloadedDlHint')).toBeVisible();
+  await expect(page.locator('#downloadedDlHint')).toContainText('发现新版本 0.0.20991231000000');
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
+  // 轮询后完成:提示下载完成 + 「已下载」行亮起;卡片下载提示清掉。
   await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
   await expect(page.locator('#downloadedRow')).toBeVisible();
+  await expect(page.locator('#downloadedDlHint')).toHaveClass(/hidden/);
+  await expect(page.locator('#downloadedVersion')).toBeVisible();
 });
 
 // 下载进度行:轮询拿到 downloading + received/total 时,进度区显示
@@ -255,10 +261,13 @@ test('打开更新页接管进行中的下载:进度照画,完成亮已下载行
     },
     check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
   });
-  // 切到更新页即触发 refreshUpdatePanel → 接管轮询。
+  // 切到更新页即触发 refreshUpdatePanel → 接管轮询;卡片状态行亮下载提示。
   await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
+  await expect(page.locator('#downloadedDlHint')).toBeVisible();
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
   await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
   await expect(page.locator('#downloadedRow')).toBeVisible();
+  await expect(page.locator('#downloadedDlHint')).toHaveClass(/hidden/);
 });
 
 // 「更新并重启」(2026-12-16 重构):确认后转后台下载(带进度条),下载完成
@@ -292,9 +301,12 @@ test('更新并重启:下载带进度,完成后自动 apply_downloaded', async (
   await page.locator('#updateRestartBtn').click();
   await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
   await expect(page.locator('#downloadProgressText')).toContainText('9.0 MB');
+  // 卡片状态行:下载时亮发现提示,自动应用时换「正在应用更新并重启」。
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
   await page.waitForFunction(() => window.__AUTO_APPLIED__ === true, null, { timeout: 10000 });
   // 自动装时文案走「正在应用更新并重启…」。
   await expect(page.locator('#updateCheckResult')).toContainText('正在应用更新并重启');
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在应用更新并重启');
 });
 
 // 「更新并重启」:本机已有包(asset_url 空)→ 确认后调 apply_downloaded,

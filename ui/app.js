@@ -265,10 +265,16 @@ async function refreshUpdatePanel() {
   // 后端正有下载在跑(托盘「检查更新」/静默检查发起的,GUI 状态槽没写):
   // 接管轮询,进度条照画——不然打开更新页看不到"正在下载"这回事。
   // autoApplyAfterDownload 不动(托盘路径没有"下载完自动装"语义,完成只亮行)。
+  // 卡片状态行同时亮「发现新版本 <v> …正在后台下载…」(来源未知,只给版本)。
   try {
     const st = await invoke("update_download_status");
     if (st && st.downloading && !updateDlTimer) {
       autoApplyAfterDownload = false;
+      showCardDlHint(
+        t("update_found_downloading")
+          .replace("{v}", st.version || "")
+          .replace("{src}", "—")
+      );
       startPollDownload(st.version || "");
     }
   } catch (_) { /* 状态查不到就算了,不影响面板其余部分 */ }
@@ -357,6 +363,7 @@ async function checkUpdate() {
     }
     // 线上有新版:立即给出结论(不等下载),转后台下载 + 轮询状态。
     out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
+    showCardDlHint(t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source));
     await startPollDownload(r.version);
   } catch (e) {
     out.textContent = t("update_check_failed") + ": " + String(e);
@@ -395,6 +402,15 @@ async function startPollDownload(ver) {
       const speed = lastReceived > 0 && st.received >= lastReceived
         ? Math.round((st.received - lastReceived) / 2)
         : 0;
+      // 卡片状态行的「发现新版本…正在后台下载」提示:轮询确认在下载就保持亮
+      // (refreshDownloadedRow 可能在发起与首轮轮询之间把它清掉——那时
+      // updateDlTimer 还没置上,判断不到"下载中")。
+      const cardHint = document.getElementById("downloadedDlHint");
+      if (cardHint && cardHint.classList.contains("hidden")) {
+        showCardDlHint(
+          t("update_found_downloading").replace("{v}", st.version || ver).replace("{src}", "—")
+        );
+      }
       renderDownloadProgress(st, speed);
       lastReceived = st.received;
       return; // 继续等
@@ -408,6 +424,8 @@ async function startPollDownload(ver) {
       // 用户手动点一次「重启以更新」(按钮语义就是一步到位)。
       if (autoApplyAfterDownload) {
         autoApplyAfterDownload = false;
+        // 卡片提示换成「正在应用更新并重启」(下载→应用同一张卡上可见)。
+        showCardDlHint(t("update_applying"));
         out.textContent = t("update_applying");
         try {
           await invoke("apply_downloaded", { localDir: updateSourceOverrides().localDir });
@@ -484,10 +502,17 @@ async function refreshDownloadedRow() {
   const verEl = document.getElementById("downloadedVersion");
   const applyBtn = document.getElementById("applyDownloadedBtn");
   const checkBtn = document.getElementById("checkUpdateInlineBtn");
+  const dlHint = document.getElementById("downloadedDlHint");
   let r = null;
   try {
     r = await invoke("check_downloaded", { localDir: updateSourceOverrides().localDir });
   } catch (_) { /* 查询失败按无包显示 */ }
+  // 下载提示:后台下载进行中(轮询已亮)就保持;此处是终态(完成/失败/打开页面),
+  // 没有进行中的下载时清掉,状态行回归「已下载/暂无」。
+  if (!updateDlTimer && dlHint) {
+    dlHint.classList.add("hidden");
+    dlHint.textContent = "";
+  }
   if (r && r.downloaded) {
     ph.classList.add("hidden");
     checkBtn.classList.add("hidden");
@@ -564,7 +589,21 @@ async function updateAndRestart() {
   // 线上有新版:后台下载(带进度条),完成自动换文件重启。
   autoApplyAfterDownload = true;
   out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
+  showCardDlHint(t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source));
   await startPollDownload(r.version);
+}
+
+// 「已下载」卡片状态行上的「发现新版本…正在后台下载」提示:下载发起时亮
+// (与结果行同文案,卡片内直接可见下载动向),终态(完成/失败/无包)由
+// refreshDownloadedRow 统一清掉、恢复「已下载/暂无」状态。
+function showCardDlHint(text) {
+  const hint = document.getElementById("downloadedDlHint");
+  if (!hint) return;
+  hint.textContent = text;
+  hint.classList.remove("hidden");
+  // 下载中占位与「已下载」状态都先藏起:卡片状态行让位给下载提示。
+  document.getElementById("downloadedPlaceholder")?.classList.add("hidden");
+  document.getElementById("downloadedVersion")?.classList.add("hidden");
 }
 
 // 渲染更新页的「更新包来源」卡片(更新源下拉 / 下载 URL / 扫描目录 / 检查周期 /
