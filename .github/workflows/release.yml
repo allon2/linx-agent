@@ -15,9 +15,9 @@
 #   - macos-arm64:    linx-agent-X.Y.<ts>-macos-arm64.dmg     (Apple Silicon)
 #   - macos-x64:      linx-agent-X.Y.<ts>-macos-x64.dmg       (Intel,交叉编译)
 #   - linux-amd64:    linx-agent-X.Y.<ts>-linux-amd64.AppImage / .deb
-#   - linux-arm64:    linx-agent-X.Y.<ts>-linux-arm64.AppImage / .deb (x86 runner 交叉编译:
-#                      multiarch 装 arm64 webkit2gtk 系统库 + qemu-user-static 跑 ARM 版
-#                      linuxdeploy 打 AppImage;私有仓库没有 ARM runner 套餐也能出包)
+#   - linux-arm64:    linx-agent-X.Y.<ts>-linux-arm64.AppImage / .deb (原生 ARM64 runner:
+#                      ubuntu-24.04-arm,公共仓库免费;此前 x86 交叉编译 + qemu 打包
+#                      因 multiarch 求解器脆弱——runner 镜像一升级 arm64 依赖树就装不上)
 #
 # 版本号沿用项目约定 <major.minor>.<编译时间 yyyymmddhhmmss 编译机本地时间>
 # (major.minor 读 Cargo.toml,时间戳 build.rs 注入;**两段都不写死**)。
@@ -29,10 +29,9 @@
 #    touch build.rs 强制其重跑,保证每次打版版本号都新。
 # 3. 交叉编译:GitHub 无 Windows ARM 机器,windows-arm64 在 x64 runner 上交叉编译
 #    (aarch64-pc-windows-msvc);macos-x64 在 Apple Silicon runner 上交叉编译
-#    (x86_64-apple-darwin);linux-arm64 在 x86 runner 上交叉编译
-#    (aarch64-unknown-linux-gnu,arm64 系统库走 multiarch,AppImage 打包靠 qemu binfmt)。
-#    Windows 交叉(windows-arm64)单遍编译+NSIS 打包(安装器 target 是 x86-unicode,
-#    与应用目标无关,可交叉);windows-amd64 原生编译同样单遍;Linux/macOS 交叉可正常出安装包。
+#    (x86_64-apple-darwin)。Windows 交叉(windows-arm64)单遍编译+NSIS 打包
+#    (安装器 target 是 x86-unicode,与应用目标无关,可交叉);windows-amd64 原生编译
+#    同样单遍;Linux 双架构与 macOS 交叉均可正常出安装包。
 # Release 标签取各平台编译时间戳的最大值: v<major.minor>.<ts>。
 
 name: Release
@@ -116,9 +115,12 @@ jobs:
             platform: linux-amd64
             triple: ''
             suffix: -linux-amd64
-          - os: ubuntu-24.04
+          # 原生 ARM64 runner(公共仓库免费):此前 ubuntu-24.04 + multiarch 交叉编译,
+          # runner 镜像 20261129.29 起 arm64 依赖树(libgstreamer1.0-0:arm64 链)被
+          # 求解器拒装,改原生编译——与 linux-amd64 同一条打包路径(triple 留空)。
+          - os: ubuntu-24.04-arm
             platform: linux-arm64
-            triple: aarch64-unknown-linux-gnu
+            triple: ''
             suffix: -linux-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -165,67 +167,9 @@ jobs:
             libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf \
             libfuse2
 
-      # linux-arm64 交叉编译:amd64 runner 上补 arm64 侧的系统库与工具链。
-      # - multiarch 加 arm64 源(ports.ubuntu.com,deb822 格式,.sources 文件必须用
-      #   Types:/URIs: 字段式,一行式 deb ... 只能放 .list);主源 ubuntu.sources 同为
-      #   deb822,要给它的 stanza 加 Architectures: amd64 i386 限定,否则 dpkg 加了
-      #   arm64 架构后 apt 会去主源抓 arm64 包而 404
-      # - gcc-aarch64-linux-gnu 提供交叉链接器,CC/CXX/AR 指到它
-      # - pkg-config:noble 没有 pkg-config-aarch64-linux-gnu(jammy 才有),用通用
-      #   pkg-config + PKG_CONFIG_ALLOW_CROSS=1 + PKG_CONFIG_PATH 指 arm64 库目录
-      # - qemu-user-static + binfmt:让 ARM 版 linuxdeploy AppImage 能在 x86 上跑起来打包
-      - name: 配置 arm64 交叉编译环境(linux-arm64)
-        if: matrix.platform == 'linux-arm64'
-        shell: bash
-        run: |
-          sudo dpkg --add-architecture arm64
-          # 主源(deb822)限定只出 amd64/i386:默认 stanza 无 Architectures 字段,
-          # 在 Types:/URIs: 之间插入即可(默认紧邻字段的缩进是两个空格)。
-          sudo python3 - <<'PYEOF'
-          import glob, re
-          for f in glob.glob('/etc/apt/sources.list.d/ubuntu.sources'):
-              s = open(f).read()
-              s = s.replace('Types: deb\nURIs:', 'Types: deb\nArchitectures: amd64 i386\nURIs:')
-              open(f, 'w').write(s)
-          print(open('/etc/apt/sources.list.d/ubuntu.sources').read())
-          PYEOF
-          # arm64 源:deb822 格式(ports.ubuntu.com)。Suites 必须含 noble-security:
-          # libgcc-s1/libstdc++6/libc6 都是 Multi-Arch: same(各架构版本必须与
-          # runner 预装的 amd64 侧完全一致),amd64 侧已升级到 security 版
-          # (~24.04.2),arm64 源缺 security 就只有 ~24.04.1 → 版本不齐被求解器
-          # 拒装,整棵 arm64 依赖树连锁崩(not going to be installed)。
-          sudo tee /etc/apt/sources.list.d/arm64.sources > /dev/null <<'EOF'
-          Types: deb
-          URIs: http://ports.ubuntu.com/ubuntu-ports
-          Suites: noble noble-updates noble-security
-          Components: main universe
-          Architectures: arm64
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
-          EOF
-          sudo apt-get update
-          # -o Dpkg::Options::=--force-confnew + --force-overwrite:
-          # libpango1.0-dev 等 -dev 包不含 Multi-Arch: same,amd64/arm64 两个
-          # 实例会争抢架构无关的共享文件(如 /usr/share/gir-1.0/Pango-1.0.gir),
-          # dpkg 默认拒绝覆盖 → 解包报错。runner 是一次性机器,强制覆盖放行。
-          sudo -E apt-get install -y \
-            -o Dpkg::Options::="--force-confnew" \
-            -o Dpkg::Options::="--force-overwrite" \
-            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            qemu-user-static \
-            libwebkit2gtk-4.1-dev:arm64 libgtk-3-dev:arm64 libayatana-appindicator3-dev:arm64 \
-            librsvg2-dev:arm64 libssl-dev:arm64
-          mkdir -p src-tauri/.cargo
-          cat > src-tauri/.cargo/config.toml <<'EOF'
-          [target.aarch64-unknown-linux-gnu]
-          linker = "aarch64-linux-gnu-gcc"
-          EOF
-          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
-          echo "CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++" >> "$GITHUB_ENV"
-          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_LIBDIR=/usr/lib/aarch64-linux-gnu/pkgconfig:/usr/share/pkgconfig" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_SYSROOT_DIR=/" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_ALLOW_CROSS=1" >> "$GITHUB_ENV"
+      # linux-arm64 已改原生 ARM64 runner(ubuntu-24.04-arm),不再需要 multiarch
+      # 交叉环境;此前 x86 交叉编译步骤(加 arm64 源/PKG_CONFIG 交叉配置/qemu)随
+      # runner 镜像 20261129.29 升级而失效(arm64 依赖树被求解器拒装)整体移除。
 
       - name: 强制 build.rs 重跑(时间戳不受 cargo 缓存影响)
         shell: bash
@@ -234,13 +178,7 @@ jobs:
       - name: 安装前端依赖(tauri CLI)
         run: npm ci
 
-      # 交叉编译 job(linux-arm64)跳过 cargo test:交叉配置(链接器/PKG_CONFIG_LIBDIR
-      # 指向 arm64)会让无 --target 的 host 测试编译分裂——rustc 产出 aarch64 对象文件
-      # 却用 cc -m64 链接(rust-lld: Scrt1.o is incompatible with elf64-littleaarch64)。
-      # 且测试要在 host 架构上运行,ARM 测试二进制在 x86 机器上也跑不了;测试已由
-      # linux-amd64(同代码)全量覆盖,这里只编译打版。
       - name: cargo test(打版前先过测试)
-        if: matrix.platform != 'linux-arm64'
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
       # 产物目录:交叉编译在 target/<triple>/release,原生在 target/release。
@@ -292,13 +230,10 @@ jobs:
           npx tauri build --bundles app,dmg --target x86_64-apple-darwin --config "{\"version\":\"$APP_VERSION_MM.$AGENT_BUILD_TS_OVERRIDE\"}"
           node scripts/postbuild.mjs src-tauri/target/x86_64-apple-darwin/release/linx-agent
 
-      # linux-arm64 不用 bundler 打 AppImage:bundler 要跑 ARM 版 linuxdeploy 及其
-      # 插件,qemu-user 模拟下 linuxdeploy-plugin-appimage --plugin-api-version 直接
-      # abort(qemu: uncaught target signal 6),qemu 8.2 无解。改为:--bundles deb
-      # (纯 dpkg-deb,不需要模拟)出 deb 后,手工组装 AppImage——解 deb 成 AppDir、
-      # 放 AppRun-aarch64、系统 x86 的 mksquashfs 压层、拼 ARM runtime,全程零 ARM
-      # 二进制执行。
-      - name: 打版(linux,出 AppImage + deb;arm64 为交叉编译)
+      # Linux 双架构(linux-amd64 / linux-arm64)都走原生 runner + 标准打包:
+      # bundler 的 linuxdeploy 在本机架构上直接跑(此前 arm64 靠 qemu 模拟会 abort,
+      # 需要手工拼 AppImage 的 build-appimage-cross.sh;原生 runner 后与 amd64 同路)。
+      - name: 打版(linux,出 AppImage + deb)
         if: runner.os == 'Linux'
         run: |
           ts="$AGENT_BUILD_TS_OVERRIDE"
