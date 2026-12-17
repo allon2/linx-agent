@@ -209,7 +209,11 @@ function setupTabs() {
       tab.classList.add("active");
       document.querySelectorAll(".panel").forEach((p) => p.classList.add("hidden"));
       document.getElementById("panel-" + tab.dataset.tab).classList.remove("hidden");
-      if (tab.dataset.tab === "logs") refreshLogs();
+      if (tab.dataset.tab === "logs") {
+        refreshLogs();
+        // 每小时用量图:独立数据源(文件日志聚合),get_logs 失败也照画。
+        renderHourlyUsage();
+      }
       if (tab.dataset.tab === "agents") loadAgentClients();
       if (tab.dataset.tab === "update") refreshUpdatePanel();
       // 语言切换后更新页输入框的 placeholder 跟随刷新(绑定只做一次)。
@@ -4408,7 +4412,9 @@ async function refreshLogs() {
     document.getElementById("logCount").textContent = (kw || routePick)
       ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(logs.length))
       : logs.length + " 条";
-    renderHourlyUsage(logs);
+    // 每小时用量图:数据源是后端 get_hourly_requests(文件日志聚合),与
+    // 内存日志列表解耦——由调用方(切页/轮询)单独触发,不依赖 get_logs 成败。
+    renderHourlyUsage();
     // 日志列表头(流转图下方)的左侧标题。
     document.getElementById("logsListTitle").textContent = t("logs_list_title");
     // 用量统计面板(独立数据源:后端聚合,不走请求日志)。放在 early return
@@ -4613,53 +4619,46 @@ async function loadUsageStats() {
   }
 }
 
-// 每小时用量柱状图:按日志时间分桶到「小时」,显示当天 00:00 起各小时请求数。
-// 按当前时区从当天 00:00 开始;不足 24 小时的未来时段留空(超出今天的请求按小时
-// 归入对应日期,但图只画今天 00:00 → 当前小时)。纯 DOM/CSS 柱状条(无图表库)。
-function renderHourlyUsage(logs) {
+// 每小时用量柱状图:显示当天 00:00 起各小时请求数。
+// 数据源 = 后端 `get_hourly_requests`(从**文件日志**聚合当天逐小时请求量),
+// 不再依赖内存日志——内存环重启即空,重启后上午的量就没了(文件日志按天\小时
+// 落盘、保留 10 天,数据一直在)。前端只传本地时区的今天 00:00 与当前时间
+// (unix 秒),分桶在后端做;`day_start`/`now` 都按本机时钟,后端不猜时区。
+async function renderHourlyUsage() {
   const box = document.getElementById("hourlyUsage");
   if (!box) return;
   const hint = document.getElementById("hourlyUsageHint");
-  // 只统计「请求类」条目(route_hit = 一次转发;无 event 的常规条目也是一次请求),
-  // 事件流水(upstream_failover / model_output / context_compacted 等)不计,避免重复。
-  const secs = [];
-  for (const e of logs) {
-    if (!e) continue;
-    if (e.event && e.event !== "route_hit") continue;
-    const s = logTimeSecs(e.time);
-    if (s) secs.push(s);
-  }
   const now = Math.floor(Date.now() / 1000);
-  // 当前小时整点(本地时区)。
-  const hourStart = now - (now % 3600);
   // 当天 00:00(本地时区):先取本地今天 Y/M/D,再折回 unix 秒——不能直接
   // now - now % 86400,那是按 UTC 天切分的,时区偏移会让 00:00 错位。
   const nd = new Date();
   const dayStart = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate()).getTime() / 1000;
-  const HOURS = Math.max(1, Math.floor((hourStart - dayStart) / 3600) + 1); // 00:00 → 当前小时
-  const buckets = new Array(HOURS).fill(0);
-  let older = 0; // 昨天及更早的请求(不画在图里,但计入提示总数)
-  for (const s of secs) {
-    if (s > now) continue; // 时钟偏差保护
-    if (s < dayStart) { older++; continue; }
-    // 当天第几根柱:0 = 00:00 柱,HOURS-1 = 当前小时柱。
-    // 注意不能按 (hourStart - s) 反着数——那会把当前小时的请求 floor 成 -1 丢掉,
-    // 且整点后 1 秒的请求被错位到下一根柱(旧版滚动窗口的隐性偏移)。
-    const idx = Math.floor((s - dayStart) / 3600);
-    if (idx >= 0 && idx < HOURS) buckets[idx]++;
+  let buckets, total;
+  try {
+    const agg = await invoke("get_hourly_requests", {
+      dayStart: Math.floor(dayStart),
+      now,
+    });
+    buckets = Array.isArray(agg.hours) ? agg.hours : [];
+    total = Number(agg.total) || 0;
+  } catch (e) {
+    // 命令失败(旧后端/异常):显示空态,不打断日志页刷新。
+    if (hint) hint.textContent = t("hourly_usage_none");
+    return;
   }
+  const HOURS = Math.max(1, buckets.length);
+  const hourStart = now - (now % 3600);
   const max = Math.max(...buckets, 1);
   box.innerHTML = "";
-  if (!secs.length) {
+  if (!total) {
     if (hint) hint.textContent = t("hourly_usage_none");
     return;
   }
   if (hint) {
-    hint.textContent = `${secs.length} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}`.trim();
-    if (older) hint.textContent += ` · ${t("hourly_usage_older").replace("{n}", older)}`;
+    hint.textContent = `${total} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}`.trim();
   }
   for (let i = 0; i < HOURS; i++) {
-    const v = buckets[i];
+    const v = buckets[i] || 0;
     const hourDate = new Date((dayStart + i * 3600) * 1000);
     const hh = String(hourDate.getHours()).padStart(2, "0") + ":00";
     const col = el("div", "hourly-col" + (dayStart + i * 3600 === hourStart ? " now" : ""));
@@ -5003,7 +5002,10 @@ function main() {
   loadAll();
   // 日志页签定时刷新(含用量统计)。
   logTimer = setInterval(() => {
-    if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+    if (document.querySelector(".side-item.active")?.dataset.tab === "logs") {
+      refreshLogs();
+      renderHourlyUsage();
+    }
   }, 3000);
 }
 

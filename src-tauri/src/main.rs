@@ -535,7 +535,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -816,6 +816,21 @@ fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>,
 fn clear_logs(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.gateway.clear_logs();
     Ok(())
+}
+
+/// 「每小时用量」柱状图数据:从文件日志聚合当天逐小时请求量。
+///
+/// 图表不再依赖内存日志——内存环重启即空,重启后上午的量只剩文件里那一份
+/// (文件日志按天落盘、保留 10 天,数据一直在)。`day_start`/`now` 由前端给
+/// (本地今天 00:00 与当前时间的 unix 秒):本机进程,前端时钟即本机时区,
+/// 后端不猜时区。
+#[tauri::command]
+fn get_hourly_requests(
+    state: tauri::State<'_, AppState>,
+    day_start: u64,
+    now: u64,
+) -> Result<serde_json::Value, String> {
+    Ok(state.gateway.hourly_requests(day_start, now))
 }
 
 /// 获取被安全分类器拦截的敏感信息记录列表。

@@ -13,6 +13,16 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the th
 ### EN
 
 #### Changed
+- **The hourly-usage chart survives restarts** (log page): it used to bucket the in-memory log ring, which is wiped on every restart — after restarting, all morning columns came back empty and only the current hour filled in. It now reads from a new backend command `get_hourly_requests` that aggregates today's per-hour request counts **from the file logs** (retained 10 days), so restarts no longer lose history. The frontend passes local `day_start`/`now` (the frontend clock is the local timezone — the backend does no timezone guessing) and only renders the returned buckets; the chart is refreshed on page switch and by the 3-second log poll independently of `get_logs` (a failed memory-log query no longer blanks it).
+- **Request log files are now split by day \ hour**: each day gets a plain-date directory containing one file per hour (`logs/<YYYY-MM-DD>/gateway-<YYYY-MM-DD>-<HH>.log`), replacing the single `gateway-YYYY-MM-DD.log` per day. At day roll (and startup) a finished day directory is archived into a single multi-member gzip `gateway-<YYYY-MM-DD>.log.gz` (each hour file becomes one gzip member; read back with MultiGzDecoder, byte-equivalent to concatenating the files) and the directory is removed. Retention/cleanup covers day directories, archives, and legacy files alike. **Backward compatible**: pre-existing flat day files (`gateway-<date>.log`) are still compressed on day roll and still readable (`read_day_text` falls back to them), so upgrading keeps the existing 10 days of history intact.
+
+### 中文
+
+#### 变更
+- **「每小时用量」图重启后不再丢**(日志页):此前对内存日志环分桶,内存环重启即清空——重启后上午的柱子全没了,只剩当前小时有数。现在改由新后端命令 `get_hourly_requests` **从文件日志**聚合当天逐小时请求量(文件日志保留 10 天),重启不再丢历史。前端只传本地时区的 `day_start`/`now`(本机进程,前端时钟即本机时区,后端不猜时区),拿回分桶结果纯渲染;图表在切页与 3 秒日志轮询时独立刷新,`get_logs` 查询失败不再连累它空掉。
+- **请求日志文件改为按天\小时两级切分**:每天一个纯日期目录,目录内每小时一个文件(`logs/<YYYY-MM-DD>/gateway-<YYYY-MM-DD>-<HH>.log`),替代原先每天单个 `gateway-YYYY-MM-DD.log`。天轮转(及启动)时把已完成的天目录归档成单个多成员 gzip `gateway-<YYYY-MM-DD>.log.gz`(每个小时文件作为一个 gzip 成员依次拼接,读档用 MultiGzDecoder 依次解出,与逐文件拼接逐字节等价)并删除目录。保留期清理同时覆盖天目录、归档档与旧版文件。**旧版兼容**:既有按天单文件(`gateway-<date>.log`)在隔天时照常压缩、读取时照常回退(`read_day_text` 兼容分支),升级后历史 10 天日志原样可读。
+
+#### Fixed(前一条)
 - **The download-progress block moved into the "downloaded" card** (Update page): it used to be a standalone block between the version card's buttons and the update-sources card, so the eye had to jump between two cards to follow a download. It now renders inside the downloaded-status card, right below the state row (`<version> downloaded — Restart and Update` / placeholder + Check) — download and downloaded are two stages of the same thing and now live on the same card. The card switched from a single flex row to a column: `.udc-row` holds the state row, `#downloadProgress` (text line + thin bar) shows only while a download is running, exactly as before. The button was also reworded from "Restart to Update" to **"Restart and Update"**.
 
 ### 中文

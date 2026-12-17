@@ -109,27 +109,13 @@ impl GatewayState {
     /// 内存日志)占着——请求日志只落了文件。GUI 的内存日志为空时回退到这里,
     /// 从文件读最近 `max` 条(解析每行 JSON 的 `msg` 字段)。
     pub fn tail_file_logs(&self, max: usize) -> Vec<Value> {
-        let dir = {
-            let cfg = self.config.lock().map(|c| c.clone());
-            match cfg {
-                Ok(c) if c.logging.file_enabled => c
-                    .logging
-                    .dir
-                    .as_ref()
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or_else(default_log_dir),
-                _ => return Vec::new(),
-            }
-        };
-        let path = dir.join(format!("gateway-{}.log", logfile::days_to_date(
-            SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() / 86400)
-                .unwrap_or(0),
-        )));
-        let Ok(text) = std::fs::read_to_string(&path) else {
-            return Vec::new();
-        };
+        let dir = self.log_dir();
+        let today = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() / 86400)
+            .unwrap_or(0);
+        // 按天\小时两级布局读当天全部小时文件(含已归档/旧版单文件兼容)。
+        let text = logfile::read_day_text(&dir, today);
         // 解析每行 JSON,取 `msg` 字段;只保留尾部 max 条。
         let mut out: Vec<Value> = text
             .lines()
@@ -141,6 +127,88 @@ impl GatewayState {
             out.drain(..n - max);
         }
         out
+    }
+
+    /// 日志目录(配置 `logging.dir`,未配置回落默认;文件日志关闭时也返回默认——
+    /// 关闭只影响新写入,历史文件仍可读)。
+    fn log_dir(&self) -> std::path::PathBuf {
+        let cfg = self.config.lock().map(|c| c.clone());
+        match cfg {
+            Ok(c) if c.logging.file_enabled => c
+                .logging
+                .dir
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(default_log_dir),
+            _ => default_log_dir(),
+        }
+    }
+
+    /// 当天逐小时请求量(「每小时用量」柱状图数据源)。
+    ///
+    /// **从文件日志聚合,不读内存日志**——内存环重启即空,重启后上午的量就
+    /// 只剩文件里这一份(用户实测:重启后图表只剩当前小时的柱)。文件按 UTC
+    /// 天\小时切分而图表按本地天切分,本地今天 00:00 可能落在昨天那份里,所以
+    /// 今天+昨天两天都读,按条目时间戳过滤到本地 [day_start, now]。
+    /// 请求类条目 = 无 `event` 字段(常规请求行)或 `event = route_hit`
+    /// (一次转发的标记行);其余事件流水不计,与前端旧口径一致。
+    ///
+    /// 返回 `{"day_start": 秒, "hours": [h0,h1,...], "total": n}`(hours 长度
+    /// = 已过小时数,含当前小时);`day_start`/`now` 为本地当天 00:00 与当前
+    /// 时间的 unix 秒,由调用方(GUI 前端)传入——本机进程,前端时钟即本机
+    /// 时区,后端不猜时区。
+    pub fn hourly_requests(&self, day_start: u64, now: u64) -> Value {
+        let hours = if now > day_start {
+            ((now - day_start) / 3600 + 1) as usize
+        } else {
+            1
+        };
+        let mut buckets = vec![0u64; hours];
+        let mut total = 0u64;
+        let dir = self.log_dir();
+        // 今天 + 昨天(UTC 天)两天的日志;旧版单文件/归档档在 read_day_text
+        // 内部兼容。
+        let today = now / 86400;
+        for day in [today.saturating_sub(1), today] {
+            let text = logfile::read_day_text(&dir, day);
+            for line in text.lines() {
+                let Ok(v) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
+                // 条目在 msg 字段里;time 在 msg 内部(请求日志条目自带 time)。
+                let msg = match v.get("msg") {
+                    Some(m) => m,
+                    None => continue,
+                };
+                // 请求类过滤:无 event(常规请求行)或 event == route_hit。
+                let ev = msg.get("event").and_then(|e| e.as_str());
+                if let Some(e) = ev {
+                    if e != "route_hit" {
+                        continue;
+                    }
+                }
+                // time 格式:"t<unix秒>"(请求日志条目统一由 now_iso 生成)。
+                let t = msg
+                    .get("time")
+                    .and_then(|t| t.as_str())
+                    .and_then(|s| s.strip_prefix('t'))
+                    .and_then(|s| s.parse::<u64>().ok());
+                let Some(t) = t else { continue };
+                if t < day_start || t > now {
+                    continue;
+                }
+                let idx = ((t - day_start) / 3600) as usize;
+                if idx < hours {
+                    buckets[idx] += 1;
+                    total += 1;
+                }
+            }
+        }
+        json!({
+            "day_start": day_start,
+            "hours": buckets,
+            "total": total,
+        })
     }
 
     /// 重新从磁盘加载配置并替换内存配置(GUI 保存通知 / mtime 轮询触发)。
