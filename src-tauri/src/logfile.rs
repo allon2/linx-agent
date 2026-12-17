@@ -28,6 +28,36 @@ use flate2::Compression;
 #[allow(dead_code)]
 pub const DEFAULT_RETENTION_DAYS: u32 = 10;
 
+/// 日志维护(归档+清理)在跑标志:同一时刻只允许一个维护线程。
+/// 归档/清理是幂等的(有同名 .gz 跳过、过期才删),并发跑不出错但浪费 IO,
+/// 轮转瞬间连发时去重即可——没赶上的那轮,下轮转会再触发。
+static MAINT_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 把一轮归档+清理丢到后台线程(去重:已有维护在跑则丢弃本轮)。
+fn spawn_maintenance_thread(maint: Logger) {
+    use std::sync::atomic::Ordering;
+    // compare_exchange 抢占:抢不到 = 已有维护线程在跑,直接返回。
+    if MAINT_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let run = move || {
+        maint.archive_old_days();
+        maint.cleanup_expired();
+        MAINT_RUNNING.store(false, Ordering::Release);
+    };
+    if std::thread::Builder::new()
+        .name("log-maint".into())
+        .spawn(run)
+        .is_err()
+    {
+        // 线程建不起来(极端):复位标志,别让维护永久卡死。
+        MAINT_RUNNING.store(false, Ordering::Release);
+    }
+}
+
 /// 日志写入器:线程安全,按天\小时切换文件。
 pub struct Logger {
     dir: PathBuf,
@@ -73,19 +103,33 @@ impl Logger {
             }),
             echo_stdout: false,
         };
-        let run = move || {
+        if sync_maintenance {
             maint.archive_old_days();
             maint.cleanup_expired();
-        };
-        if sync_maintenance {
-            run();
         } else {
-            std::thread::Builder::new()
-                .name("log-maint".into())
-                .spawn(run)
-                .ok();
+            spawn_maintenance_thread(maint);
         }
         logger
+    }
+
+    /// 在后台线程跑一轮归档+清理(小时轮转时调用)。
+    ///
+    /// 轮转本身已在写路径持锁后完成,归档动的是"今天之外"的目录,与
+    /// 当小时写入无冲突;丢后台避免把写请求卡在 gzip 上(一次归档几百 MB
+    /// 能卡数秒,期间所有转发请求的日志写入都要排队)。
+    /// 同一时刻只允许一个维护线程在跑:轮转可能连续触发(跨小时边界多
+    /// 请求并发),用原子标志去重——已在跑就跳过,下一轮转再试。
+    fn spawn_maintenance(&self) {
+        let maint = Logger {
+            dir: self.dir.clone(),
+            retention_days: self.retention_days,
+            inner: Mutex::new(Inner {
+                hour: 0,
+                file: None,
+            }),
+            echo_stdout: false,
+        };
+        spawn_maintenance_thread(maint);
     }
 
     /// 写一条日志(任意 JSON 值;字符串会包成 `{"message": ...}`)。
@@ -131,8 +175,7 @@ impl Logger {
                 }
             };
             if rolled {
-                self.archive_old_days();
-                self.cleanup_expired();
+                self.spawn_maintenance();
             }
         }
 
