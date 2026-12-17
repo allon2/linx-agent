@@ -453,7 +453,16 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
     // 必须在单实例接管**之后**:更新接班的进程此刻旧实例已退出、旧常驻文件的
     // 锁已释放,过时版本(含配置 local_dir 里的)一次删净;放在 acquire 之前
     // 时旧文件还被旧实例锁着删不掉,只能靠"下次启动"再试,永远慢一拍。
-    updater::cleanup_old_files(cfg.update.local_dir.as_deref());
+    // **丢后台线程**(启动不卡):扫描目录 + 删文件是纯磁盘 IO,几十 ms 到
+    // 数百 ms;窗口"未响应"的空窗(见下方 setup 注释)里少一件事。晚几秒
+    // 清理无影响——更新链路每个环节都有"下次启动再试"兜底。
+    {
+        let local_dir = cfg.update.local_dir.clone();
+        std::thread::Builder::new()
+            .name("update-cleanup".into())
+            .spawn(move || updater::cleanup_old_files(local_dir.as_deref()))
+            .ok();
+    }
     // 唤起事件(供别的实例发信号),由后台线程监听。
     let activation = single::SingleInstance::create_activation_event();
     let addr: SocketAddr = match format!("{host}:{port}").parse() {
@@ -479,15 +488,25 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
         .plugin(tauri_plugin_shell::init())
         .manage(AppState { gateway: state })
         .setup(move |app| {
-            // 窗口配置为初始隐藏,这里先最大化再按需显示,避免先出现小窗口再放大造成的闪烁。
-            if let Some(win) = app.get_webview_window("main") {
-                let _ = win.maximize();
-                if !start_minimized {
-                    let _ = win.show();
+            // **setup 必须尽快返回**——它在事件循环开泵之前跑,窗口此刻已经
+            // 创建(配置 visible:false),这里的每一毫秒都是"窗口显示后不处理
+            // 消息"的空窗(Windows 判"未响应")。所以重活全部投递到
+            // run_on_main_thread:事件循环开始泵消息后第一批执行。
+            let handle = app.handle().clone();
+            let h = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                // 窗口配置为初始隐藏,这里先最大化再按需显示,避免先出现小窗口再放大造成的闪烁。
+                if let Some(win) = h.get_webview_window("main") {
+                    let _ = win.maximize();
+                    if !start_minimized {
+                        let _ = win.show();
+                    }
                 }
-            }
-            // 系统托盘:关闭窗口只是隐藏到托盘,网关继续后台运行。
-            tray::build(&app.handle())?;
+                // 系统托盘:关闭窗口只是隐藏到托盘,网关继续后台运行。
+                if let Err(e) = tray::build(&h) {
+                    eprintln!("[tray] 托盘创建失败: {e}");
+                }
+            });
             // 单实例唤起:别的实例发来信号时,由本实例自己显示窗口(Tauri 路径,
             // 与 on_window_event 的 hide 状态一致)。后台线程阻塞等待。
             if let Some(activation) = activation {

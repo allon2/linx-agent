@@ -45,10 +45,18 @@ struct Inner {
 
 impl Logger {
     /// 创建日志器。目录不存在会自动创建;创建失败则退化为只写 stdout。
-    pub fn new(dir: PathBuf, retention_days: u32, echo_stdout: bool) -> Logger {
+    ///
+    /// `sync_maintenance = true` 时同步跑归档+清理(单元测试用,断言
+    /// 依赖维护完成);生产传 `false`:**归档/清理放后台线程**(启动不卡)——
+    /// `archive_old_days` + `cleanup_expired` 要扫全目录,隔天启动还会把
+    /// 前一天的全部小时文件 gzip 一遍(几百 MB 日志可达数秒),同步跑会
+    /// 拖慢 GUI 启动(窗口已显示但消息泵没开,表现为"未响应")。丢后台后
+    /// 即使归档没完,今天的写入也不受影响(归档只动"今天之外"的目录/文件,
+    /// 见 archive_old_days 的跳过规则)。
+    pub fn new(dir: PathBuf, retention_days: u32, echo_stdout: bool, sync_maintenance: bool) -> Logger {
         let _ = std::fs::create_dir_all(&dir);
         let logger = Logger {
-            dir,
+            dir: dir.clone(),
             retention_days: retention_days.max(1),
             inner: Mutex::new(Inner {
                 hour: 0,
@@ -56,8 +64,27 @@ impl Logger {
             }),
             echo_stdout,
         };
-        logger.archive_old_days();
-        logger.cleanup_expired();
+        let maint = Logger {
+            dir,
+            retention_days: retention_days.max(1),
+            inner: Mutex::new(Inner {
+                hour: 0,
+                file: None,
+            }),
+            echo_stdout: false,
+        };
+        let run = move || {
+            maint.archive_old_days();
+            maint.cleanup_expired();
+        };
+        if sync_maintenance {
+            run();
+        } else {
+            std::thread::Builder::new()
+                .name("log-maint".into())
+                .spawn(run)
+                .ok();
+        }
         logger
     }
 
@@ -523,7 +550,7 @@ mod tests {
         let old_dir = dir.join("2020-01-02");
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("gateway-2020-01-02-10.log"), "{}\n").unwrap();
-        let logger = Logger::new(dir.clone(), 2, false);
+        let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
         assert!(!old.exists(), "过期单文件应被删除");
         assert!(!old_dir.exists(), "过期天目录应被删除");
@@ -554,7 +581,7 @@ mod tests {
             .unwrap();
         let ancient = dir.join("gateway-2020-01-01.log.gz");
         std::fs::write(&ancient, b"stale").unwrap();
-        let logger = Logger::new(dir.clone(), 2, false);
+        let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
         // 昨天目录已被归档删除,改留单文件 .gz。
         let gz = dir.join(format!("gateway-{yesterday}.log.gz"));
@@ -582,7 +609,7 @@ mod tests {
         );
         std::fs::write(dir.join(format!("gateway-{yesterday}.log")), "{\"old\":true}\n".repeat(20))
             .unwrap();
-        let _logger = Logger::new(dir.clone(), 2, false);
+        let _logger = Logger::new(dir.clone(), 2, false, true);
         // 旧文件被压成 .gz,read_day_text 仍可读。
         assert!(!dir.join(format!("gateway-{yesterday}.log")).exists());
         assert!(dir.join(format!("gateway-{yesterday}.log.gz")).exists());
@@ -600,7 +627,7 @@ mod tests {
             (current_hour_unix() / 24).saturating_sub(1),
         );
         std::fs::create_dir_all(dir.join(&yesterday)).unwrap();
-        let _logger = Logger::new(dir.clone(), 2, false);
+        let _logger = Logger::new(dir.clone(), 2, false, true);
         assert!(!dir.join(&yesterday).exists(), "空天目录直接删");
         assert!(!dir.join(format!("gateway-{yesterday}.log.gz")).exists());
         let _ = std::fs::remove_dir_all(&dir);

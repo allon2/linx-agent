@@ -87,7 +87,7 @@ impl GatewayState {
                 .as_ref()
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(default_log_dir);
-            Some(Logger::new(dir, config.logging.retention_days, false))
+            Some(Logger::new(dir, config.logging.retention_days, false, false))
         } else {
             None
         };
