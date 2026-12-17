@@ -58,10 +58,13 @@ on:
       - 'LICENSE'
   workflow_dispatch:
 
-# 新一轮触发时取消上一轮还在跑的(省 runner 分钟数)。
+# 新推不取消在跑/在排队的上一轮:排队中的旧轮被取消时一个产物都没出,
+# 白白重来(macOS runner 池紧张时排队十几分钟,连吃两次取消 = 两轮全废);
+# 全部放行排队,上一轮打完新版紧接着打——每轮各自发自己的 tag,互不冲突。
+# 代价是连续推送时 runner 分钟数多花一轮,换来"每次提交最终必有产物"。
 concurrency:
   group: release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 permissions:
   contents: write # 发布 Release 与上传产物(镜像推送用 CNB_TOKEN,不占 GITHUB_TOKEN 权限)
