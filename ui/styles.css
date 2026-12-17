@@ -251,6 +251,24 @@ body {
   margin-bottom: 0;
 }
 
+/* 日志筛选的「路由」下拉:与筛选输入同行,固定宽度不挤占关键词输入 */
+.logs-route-filter {
+  flex: 0 0 auto;
+  max-width: 180px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  margin-bottom: 0;
+}
+
+.logs-route-filter:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
 .panel-head h2 {
   margin: 0;
 }

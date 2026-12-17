@@ -358,8 +358,10 @@ pub async fn handle_entry(
     // 依次尝试各目标:当前目标失败(5xx/429/网络错误)时自动切到下一个。
     let total = targets.len();
     let started = std::time::Instant::now();
-    for (idx, (upstream, upstream_model, _route_name)) in targets.iter().enumerate() {
+    for (idx, (upstream, upstream_model, route_name)) in targets.iter().enumerate() {
         let last = idx + 1 == total;
+        // 命中的路由名(日志行带 route,供日志页按路由筛选;无路由 = 空串)。
+        let route_name = route_name.clone().unwrap_or_default();
 
         // 插件接管的上游:插件自己负责转发,不参与容灾切换。
         if let Some(plugin_name) = upstream.plugin.clone() {
@@ -368,7 +370,7 @@ pub async fn handle_entry(
                 cfg.and_then(|c| c.plugin(&plugin_name).cloned())
             } {
                 return forward_via_plugin(
-                    state.clone(), &plugin, client_protocol, upstream_model, &body_json,
+                    state.clone(), &plugin, client_protocol, upstream_model, &body_json, &route_name,
                 )
                 .await;
             }
@@ -377,12 +379,12 @@ pub async fn handle_entry(
         // 协议相同 → 透传;不同 → 翻译。返回 (响应, 上游用量)。
         let (resp, upstream_usage) = if upstream.protocol == client_protocol {
             passthrough(
-                &state, upstream, upstream_model, client_protocol, &body_json, &headers,
+                &state, upstream, upstream_model, client_protocol, &body_json, &headers, &route_name,
             )
             .await
         } else {
             translate_and_forward(
-                &state, upstream, upstream_model, client_protocol, &body_json,
+                &state, upstream, upstream_model, client_protocol, &body_json, &route_name,
             )
             .await
         };
@@ -399,6 +401,7 @@ pub async fn handle_entry(
                     "upstream": upstream.name,
                     "status": resp.status().as_u16(),
                     "next": targets[idx + 1].0.name,
+                    "route": route_name,
                 }),
             );
             continue;
@@ -1199,6 +1202,7 @@ async fn passthrough(
     protocol: Protocol,
     body: &Value,
     client_headers: &HeaderMap,
+    route: &str,
 ) -> (Response, crate::protocol::Usage) {
     let mut body = body.clone();
     if !model.is_empty() {
@@ -1230,6 +1234,7 @@ async fn passthrough(
         };
 
     // 记日志(log_bodies 开启时附上输入/返回文本,供日志详情查看)。
+    // route = 命中的路由名(日志页「路由」下拉筛选用;空 = 无路由直接命中)。
     {
         let mut entry = json!({
             "time": now_iso(),
@@ -1240,6 +1245,9 @@ async fn passthrough(
             "status": status,
             "bytes": resp_bytes.len(),
         });
+        if !route.is_empty() {
+            entry["route"] = json!(route);
+        }
         if log_bodies_enabled(state) {
             let input = request_input_text(&body);
             if !input.is_empty() {
@@ -1380,6 +1388,7 @@ async fn translate_and_forward(
     model: &str,
     client_protocol: Protocol,
     body: &Value,
+    route: &str,
 ) -> (Response, crate::protocol::Usage) {
     // 1. 入站归一化。
     let parsed = match client_protocol {
@@ -1463,6 +1472,9 @@ async fn translate_and_forward(
             "status": status,
             "bytes": resp_bytes.len(),
         });
+        if !route.is_empty() {
+            entry["route"] = json!(route);
+        }
         if log_bodies_enabled(state) {
             let input = request_input_text(&body);
             if !input.is_empty() {
@@ -1740,6 +1752,7 @@ async fn forward_via_plugin(
     client_protocol: Protocol,
     model: &str,
     body: &Value,
+    route: &str,
 ) -> Response {
     // 插件收到的是客户端协议原始请求(由插件决定怎么转发/翻译)。
     let msg = json!({
@@ -1761,6 +1774,7 @@ async fn forward_via_plugin(
                     model,
                     proc,
                     stream_id,
+                    route,
                 );
             }
             if resp.get("type").and_then(Value::as_str) == Some("response") {
@@ -1792,6 +1806,7 @@ async fn forward_via_plugin(
                         "model": model,
                         "upstream": format!("plugin:{}", plugin.name),
                         "status": status,
+                        "route": route,
                     }),
                 );
                 b.body(Body::from(body_bytes))
@@ -1820,8 +1835,10 @@ fn plugin_stream_response(
     model: &str,
     proc: Arc<crate::plugin::PluginProcess>,
     stream_id: String,
+    route: &str,
 ) -> Response {
     let model = model.to_string();
+    let route = route.to_string();
     let timeout_secs = plugin.timeout_secs.max(1);
     let stream = async_stream::stream! {
         let mut seen: usize = 0;
@@ -1852,6 +1869,7 @@ fn plugin_stream_response(
                 "model": model,
                 "upstream": format!("plugin:{}(stream)", plugin.name),
                 "status": 200,
+                "route": route,
             }),
         );
     };
@@ -3144,7 +3162,8 @@ async fn handle_gemini(
     let targets = {
         let cfg = state.config.lock().ok();
         match cfg {
-            Some(cfg) => cfg.resolve_all(&model, &ctx),
+            // 每项带命中路由名(日志行带 route,与 Anthropic/OpenAI 入口一致)。
+            Some(cfg) => cfg.resolve_all_with_route(&model, &ctx),
             None => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", "配置状态不可用"),
         }
     };
@@ -3158,8 +3177,9 @@ async fn handle_gemini(
 
     // 依次尝试各目标(多供应商容灾)。
     let total = targets.len();
-    for (idx, (upstream, upstream_model)) in targets.iter().enumerate() {
+    for (idx, (upstream, upstream_model, hit_route)) in targets.iter().enumerate() {
         let last = idx + 1 == total;
+        let route_name = hit_route.clone().unwrap_or_default();
 
         // Gemini ↔ Gemini:原样转发。
         if upstream.protocol == Protocol::Gemini {
@@ -3178,6 +3198,9 @@ async fn handle_gemini(
                             "status": status,
                             "bytes": bytes.len(),
                         });
+                        if !route_name.is_empty() {
+                            entry["route"] = json!(route_name);
+                        }
                         if log_bodies_enabled(&state) {
                             let input = request_input_text(&body_json);
                             if !input.is_empty() {
@@ -3271,7 +3294,7 @@ async fn handle_gemini(
             }
         } else {
             let (resp, upstream_usage) = translate_and_forward(
-                &state, upstream, upstream_model, Protocol::Gemini, &body_json,
+                &state, upstream, upstream_model, Protocol::Gemini, &body_json, &route_name,
             )
             .await;
             state.record_usage(UsageRecord {

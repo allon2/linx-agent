@@ -4318,6 +4318,38 @@ function logMatchSnippet(entry, kw) {
   return "";
 }
 
+// 日志页「路由」下拉:候选项 = 配置里的路由(有名字的,普通 + 分类器——分类器
+// 命中/判定日志也带 route)∪ 日志里实际流经过的路由(route_hit 事件,配置可能
+// 已删但历史日志还在)。每次 refreshLogs 重建选项但**保留当前选中值**(值不在
+// 候选里时——如配置删除后清空日志——回退到「全部路由」)。
+function syncRouteFilterOptions(logs) {
+  const sel = document.getElementById("logsRouteFilter");
+  if (!sel) return;
+  const keep = sel.value || "";
+  const names = [];
+  const seen = new Set();
+  const push = (n) => {
+    if (!n || seen.has(n)) return;
+    seen.add(n);
+    names.push(n);
+  };
+  (cfg?.routes || []).forEach((r) => push(r.name?.trim() || ""));
+  (Array.isArray(logs) ? logs : []).forEach((e) => {
+    if (e && e.event === "route_hit" && e.route) push(e.route);
+  });
+  sel.innerHTML = "";
+  const all = el("option", null, t("log_route_filter_all"));
+  all.value = "";
+  sel.append(all);
+  names.forEach((n) => {
+    const o = el("option", null, n);
+    o.value = n;
+    sel.append(o);
+  });
+  sel.value = keep;
+  if (sel.value !== keep) sel.value = ""; // 选中项已不在候选里:回退全部。
+}
+
 async function refreshLogs() {
   try {
     const logs = await invoke("get_logs");
@@ -4360,11 +4392,20 @@ async function refreshLogs() {
     }
     routeHits = found;
     if (cfg) renderFlowDiagram();
+    // 路由下拉:选项 = 配置里的路由(有名字的,含分类器——分类器命中也带 route)
+    // + 日志里实际流经过的路由(route_hit,配置可能已删)。保持选中项不变。
+    syncRouteFilterOptions(logs);
     // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
+    // 路由下拉选中时叠加「route 字段 = 选中路由」过滤(请求行与事件行都带 route)。
     const filterInput = document.getElementById("logsFilter");
     const kw = (filterInput ? filterInput.value : "").trim().toLowerCase();
-    const shown = kw ? logs.filter((e) => e && logEntryHit(e, kw)) : logs.filter(Boolean);
-    document.getElementById("logCount").textContent = kw
+    const routeSel = document.getElementById("logsRouteFilter");
+    const routePick = routeSel ? routeSel.value || "" : "";
+    const routeOk = (e) => !routePick || (e && e.route === routePick);
+    const shown = (kw || routePick)
+      ? logs.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
+      : logs.filter(Boolean);
+    document.getElementById("logCount").textContent = (kw || routePick)
       ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(logs.length))
       : logs.length + " 条";
     renderHourlyUsage(logs);
@@ -4774,6 +4815,13 @@ function onLangChanged() {
   if (document.querySelector(".side-item.active")?.dataset.tab === "logs") {
     refreshLogs();
     loadUsageStats();
+  } else {
+    // 不在日志页也要更新下拉的 title 与「全部路由」占位(选项由 refreshLogs 重建)。
+    const sel = document.getElementById("logsRouteFilter");
+    if (sel) {
+      sel.title = t("log_route_filter_title");
+      if (sel.firstElementChild) sel.firstElementChild.textContent = t("log_route_filter_all");
+    }
   }
 }
 
@@ -4833,6 +4881,12 @@ function main() {
       logsFilterTimer = null;
       if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
     }, 200);
+  });
+  // 路由下拉:切选项立即重建列表(与关键词筛选叠加)。
+  const routeFilterSel = document.getElementById("logsRouteFilter");
+  routeFilterSel.title = t("log_route_filter_title");
+  routeFilterSel.addEventListener("change", () => {
+    if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
   });
   // Agent 面板:重新读取各客户端配置状态。
   document.getElementById("reloadAgents").addEventListener("click", loadAgentClients);

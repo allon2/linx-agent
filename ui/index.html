@@ -127,9 +127,11 @@
                 <table class="model-table usage-table" id="usageByModel"></table>
               </div>
             </div>
-            <!-- 日志列表头:筛选输入 + 清空按钮(流转图下方)。 -->
+            <!-- 日志列表头:筛选输入 + 路由下拉 + 清空按钮(流转图下方)。 -->
             <div class="panel-head logs-list-head">
               <span class="hint" id="logsListTitle"></span>
+              <!-- 路由下拉:只看某条路由流经的请求(按日志行 route 字段过滤)。 -->
+              <select id="logsRouteFilter" class="logs-route-filter" title=""></select>
               <input id="logsFilter" class="model-filter inline logs-filter" data-i18n-placeholder="log_filter_placeholder" />
               <button class="btn small danger" id="clearLogsBtn" data-i18n="log_clear_btn">清空</button>
             </div>
