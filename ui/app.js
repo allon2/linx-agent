@@ -4502,9 +4502,9 @@ async function loadMoreFileLogs(currentShown) {
     if (!Array.isArray(batch) || batch.length === 0) {
       fileLogsExhausted = true;
     } else {
-      // 后端返回新→旧(与内存日志同序,logs[0] = 最新):更旧的一批接在
-      // fileLoadedLogs 尾部,拼进 all 时仍保持新→旧总序。
-      fileLoadedLogs = fileLoadedLogs.concat(batch);
+      // 后端返回新→旧(本批内);fileLoadedLogs 维持**旧→新**总序:新一批
+      // (比已加载的更旧)反转后 prepend 到头部。
+      fileLoadedLogs = batch.slice().reverse().concat(fileLoadedLogs);
       if (batch.length < 10) fileLogsExhausted = true;
     }
     await refreshLogs();
@@ -4519,9 +4519,10 @@ async function refreshLogs() {
     // 产出 [null],让列表渲染出一条空行)。
     const logs = (await invoke("get_logs")) || [];
     const list = document.getElementById("logsList");
-    // 「加载更多」从文件日志读的更早条目接在内存日志后面(同为新→旧序),
-    // 拼成完整列表;3 秒重建时保留(点按钮加载的一批不因轮询而丢)。
-    const all = logs.concat(fileLoadedLogs);
+    // 「加载更多」从文件日志读的更早条目放头部(旧→新),内存日志接在后面
+    // (后端 push 追加 = 也是旧→新):all = 纯时间升序,渲染 reverse 后整体
+    // 时间倒序(最新在最上),加载的旧数据在列表底部。「清空」时一并重置。
+    const all = fileLoadedLogs.concat(logs);
     // 列表每 3 秒全量重建:清空瞬间内容高度塌掉,滚动容器(.content)的
     // scrollTop 被钳到 0,表现为"往下滚动会弹回最上面"。重建前记住视口
     // 顶部第一行可见行的「距底部序号」(新日志插在列表最前,旧行距底部

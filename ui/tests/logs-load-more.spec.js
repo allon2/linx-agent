@@ -1,7 +1,12 @@
 // 日志页「加载更多」:2026-12-18 起请求列表默认只显示内存保留的日志
 // (get_logs 不再自动回退文件日志尾),列表底部「加载更多」按钮按需从
-// 文件日志读 10 条更早的(get_file_logs_before)prepend 到旧端;
+// 文件日志读 10 条更早的(get_file_logs_before)放到列表最下面;
+// 数据按时间倒序渲染(最新在最上),加载的旧数据在底部;
 // 文件读尽(返回不足 10 条)按钮收起;「清空」重置分页状态。
+//
+// **数据顺序(与真实后端一致)**:内存环 list.push 尾追 = get_logs 返回
+// **旧→新**;渲染 shown.slice().reverse() = 时间倒序。mock 必须照此语义,
+// 否则测的是不存在的排序(此前 mock 写成新→旧,排序 bug 没测出来)。
 //
 // 注意:setMock 的函数值经 toString + 页内 eval 还原,**拿不到 spec 模块
 // 作用域**(helpers.js 注释)——mock 函数体必须自包含,时间基准与造行
@@ -9,16 +14,16 @@
 import { test, expect } from '@playwright/test';
 import { loadPage, setMock } from './helpers.js';
 
-// 内存日志:10 条(列表默认就这么多)。BASE 用 Date.now()/1000 取整,
-// 与页内 eval 的 mock 函数体各自现算——同一测试内秒级一致即可。
+// 内存日志 10 条,旧→新(push 追加语义):mem-9 最旧 … mem-0 最新。
 function memLogs(n) {
   const BASE = Math.floor(Date.now() / 1000);
   const arr = [];
   for (let i = 0; i < n; i++) {
+    // i = 0 最旧(B-n),i = n-1 最新(B-1)。
     arr.push({
-      time: 't' + (BASE - i),
+      time: 't' + (BASE - n + i),
       client: 'claude-code',
-      model: 'gpt-mem-' + i,
+      model: 'gpt-mem-' + (n - 1 - i),
       upstream: 'up',
       status: 200,
       mode: 'forward',
@@ -32,12 +37,14 @@ async function openLogs(page) {
   await expect(page.locator('#logsList table')).toBeVisible();
 }
 
-test('加载更多:默认只显内存日志,点击从文件读10条拼在旧端', async ({ page }) => {
+test('加载更多:默认只显内存日志,点击从文件读10条放最下面', async ({ page }) => {
   await loadPage(page, { get_logs: memLogs(10) });
   await setMock(page, {
     get_logs: memLogs(10),
     get_file_logs_before: async (args) => {
       // 函数体自包含(页内 eval 还原,拿不到 spec 作用域)。
+      // 返回新→旧(后端语义):file-0 最新(比内存最旧 mem-9 还旧 1 秒)…
+      // file-9 最旧。
       window.__CALLS__ = window.__CALLS__ || [];
       window.__CALLS__.push(args);
       const B = Math.floor(Date.now() / 1000);
@@ -60,23 +67,27 @@ test('加载更多:默认只显内存日志,点击从文件读10条拼在旧端'
   await expect(page.locator('#logsList tbody tr')).toHaveCount(10);
   await expect(page.locator('#logsList')).toContainText('gpt-mem-9');
   await expect(page.locator('#logsList')).not.toContainText('gpt-file');
+  // 时间倒序:mem-0(最新)在表头,mem-9(最旧)在表尾。
+  let models = await page.locator('#logsList tbody tr td:nth-child(3)').allTextContents();
+  expect(models[0]).toBe('gpt-mem-0');
+  expect(models[9]).toBe('gpt-mem-9');
   // 「加载更多」按钮可见,点击。
   const btn = page.locator('.logs-load-more button');
   await expect(btn).toBeVisible();
   await btn.click();
   await expect(page.locator('#logsList tbody tr')).toHaveCount(20);
-  // all(新→旧) = mem-0..mem-9 + file-0..file-9;渲染 = all.reverse()(旧在
-  // 表头)→ [file-9..file-0, mem-9..mem-0]。
-  const models = await page.locator('#logsList tbody tr td:nth-child(3)').allTextContents();
-  expect(models[0]).toBe('gpt-file-9');
-  expect(models[9]).toBe('gpt-file-0');
-  expect(models[10]).toBe('gpt-mem-9');
-  expect(models[19]).toBe('gpt-mem-0');
-  // 后端调用参数:before = 内存最旧一条的时间,count = 10。
+  // 加载的数据在**最下面**,时间倒序整体保持:
+  // [mem-0..mem-9(新→旧), file-0..file-9(新→旧)]。
+  models = await page.locator('#logsList tbody tr td:nth-child(3)').allTextContents();
+  expect(models[0]).toBe('gpt-mem-0');
+  expect(models[9]).toBe('gpt-mem-9');
+  expect(models[10]).toBe('gpt-file-0');
+  expect(models[19]).toBe('gpt-file-9');
+  // 后端调用参数:before = 当前显示最旧一条(mem-9)的时间,count = 10。
   const calls = await page.evaluate(() => window.__CALLS__);
   expect(calls.length).toBe(1);
   const B = Math.floor(Date.now() / 1000);
-  expect(calls[0].before).toBeGreaterThan(B - 30); // 内存最旧 ≈ 现在-9 秒
+  expect(calls[0].before).toBeGreaterThan(B - 30); // mem-9 ≈ 现在-9 秒
   expect(calls[0].before).toBeLessThan(B);
   expect(calls[0].count).toBe(10);
 });
@@ -86,7 +97,8 @@ test('加载更多:第二次点击拼第二批,返回不足10条按钮收起', a
   await setMock(page, {
     get_logs: memLogs(10),
     get_file_logs_before: async () => {
-      // 函数体自包含;第 1 次返回 10 条,第 2 次返回 3 条(读尽)。
+      // 函数体自包含;第 1 次返回 10 条(file-0..9),第 2 次返回 3 条
+      // (file-20..22,更旧,读尽)。都按后端语义新→旧返回。
       window.__CALL2__ = (window.__CALL2__ || 0) + 1;
       const B = Math.floor(Date.now() / 1000);
       const first = window.__CALL2__ === 1;
@@ -110,30 +122,30 @@ test('加载更多:第二次点击拼第二批,返回不足10条按钮收起', a
   const btn = page.locator('.logs-load-more button');
   await btn.click();
   await expect(page.locator('#logsList tbody tr')).toHaveCount(20);
-  // 第二批:3 条(不足 10)→ 拼进去 + 按钮收起。
+  // 第二批:3 条(不足 10)→ 拼到最下面 + 按钮收起。
   await btn.click();
   await expect(page.locator('#logsList tbody tr')).toHaveCount(23);
   await expect(page.locator('.logs-load-more')).toHaveCount(0);
   const models = await page.locator('#logsList tbody tr td:nth-child(3)').allTextContents();
-  // all(新→旧) = mem + file批1(10条) + file批2(3条);渲染 reverse →
-  // 批2(最旧)在表头:[file-22, file-21, file-20, file-9, ...]。
-  expect(models[0]).toBe('gpt-file-22');
-  expect(models[2]).toBe('gpt-file-20');
+  // 时间倒序:mem-0 最新在表头;第二批(最旧)在表尾,file-22 最旧在最后一行。
+  expect(models[0]).toBe('gpt-mem-0');
+  expect(models[20]).toBe('gpt-file-20');
+  expect(models[22]).toBe('gpt-file-22');
 });
 
 test('清空日志:重置分页状态,重新点加载还能读文件', async ({ page }) => {
   await loadPage(page, { get_logs: memLogs(10) });
   await setMock(page, {
-    // 页内 eval 还原:处理函数体自包含(内联 memLogs)。
+    // 页内 eval 还原:处理函数体自包含(内联 memLogs 语义,旧→新)。
     get_logs: async () => {
       if (window.__CLEARED__) return [];
       const B = Math.floor(Date.now() / 1000);
       const arr = [];
       for (let i = 0; i < 10; i++) {
         arr.push({
-          time: 't' + (B - i),
+          time: 't' + (B - 10 + i),
           client: 'claude-code',
-          model: 'gpt-mem-' + i,
+          model: 'gpt-mem-' + (9 - i),
           upstream: 'up',
           status: 200,
           mode: 'forward',
@@ -142,7 +154,7 @@ test('清空日志:重置分页状态,重新点加载还能读文件', async ({ 
       return arr;
     },
     get_file_logs_before: async () => {
-      // 函数体自包含:每次都返回 10 条(不读尽)。
+      // 函数体自包含:每次都返回 10 条(不读尽),新→旧。
       const B = Math.floor(Date.now() / 1000);
       const arr = [];
       for (let i = 0; i < 10; i++) {
