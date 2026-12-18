@@ -313,10 +313,13 @@ jobs:
       - name: 计算版本号(取各平台编译时间戳最大值)
         id: ver
         run: |
-          # 发布资产名不含版本号(2026-12-18):ts 从各 build job 的输出聚合
-          # (矩阵 job outputs 聚合成对象 {platform: ts},取值里最大的)。
+          # 发布资产名不含版本号(2026-12-18):ts 从各 build job 的输出聚合。
+          # **矩阵 outputs 只有一个键时 GitHub 折叠成标量字符串**(不是对象)——
+          # Object.values('20261…') 会按字符迭代成单字符数组,Math.max 挑出
+          # 最大数字字符,tag 变成 v0.0.8(实测)。先判标量再走对象聚合;
+          # 顺手校验 14 位,防坏值进 tag。
           ts=$(echo '${{ toJSON(needs.build.outputs.ts) }}' \
-            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const o=JSON.parse(s);const v=Object.values(o).filter(Boolean).map(Number);console.log(v.length?Math.max(...v):'')})")
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const o=JSON.parse(s);const arr=typeof o==='string'?[o]:Object.values(o||{});const v=arr.filter(Boolean).map(String).filter(x=>/^\\d{14}\$/.test(x)).map(Number);console.log(v.length?String(Math.max(...v)):'')})")
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
           if [ -z "$ts" ]; then echo "各平台未输出编译时间戳" >&2; exit 1; fi
 
