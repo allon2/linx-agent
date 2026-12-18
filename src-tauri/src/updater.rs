@@ -2715,7 +2715,7 @@ mod tests {
         assert!(ok(&format!(
             "linx-agent-0.0.20261213120000{plat}-{arch}{ext}"
         )));
-        assert!(ok("linx-agent-0.0.20261213120000.exe"));
+        assert!(ok(&format!("linx-agent-0.0.20261213120000{ext}")));
         // setup 安装包不算(自更新不用它)。
         assert!(!ok(&format!("linx-agent{plat}-{arch}-setup{ext}")));
         // 别的平台(扩展名不同)不算。
