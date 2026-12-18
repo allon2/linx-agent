@@ -511,19 +511,37 @@ jobs:
               have_count=$(jq -r '.assets | length' have.json 2>/dev/null || echo 0)
               echo "CNB 已有资产 $have_count 个"
 
-              # 3) 逐个产物直传:upload-url → PUT → confirm。同名附件已存在则跳过
-              #    (续传);不存在时 overwrite:true 覆盖(重复打版同 tag 时刷新)。
-              #    顺序**先小后大**(ls -Sr 按大小升序):小文件秒传先落位,慢速
-              #    大包(AppImage ~90MiB 要 14.5 分钟)放最后——中途断流时其他
-              #    资产已全部到位,续传轮只补最后几个大包,不白等。
+              # 3) 产物直传:**4 路并发**(upload-url → PUT → confirm 为一组)。
+              #    跨境长肥管道上多 TCP 流远比单流喂得满——对齐同类项目实测
+              #    (4 worker 并行 PUT,高峰时段聚合吞吐提约 4 倍,12 分钟 →
+              #    3-4 分钟)。跳过逻辑(已有资产不重传)与续传语义不变。
+              #    实现四步:
+              #    a. 先把"要传的文件"筛出来(已有资产跳过),每行
+              #       <文件路径>\t<名字>\t<大小>;
+              #    b. 每行独立取 upload-url + verify-url,写进临时文件
+              #       (API 调用带 Bearer,逐个跑,快,不值得并发);
+              #    c. 4 路 xargs 并发 PUT(预签名 URL 自带凭证,无共享状态);
+              #    d. 逐个 confirm(轻量 POST,串行)。
+              #    失败记账:任一环节失败写进 failed.txt,ok=0 进下一轮续传
+              #    (失败资产不在 CNB 清单里,下轮不会被误跳过)。
+              : > failed.txt
+              # a. 筛出待传清单(先小后大排序保留——并发下小文件先占带宽位,
+              #    大包之间也能错峰)。
+              todo=$(mktemp)
               for f in $(ls -Sr dist/*); do
                 name=$(basename "$f")
                 size=$(stat -c%s "$f")
                 if jq -e --arg n "$name" '.assets[] | select(.name == $n)' have.json >/dev/null 2>&1; then
                   echo "== $name 已在 CNB,跳过"
-                  continue
+                else
+                  printf '%s\t%s\t%s\n' "$f" "$name" "$size" >> "$todo"
                 fi
-                echo "== $name ($size bytes)"
+              done
+              echo "待上传 $(wc -l < "$todo") 个(4 路并发)"
+              # b. 取预签名地址(串行,每个 <1s)。
+              presigned=$(mktemp)
+              while IFS=$'\t' read -r f name size; do
+                echo "== 取上传地址:$name ($size bytes)"
                 jq -n --arg n "$name" --argjson s "$size" \
                   '{asset_name:$n, size:$s, overwrite:true}' > up.json
                 code=$(curl -sS -o upresp.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" \
@@ -531,22 +549,38 @@ jobs:
                   "$api_release/$release_id/asset-upload-url" || echo 000)
                 if [ "$code" != "201" ]; then
                   echo "获取上传地址失败(HTTP $code):"; cat upresp.json
-                  ok=0; continue
+                  echo "$f" >> failed.txt
+                  continue
                 fi
                 upload_url=$(jq -r '.upload_url' upresp.json)
                 verify_url=$(jq -r '.verify_url' upresp.json)
-                # PUT 预签名地址(不带 Bearer,预签名 URL 自带凭证);失败记本轮失败,
-                # 下一轮重新传这一个(资产不在清单里,不会误跳过)。
-                if ! curl -sS --fail-with-body -X PUT --upload-file "$f" "$upload_url" >/dev/null; then
+                printf '%s\t%s\t%s\t%s\n' "$f" "$name" "$upload_url" "$verify_url" >> "$presigned"
+              done < "$todo"
+              # c. 4 路并发 PUT(预签名 URL 不带 Bearer;失败记 failed.txt)。
+              #    xargs -P4 -n3:每次喂 3 个参数(文件/名字/URL)起一个 bash,
+              #    curl 失败返回非零不会中断整体。
+              put_one() {
+                f="$1"; name="$2"; upload_url="$3"
+                if curl -sS --fail-with-body -X PUT --upload-file "$f" "$upload_url" >/dev/null 2>&1; then
+                  echo "PUT ok: $name"
+                else
                   echo "PUT 上传失败:$name"
-                  ok=0; continue
+                  echo "$f" >> failed.txt
                 fi
-                # 确认:verify_url 形如
-                # {api}/{repo}/-/releases/{id}/asset-upload-confirmation/{token}/{path},
-                # 直接 POST 它即可(CNB 文档语义);忽略非 2xx(部分场景 PUT 落盘即生效)。
+              }
+              export -f put_one
+              cut -f1-3 "$presigned" | tr '\t' '\n' | xargs -P4 -n3 bash -c 'put_one "$@"' _
+              # d. 逐个 confirm(忽略非 2xx:部分场景 PUT 落盘即生效)。
+              while IFS=$'\t' read -r f name upload_url verify_url; do
                 code=$(curl -sS -o conf.json -w '%{http_code}' -X POST -H "$auth" -H "$acc" "$verify_url" || echo 000)
-                echo "   confirm: HTTP $code"
-              done
+                echo "   confirm $name: HTTP $code"
+              done < "$presigned"
+              # 失败记账:failed.txt 非空 = 本轮有缺,ok=0 进下一轮续传。
+              if [ -s failed.txt ]; then
+                ok=0
+                echo "本轮失败 $(wc -l < failed.txt) 个:"; cat failed.txt
+              fi
+              rm -f "$todo" "$presigned"
 
               # 4) 校验:列出 release 资产,确认全部就位(名字对得上即算,大小不比对——
               #    CNB 资产 size 字段历史上有延迟)。
