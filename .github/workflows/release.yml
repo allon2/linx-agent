@@ -585,3 +585,55 @@ jobs:
     if: ${{ github.repository == 'allon2/linx-agent' && success() }}
     uses: ./.github/workflows/sync-cnb.yml
     secrets: inherit
+
+  # **平台排队超时自愈**:hosted runner 池紧张时,build job 在队列里等 15 分钟
+  # 就被平台自动取消(status=cancelled、无日志、无产物;macOS 池高发,2026-12-17
+  # 连续三轮实证)。这是瞬态抖动,重跑通常就过——只重跑**没成功的 job**
+  # (rerun-failed-jobs 端点,成功的 job 保留不动),而不是整轮重来。
+  # 实现为本 run 的最后一个 job:build 完成后检查矩阵里是否有 cancelled 的
+  # build job,有则调 API 触发 rerun-failed-jobs 后退出;GitHub 会以新 attempt
+  # 恢复本轮(成功 job 直接复用结论)。防火:
+  # - 只在确有 cancelled build job 时触发,失败(failure)不自动重试(真失败
+  #   重跑也是白烧,人工看日志);
+  # - attempt 上限 5(run 计数),防 runner 池长时间枯死时无限循环排队;
+  # - needs: build → 本 job 只在 build 全部终态后跑;release/sync 系列以
+  #   success() 门控,不受本 job 的影响(release 只在 build 全绿时执行)。
+  self-heal:
+    name: 排队超时自愈(只重跑没成功的 job)
+    needs: [build]
+    if: ${{ failure() || cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检测被取消的 build job 并触发 rerun-failed-jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          MAX_ATTEMPTS: 5
+        run: |
+          set -euo pipefail
+          attempt=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.run_attempt')
+          # 本轮 attempt 里被平台取消的 build job(排队 15 分钟超时的指纹:
+          # conclusion=cancelled 且 steps 为空——真被用户取消也是 cancelled,
+          # 但手动取消时整个 run 都停了,本 job 不会执行,无碰撞)。
+          cancelled=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion=="cancelled")] | length')
+          echo "attempt=$attempt, cancelled build jobs=$cancelled"
+          if [ "$cancelled" -eq 0 ]; then
+            echo "没有被取消的 job,无需自愈"
+            exit 0
+          fi
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "已到 attempt 上限 $MAX_ATTEMPTS,不再自动重跑(人工处理)"
+            exit 1
+          fi
+          echo "触发 rerun-failed-jobs(只重跑没成功的 job)…"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs")
+          echo "rerun-failed-jobs: HTTP $code"
+          if [ "$code" != "201" ]; then
+            echo "触发失败,人工处理"
+            exit 1
+          fi
