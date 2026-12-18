@@ -262,12 +262,16 @@ test('打开更新页接管进行中的下载:进度照画,完成亮已下载行
     check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
   });
   // 切到更新页即触发 refreshUpdatePanel → 接管轮询;卡片状态行亮下载提示。
+  // **不写 #updateCheckResult**(2026-12-18:那是按钮动作的结果行,自动发现
+  // 的下载不占它——否则打开更新页就"无缘无故"多一行提示)。
   await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
   await expect(page.locator('#downloadedDlHint')).toBeVisible();
   await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
-  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  await expect(page.locator('#updateCheckResult')).toHaveText('');
+  // 完成:进度条/卡片提示收,「已下载」行亮起(不经动作结果行)。
   await expect(page.locator('#downloadedRow')).toBeVisible();
   await expect(page.locator('#downloadedDlHint')).toHaveClass(/hidden/);
+  await expect(page.locator('#updateCheckResult')).toHaveText('');
 });
 
 // 「更新并重启」(2026-12-16 重构):确认后转后台下载(带进度条),下载完成

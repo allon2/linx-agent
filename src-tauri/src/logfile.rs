@@ -659,6 +659,59 @@ pub fn default_log_dir() -> PathBuf {
     crate::config::data_home_dir().join("logs")
 }
 
+/// 安装 panic 钩子:panic 消息追加写到日志根目录的 `panic.log`(一行一条,
+/// 带时间戳与线程名)。**必须独立于 Logger**——panic 可能在任何时刻发生
+/// (包括持锁/日志线程内部),走 Logger 会再入锁死锁;直接 OpenOptions 追加,
+/// 失败静默(panic 路径上没有更好的去处)。
+///
+/// 背景(2026-12-18 崩溃排查):GUI 是 Windows 子系统,stderr 丢弃,panic
+/// 消息完全不可见,事件日志只有 `0xc0000409` fail-fast(panic=abort 的
+/// __fastfail),表现为"无缘无故退出进程"。装上钩子后 panic.log 里能看到
+/// panic 位置与消息。abort 时 unwind 前消息已落盘(hook 先于 abort 运行)。
+pub fn install_panic_hook() {
+    let dir = default_log_dir();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>").to_string();
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        let msg = payload_string(info);
+        let line = json!({
+            "time": iso_now(),
+            "level": "panic",
+            "msg": {
+                "message": msg,
+                "thread": name,
+                "location": loc,
+            }
+        });
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("panic.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+        // stderr 也打一份(CLI 模式可见;GUI 模式丢弃无害)。
+        eprintln!("[panic] {msg} at {loc} (thread {name})");
+    }));
+}
+
+/// 从 panic 信息提取 payload 字符串(&str / String / 其他)。
+fn payload_string(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = info.payload();
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    }
+}
+
 /// 从日志目录里列出保留期内的日志文件(调试/GUI 用)。
 /// 归档档列 `gateway-*.log.gz`,明文列 `gateway-*.log`(旧版单文件;新版小时
 /// 文件在天目录里,此处仍以根目录条目为准)。

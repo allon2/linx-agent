@@ -215,6 +215,11 @@ fn print_help() {
 }
 
 fn main() {
+    // panic 钩子最先装:panic 消息追加写 `~/.linx-agent/logs/panic.log`——
+    // GUI(Windows 子系统)stderr 丢弃,没有钩子时 panic 完全不可见,事件
+    // 日志只有 0xc0000409 fail-fast,表现为"无缘无故退出进程"(2026-12-18
+    // 崩溃排查结论)。CLI/GUI 所有模式都装。
+    logfile::install_panic_hook();
     // 重启等待模式:restart_app / 自搬迁 / 更新器 spawn 的「新进程」先带参
     // 等待旧进程退出(释放端口 + 单实例互斥体),再按正常流程启动。
     // `--from <exe>` 记录启动来源(自搬迁时 = 入口 linx-agent.exe 路径,其目录

@@ -265,7 +265,10 @@ async function refreshUpdatePanel() {
   // 后端正有下载在跑(托盘「检查更新」/静默检查发起的,GUI 状态槽没写):
   // 接管轮询,进度条照画——不然打开更新页看不到"正在下载"这回事。
   // autoApplyAfterDownload 不动(托盘路径没有"下载完自动装"语义,完成只亮行)。
-  // 卡片状态行同时亮「发现新版本 <v> …正在后台下载…」(来源未知,只给版本)。
+  // **不写 #updateCheckResult**(版本卡按钮上方的动作结果行):这行是用户点
+  // 「检查更新」/「更新并重启」的结果反馈,自动发现的下载状态不占它——
+  // 否则每次打开更新页都"无缘无故"多出一行提示(2026-12-18 用户要求去掉)。
+  // 下载动向由「已下载」卡的状态行 + 进度条呈现(showCardDlHint)。
   try {
     const st = await invoke("update_download_status");
     if (st && st.downloading && !updateDlTimer) {
@@ -275,7 +278,7 @@ async function refreshUpdatePanel() {
           .replace("{v}", st.version || "")
           .replace("{src}", "—")
       );
-      startPollDownload(st.version || "");
+      startPollDownload(st.version || "", false);
     }
   } catch (_) { /* 状态查不到就算了,不影响面板其余部分 */ }
   // 打开更新页即查一次本机已下载包(不联网),有则亮「重启以更新」行。
@@ -378,13 +381,21 @@ async function checkUpdate() {
 // **只有 done/error 才是终态**(2026-12-16):后端把状态置为 downloading 前
 // 要先探测(1~3s),期间轮询读到 idle 不是"下载完了"——立即停轮询会让
 // 进度条再不出来(表现为"没有下载进度")。idle 就继续等。
-async function startPollDownload(ver) {
+// fromUserAction(2026-12-18):true = 用户点按钮发起(checkUpdate/
+// updateAndRestart),终态文案写 #updateCheckResult(动作结果行);
+// false = 打开页面自动接管的下载(托盘/静默检查发起),**不写动作结果行**
+// ——否则打开更新页就"无缘无故"多一行提示。终态统一由「已下载」行呈现。
+async function startPollDownload(ver, fromUserAction = true) {
   if (updateDlTimer) clearInterval(updateDlTimer); // 已有轮询在跑:复用(版本以新点击为准)
   try {
     await invoke("start_update_download", updateSourceOverrides());
   } catch (e) {
-    document.getElementById("updateCheckResult").textContent =
-      t("update_check_failed") + ": " + String(e);
+    if (fromUserAction) {
+      document.getElementById("updateCheckResult").textContent =
+        t("update_check_failed") + ": " + String(e);
+    } else {
+      setStatus(String(e), true);
+    }
     return;
   }
   const out = document.getElementById("updateCheckResult");
@@ -426,21 +437,31 @@ async function startPollDownload(ver) {
         autoApplyAfterDownload = false;
         // 卡片提示换成「正在应用更新并重启」(下载→应用同一张卡上可见)。
         showCardDlHint(t("update_applying"));
-        out.textContent = t("update_applying");
+        if (fromUserAction) out.textContent = t("update_applying");
         try {
           await invoke("apply_downloaded", { localDir: updateSourceOverrides().localDir });
           setTimeout(() => setStatus(t("restart_failed"), true), 8000);
         } catch (e) {
-          out.textContent = t("update_check_failed") + ": " + String(e);
+          if (fromUserAction) {
+            out.textContent = t("update_check_failed") + ": " + String(e);
+          } else {
+            setStatus(t("update_check_failed") + ": " + String(e), true);
+          }
           await refreshDownloadedRow();
         }
         return;
       }
-      out.textContent = t("update_downloaded_ready").replace("{v}", st.version || ver);
+      if (fromUserAction) {
+        out.textContent = t("update_downloaded_ready").replace("{v}", st.version || ver);
+      }
       await refreshDownloadedRow();
     } else {
       autoApplyAfterDownload = false;
-      out.textContent = t("update_check_failed") + ": " + st.error;
+      if (fromUserAction) {
+        out.textContent = t("update_check_failed") + ": " + st.error;
+      } else {
+        setStatus(t("update_check_failed") + ": " + st.error, true);
+      }
       await refreshDownloadedRow();
     }
   }, 2000);
