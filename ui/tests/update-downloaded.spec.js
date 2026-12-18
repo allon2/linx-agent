@@ -47,7 +47,8 @@ test('无包态点卡内「检查」:等同检查更新按钮(check_update 被�
   });
   await page.locator('#checkUpdateInlineBtn').click();
   await page.waitForFunction(() => window.__CHECKED__ === true, null, { timeout: 5000 });
-  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  // 结论进「已下载」卡状态行(2026-12-18),版本卡结果行留空。
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('已是最新');
 });
 
 test('有已下载包:行显示「<版本> 已下载」与「重启以更新」,占位与「检查」隐藏', async ({ page }) => {

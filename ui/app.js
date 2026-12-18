@@ -346,7 +346,18 @@ function updateSourceOverrides() {
 // 检查更新:扫本机目录 + 按更新源轻量探测线上版本(不下载,秒回)。
 // 发现新版本(线上)→ 立即显示结论并转后台下载(轮询状态,完成后亮「已下载」行);
 // 本机已有包 → 直接提示可「重启以更新」;无新版 → 已是最新。
+// **结论文案放「已下载」卡的状态行**(2026-12-18 用户要求):「已是最新版本」
+// 显示在下方卡片(箭头处)而不是版本卡按钮上方——下载/已下载/检查结论是
+// 同一件事的状态,都在那张卡里看。updateCheckResult 只留过程反馈
+// (正在检查/失败原因)。
 let updateDlTimer = null;
+
+// 把结论文案写进「已下载」卡状态行(占用「暂无已下载的更新包」那个 span;
+// 下一次 refreshDownloadedRow 会按真实包状态覆盖回来)。
+function showDownloadedStatus(text) {
+  const ph = document.getElementById("downloadedPlaceholder");
+  if (ph) ph.textContent = text;
+}
 
 async function checkUpdate() {
   const out = document.getElementById("updateCheckResult");
@@ -354,18 +365,20 @@ async function checkUpdate() {
   try {
     const r = await invoke("check_update", updateSourceOverrides());
     if (!r.available) {
-      out.textContent = t("update_none");
+      out.textContent = "";
+      showDownloadedStatus(t("update_none"));
       await refreshDownloadedRow();
       return;
     }
     if (!r.asset_url) {
-      // 本机已有更新包:无需下载,提示直接「重启以更新」。
-      out.textContent = t("update_found_local").replace("{v}", r.version);
+      // 本机已有更新包:无需下载,「已下载」行直接亮版本(结论在卡片里)。
+      out.textContent = "";
       await refreshDownloadedRow();
       return;
     }
     // 线上有新版:立即给出结论(不等下载),转后台下载 + 轮询状态。
-    out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
+    // 版本卡结果行不写(下载动向全在「已下载」卡:提示行 + 进度条)。
+    out.textContent = "";
     showCardDlHint(t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source));
     await startPollDownload(r.version);
   } catch (e) {
@@ -591,11 +604,16 @@ async function updateAndRestart() {
     return;
   }
   if (!r.available) {
-    out.textContent = t("update_none");
+    // 结论文案放「已下载」卡状态行(与「检查更新」一致,版本卡不留结论)。
+    out.textContent = "";
+    showDownloadedStatus(t("update_none"));
     return;
   }
   out.textContent = t("update_found").replace("{v}", r.version).replace("{src}", r.source);
-  if (!confirm(t("update_confirm").replace("{v}", r.version))) return;
+  if (!confirm(t("update_confirm").replace("{v}", r.version))) {
+    out.textContent = "";
+    return;
+  }
   // 本机已有更新包:直接用已下载的包换文件重启(不联网)。
   if (!r.asset_url) {
     out.textContent = t("update_applying");
@@ -608,8 +626,8 @@ async function updateAndRestart() {
     return;
   }
   // 线上有新版:后台下载(带进度条),完成自动换文件重启。
+  // 版本卡结果行不写——下载动向全在「已下载」卡(提示行 + 进度条)。
   autoApplyAfterDownload = true;
-  out.textContent = t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source);
   showCardDlHint(t("update_found_downloading").replace("{v}", r.version).replace("{src}", r.source));
   await startPollDownload(r.version);
 }

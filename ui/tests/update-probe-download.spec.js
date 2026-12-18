@@ -37,12 +37,14 @@ test('探测无新版:已是最新,不调 start_update_download', async ({ page 
     },
   });
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  // 结论文案在「已下载」卡状态行(2026-12-18 移入卡片),版本卡结果行清空。
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('已是最新');
+  await expect(page.locator('#updateCheckResult')).toHaveText('');
   const calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls.filter((c) => c.cmd === 'start_update_download')).toHaveLength(0);
 });
 
-// 本机已有更新包(asset_url 空):提示可「重启以更新」,不发起下载。
+// 本机已有更新包(asset_url 空):「已下载」行亮版本,不发起下载。
 test('探测到本机已有包:提示重启以更新,不调 start_update_download', async ({ page }) => {
   await setupUpdate(page, {
     check_update: async () => ({
@@ -62,7 +64,10 @@ test('探测到本机已有包:提示重启以更新,不调 start_update_downloa
     },
   });
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('重启以更新');
+  // 结论在「已下载」卡:「0.0.2099… 已下载」+「重启并更新」按钮(不再写版本卡结果行)。
+  await expect(page.locator('#downloadedVersion')).toContainText('已下载');
+  await expect(page.locator('#applyDownloadedBtn')).toBeVisible();
+  await expect(page.locator('#updateCheckResult')).toHaveText('');
   const started = await page.evaluate(() => window.__STARTED_DL__ === true);
   expect(started).toBe(false);
 });
@@ -91,14 +96,13 @@ test('线上有新版:先显示后台下载结论,轮询完成后亮已下载行
     }),
   });
   await page.locator('#checkUpdateBtn').click();
-  // 结论先出(不等下载完):「正在后台下载」。
-  await expect(page.locator('#updateCheckResult')).toContainText('正在后台下载');
-  // 「已下载」卡片状态行同时亮同一句发现提示(2026-12-17:提示进卡片)。
+  // 版本卡结果行不写(2026-12-18:结论全进「已下载」卡)。
+  await expect(page.locator('#updateCheckResult')).toHaveText('');
+  // 「已下载」卡片状态行亮发现提示(不等下载完)。
   await expect(page.locator('#downloadedDlHint')).toBeVisible();
   await expect(page.locator('#downloadedDlHint')).toContainText('发现新版本 0.0.20991231000000');
   await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
-  // 轮询后完成:提示下载完成 + 「已下载」行亮起;卡片下载提示清掉。
-  await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });
+  // 轮询后完成:「已下载」行亮起;卡片下载提示清掉。
   await expect(page.locator('#downloadedRow')).toBeVisible();
   await expect(page.locator('#downloadedDlHint')).toHaveClass(/hidden/);
   await expect(page.locator('#downloadedVersion')).toBeVisible();
@@ -211,7 +215,7 @@ test('后台下载失败:显示错误', async ({ page }) => {
     update_download_status: async () => ({ downloading: false, done: false, error: '下载中断' }),
   });
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('正在后台下载');
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
   await expect(page.locator('#updateCheckResult')).toContainText('下载中断', { timeout: 10000 });
 });
 
@@ -240,7 +244,7 @@ test('轮询先读到 idle:不终止,后续 downloading/完成照常显示', asy
     check_downloaded: () => ({ downloaded: true, version: '0.0.20991231000000', path: 'D:/x.exe' }),
   });
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('正在后台下载');
+  await expect(page.locator('#downloadedDlHint')).toContainText('正在后台下载');
   // 第 3 轮的 downloading 状态要能显示出来(旧逻辑第 1 轮就死了)。
   await expect(page.locator('#downloadProgressText')).toContainText('正在下载 0.0.20991231000000', { timeout: 10000 });
   await expect(page.locator('#updateCheckResult')).toContainText('下载完成', { timeout: 10000 });

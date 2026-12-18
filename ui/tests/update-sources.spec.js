@@ -188,7 +188,7 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   // 删掉代理(不保存)→ 点「检查更新」。
   await page.locator('#updateProxyInput').fill('');
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('已是最新');
   // 删除的代理必须显式传空串(直连),不能传 undefined(后端会回落配置旧值)。
   // 令牌同语义:表单没动 = 空串显式传(配置里也没有,None 与 "" 后端等价)。
   // source 同语义:下拉默认 auto,显式传"auto"(后端 Some("")= 回落配置,
@@ -198,7 +198,7 @@ test('检查更新/更新并重启带表单当前值:清空代理=传空串(直�
   expect(calls[0]).toEqual({ cmd: 'check_update', source: 'auto', localDir: '', proxy: '', token: '' });
   // 「更新并重启」:无更新时不弹确认、不调 apply_update / start_update_download。
   await page.locator('#updateRestartBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('已是最新');
   calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls.filter((c) => c.cmd === 'apply_update')).toHaveLength(0);
   expect(calls.filter((c) => c.cmd === 'start_update_download')).toHaveLength(0);
@@ -268,7 +268,7 @@ test('检查更新带下拉当前值:切到 github/cnb 未保存也按该模式�
   await page.locator('button[data-tab="update"]').click();
   await page.locator('#updateSourceSelect').selectOption('github');
   await page.locator('#checkUpdateBtn').click();
-  await expect(page.locator('#updateCheckResult')).toContainText('已是最新');
+  await expect(page.locator('#downloadedPlaceholder')).toContainText('已是最新');
   let calls = await page.evaluate(() => window.__UPD_CALLS__ || []);
   expect(calls[0].source).toBe('github');
   // 再切 CNB(不保存),再次检查也按新值传。
