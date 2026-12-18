@@ -232,3 +232,39 @@ test('读尽:返回不足 10 条时加载进列表并提示"已加载到最早"'
   await expect(page.locator('.logs-load-more')).toHaveCount(0);
   await expect(page.locator('#statusText')).toContainText('已加载到最早');
 });
+
+// 异步反馈(2026-12-18):点击后按钮立即变「加载中…」并禁用(后端扫描
+// 大文件要几秒,没有 loading 态用户以为假死、连点重复请求);收到结果恢复。
+test('点击加载:按钮先变加载中并禁用,完成后恢复', async ({ page }) => {
+  await loadPage(page, { get_logs: memLogs(10) });
+  await setMock(page, {
+    get_logs: memLogs(10),
+    get_file_logs_before: async () => {
+      // 模拟慢后端:600ms 后才返回(新→旧 10 条)。
+      await new Promise((r) => setTimeout(r, 600));
+      const B = Math.floor(Date.now() / 1000);
+      const arr = [];
+      for (let i = 0; i < 10; i++) {
+        arr.push({
+          time: 't' + (B - 100 - i),
+          client: 'claude-code',
+          model: 'gpt-file-' + i,
+          upstream: 'up',
+          status: 200,
+          mode: 'forward',
+        });
+      }
+      return arr;
+    },
+  });
+  await openLogs(page);
+  const btn = page.locator('.logs-load-more button');
+  await btn.click();
+  // 立即(不等待 invoke 返回):加载中 + disabled。
+  await expect(btn).toHaveText('加载中…');
+  await expect(btn).toBeDisabled();
+  // 完成后:恢复文案与可用,数据进列表。
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(20, { timeout: 5000 });
+  await expect(btn).toHaveText('加载更多');
+  await expect(btn).toBeEnabled();
+});

@@ -4536,6 +4536,15 @@ function appendLoadMoreRow(list, currentShown) {
 async function loadMoreFileLogs(currentShown) {
   const oldest = currentShown && currentShown.length ? currentShown[0] : null;
   const before = logTimeSecs(oldest && oldest.time) || 0;
+  // 点击即给反馈(2026-12-18):后端扫描可能要几秒(小时文件很大),按钮
+  // 变「加载中…」并禁用,防止重复点;收到结果恢复文案与可用。
+  const row = document.querySelector("#logsList .logs-load-more");
+  const btn = row ? row.querySelector("button") : null;
+  const origText = btn ? btn.textContent : "";
+  if (btn) {
+    btn.textContent = t("logs_loading");
+    btn.disabled = true;
+  }
   try {
     const batch = await invoke("get_file_logs_before", { before, count: 10 });
     if (!Array.isArray(batch) || batch.length === 0) {
@@ -4555,6 +4564,13 @@ async function loadMoreFileLogs(currentShown) {
     await refreshLogs();
   } catch (e) {
     setStatus(String(e), true);
+  } finally {
+    // refreshLogs 可能整表重建(按钮被换新),只在旧按钮还在时恢复文案;
+    // 读尽(exhausted)时按钮已消失,无需恢复。
+    if (btn && !fileLogsExhausted && btn.isConnected) {
+      btn.textContent = origText;
+      btn.disabled = false;
+    }
   }
 }
 

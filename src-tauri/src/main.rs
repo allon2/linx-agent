@@ -897,42 +897,47 @@ fn get_file_logs_before(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() / 86400)
         .unwrap_or(0);
-    // 昨天 + 今天(本地天跨界时更早的行在昨天那份里);顺序 = 旧→新。
-    let mut all: Vec<serde_json::Value> = Vec::new();
-    for day in [today.saturating_sub(1), today] {
-        let text = logfile::read_day_text(&dir, day);
-        for line in text.lines() {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if let Some(msg) = v.get("msg") {
-                all.push(msg.clone());
-            }
+    // 流式读取(2026-12-18):旧实现 read_day_text 全量读两天日志再逐行
+    // JSON 解析——日志开着 log_bodies 时一天几百 MB,点一次「加载更多」
+    // 内存峰值放大数倍、耗时数秒,前端表现为"点按钮假死"。改为**从尾部
+    // 向前**扫:每个小时文件只读尾部块,凑满 count 条就停。
+    // 取序 = 紧挨 before 之前的一批(不是最旧的一批):倒序扫天然先命中
+    // 最新的,凑满 count 即收手——比 before 更旧/更新(已加载过)的都不碰。
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    for day in [today, today.saturating_sub(1)] {
+        // 今天在前(更新);某天凑满就不再扫更旧的天。
+        if out.len() >= count {
+            break;
         }
+        let need = count - out.len();
+        let (picked, _more) = logfile::tail_day_lines(&dir, day, need, |shell| {
+            // 过滤:time < before(严格小于;before 本身是内存里最旧一条,
+            // 文件里与它同秒的行已在内存日志中)。首次 before=0 全要。
+            if before == 0 {
+                return true;
+            }
+            shell
+                .get("msg")
+                .and_then(|m| m.get("time"))
+                .and_then(|t| t.as_str())
+                .and_then(|s| s.strip_prefix('t'))
+                .and_then(|s| s.parse::<u64>().ok())
+                .map(|t| t < before)
+                .unwrap_or(false)
+        });
+        // picked 是**外壳行**;取 msg 字段(与内存日志条目同形,旧实现语义)。
+        let msgs: Vec<serde_json::Value> = picked
+            .into_iter()
+            .filter_map(|shell| shell.get("msg").cloned())
+            .collect();
+        // msgs 新→旧;拼到 out 尾(保持新→旧总序)。
+        out.extend(msgs);
     }
-    // 过滤:time < before(首次 before=0 全要)。time 格式 "t<unix秒>"。
-    let time_of = |v: &serde_json::Value| -> Option<u64> {
-        v.get("time")
-            .and_then(|t| t.as_str())
-            .and_then(|s| s.strip_prefix('t'))
-            .and_then(|s| s.parse::<u64>().ok())
-    };
-    let mut older: Vec<serde_json::Value> = if before > 0 {
-        all.into_iter()
-            .filter(|v| time_of(v).map(|t| t < before).unwrap_or(false))
-            .collect()
-    } else {
-        all
-    };
-    // 列表是旧→新;「加载更多」要**紧挨 before 之前**的一批(不是最旧的一批
-    // ——取头部会让用户每点一次都跳到最远古,中间的永远加载不到):取
-    // older 尾部 count 条(其中最新的 = 最接近 before),返回时反转成新→旧
-    // (前端 prepend 后与内存日志列表顺序一致)。
-    if older.len() > count {
-        older.drain(..older.len() - count);
+    // out 目前新→旧;调用方(前端)按新→旧 prepend,直接返回。
+    if out.len() > count {
+        out.drain(count..);
     }
-    older.reverse();
-    Ok(older)
+    Ok(out)
 }
 
 /// 「每小时用量」柱状图数据:从文件日志聚合当天逐小时请求量。
