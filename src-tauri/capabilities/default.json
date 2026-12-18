@@ -3,5 +3,9 @@
   "identifier": "default",
   "description": "default capability",
   "windows": ["main", "tray-usage"],
-  "permissions": ["core:default", "shell:allow-open"]
+  "permissions": [
+    "core:default",
+    "shell:allow-open",
+    "dialog:allow-open"
+  ]
 }

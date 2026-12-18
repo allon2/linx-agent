@@ -3773,30 +3773,43 @@ function renderSettings() {
 
   // ---- 数据目录 ----
   // 配置/日志/用量/备份的根目录:默认安装目录下 data\,可改为任意位置
-  // (保存 = 后端写指针文件 + 整体迁移)。安装目录本机通常是 D:\programs\linx-agent。
+  // (保存 = 后端写指针文件 + 整体迁移)。「可输入、可选择、可选默认」:
+  // 输入框直接手敲路径;「浏览…」走原生目录选择对话框(tauri-plugin-dialog);
+  // 「恢复默认」= 清空输入并按默认语义保存(后端 dir="" 删指针)。
   const dataCard = el("div", "local-url-card full-row");
   dataCard.append(el("h3", null, t("data_dir_title")));
   const curDataDir = (status && status.data_dir) || "";
-  const dataPathRow = el("div", "local-url-row");
-  dataPathRow.append(el("code", "local-url-text", curDataDir));
-  dataCard.append(dataPathRow);
-  const dataHint = el("div", "hint", t("data_dir_hint"));
-  dataCard.append(dataHint);
   const dataBtnRow = el("div", "local-url-row");
   const dataInput = el("input");
   dataInput.type = "text";
-  dataInput.placeholder = curDataDir;
-  dataInput.value = "";
+  dataInput.className = "full-width";
+  // 输入框直接显示当前生效路径,可编辑(改完点「迁移到新位置」)。
+  dataInput.value = curDataDir;
+  dataInput.placeholder = t("data_dir_default_value");
   dataBtnRow.append(dataInput);
-  const dataSave = el("button", "btn small", t("data_dir_save"));
-  dataSave.addEventListener("click", async () => {
-    const dir = dataInput.value.trim();
-    if (!dir) {
-      setStatus(t("data_dir_hint"), true);
-      return;
+  const dataBrowse = el("button", "btn small", t("data_dir_browse"));
+  dataBrowse.addEventListener("click", async () => {
+    try {
+      // 原生目录选择:预定位到当前目录(不存在则输入框里的值),取消返回 null。
+      const picked = await window.__TAURI__.dialog.open({
+        directory: true,
+        multiple: false,
+        defaultPath: curDataDir || undefined,
+      });
+      if (picked) dataInput.value = picked;
+    } catch (e) {
+      setStatus(t("data_dir_browse_failed") + " " + String(e), true);
     }
-    if (!confirm(t("data_dir_confirm").replace("{dir}", dir))) return;
+  });
+  const dataSave = el("button", "btn small", t("data_dir_save"));
+  // 回车 = 点「迁移到新位置」(输入框里改完路径直接回车提交)。
+  dataInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") dataSave.click();
+  });
+  const doSaveDataDir = async (dir) => {
+    if (!confirm(t("data_dir_confirm").replace("{dir}", dir || t("data_dir_default_value")))) return;
     dataSave.disabled = true;
+    dataReset.disabled = true;
     try {
       const moved = await invoke("set_data_dir", { dir });
       setStatus(t("data_dir_moved").replace("{dir}", moved), false);
@@ -3805,7 +3818,17 @@ function renderSettings() {
       setStatus(String(e), true);
     } finally {
       dataSave.disabled = false;
+      dataReset.disabled = false;
     }
+  };
+  dataSave.addEventListener("click", async () => {
+    const dir = dataInput.value.trim();
+    if (!dir || dir === curDataDir) {
+      // 空值 = 恢复默认语义(与「恢复默认」同路);没改也不必重迁。
+      if (!dir) await doSaveDataDir("");
+      return;
+    }
+    await doSaveDataDir(dir);
   });
   const dataReset = el("button", "btn small ghost", t("data_dir_reset"));
   dataReset.addEventListener("click", async () => {
@@ -3821,8 +3844,10 @@ function renderSettings() {
       dataReset.disabled = false;
     }
   });
-  dataBtnRow.append(dataSave, dataReset);
+  dataBtnRow.append(dataBrowse, dataSave, dataReset);
   dataCard.append(dataBtnRow);
+  const dataHint = el("div", "hint", t("data_dir_hint"));
+  dataCard.append(dataHint);
   form.append(dataCard);
 
   // ---- 本机密钥管理(多条具名密钥) ----

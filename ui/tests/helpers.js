@@ -89,6 +89,10 @@ export const tauriInitScript = (mock = {}) => {
           },
           emit: async () => {},
         },
+        // 原生对话框 mock:测试里用 setMockDialog 注入返回路径(取消=null)。
+        dialog: {
+          open: async (opts) => (window.__TAURI_MOCK_DIALOG__ || { open: null }).openResult ?? null,
+        },
       };
     })();
   `;
@@ -109,6 +113,13 @@ export function setMock(page, mock = {}) {
     }
     window.__TAURI_MOCK__ = rebuilt;
   }, serializable);
+}
+
+// 设置原生目录对话框的返回值(「浏览…」按钮用):传 null = 模拟用户取消。
+export function setMockDialogPick(page, path) {
+  return page.evaluate((p) => {
+    window.__TAURI_MOCK_DIALOG__ = { openResult: p };
+  }, path);
 }
 
 // 在页面加载前注入 mock 并打开首页，等待 app.js 渲染完成。

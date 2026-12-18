@@ -1,6 +1,6 @@
 // 设置页：发布模型至少一项保护、本机密钥管理、SSID 多选、数据流转图、日志。
 import { test, expect } from '@playwright/test';
-import { loadPage, setMock, INDEX_URL } from './helpers.js';
+import { loadPage, setMock, setMockDialogPick, INDEX_URL } from './helpers.js';
 
 async function setupSettings(page, extraMock = {}) {
   await loadPage(page, {
@@ -328,40 +328,55 @@ test('日志页：空日志显示“暂无请求”，清空按钮存在', async
 });
 
 // ---- 数据目录卡片 ----
+// 2026-12-18 起输入框直接显示当前路径(可编辑),「浏览…」走原生目录选择
+// (helpers 的 dialog mock),「恢复默认」仍走 set_data_dir 空串。
 
 function dataCard(page) {
   return page.locator('.full-row').filter({ has: page.locator('h3:has-text("数据目录")') });
 }
 
-test('数据目录卡片:显示当前目录,空输入点迁移给提示不调命令', async ({ page }) => {
-  let called = 0;
+test('数据目录卡片:输入框显当前目录,浏览填入选择,迁移调命令', async ({ page }) => {
   await setupSettings(page, { data_dir: 'D:\\programs\\linx-agent\\data' });
-  await page.addInitScript(() => {});
-  // set_data_dir mock:计数器放在 window 上(闭包拿不出来)。
-  await setMock(page, { set_data_dir: async () => { window.__DD_CALLS__ = (window.__DD_CALLS__ || 0) + 1; return 'X:\\new'; } });
+  await setMock(page, { set_data_dir: async (args) => { window.__DD_ARGS__ = args; return 'X:\\new'; } });
   const card = dataCard(page);
   await expect(card).toBeVisible();
-  // 当前目录显示。
-  await expect(card.locator('.local-url-text')).toHaveText('D:\\programs\\linx-agent\\data');
-  // 空输入点「迁移到新位置」→ 只提示,不调命令。
+  // 输入框直接显示当前生效路径(可编辑)。
+  const input = card.locator('input[type="text"]');
+  await expect(input).toHaveValue('D:\\programs\\linx-agent\\data');
+  // 「浏览…」:mock 对话框返回 Y:\picked → 输入框被填成它。
+  await setMockDialogPick(page, 'Y:\\picked');
+  await card.locator('button:has-text("浏览…")').click();
+  await expect(input).toHaveValue('Y:\\picked');
+  // 取消(null):输入框保持原值不动。
+  await setMockDialogPick(page, null);
+  await card.locator('button:has-text("浏览…")').click();
+  await expect(input).toHaveValue('Y:\\picked');
+  // 点迁移 → 命令带着浏览选中的路径被调。
   page.on('dialog', (d) => d.accept());
   await card.locator('button:has-text("迁移到新位置")').click();
-  await page.waitForTimeout(100);
-  expect(await page.evaluate(() => window.__DD_CALLS__ || 0)).toBe(0);
-  // 填路径后点迁移 → 命令被调。
-  await card.locator('input[type="text"]').fill('X:\\new');
-  await card.locator('button:has-text("迁移到新位置")').click();
   await page.waitForTimeout(200);
-  expect(await page.evaluate(() => window.__DD_CALLS__ || 0)).toBe(1);
+  const args = await page.evaluate(() => window.__DD_ARGS__);
+  expect(args.dir).toBe('Y:\\picked');
 });
 
-test('数据目录卡片:恢复默认走 set_data_dir 空串', async ({ page }) => {
+test('数据目录卡片:恢复默认走 set_data_dir 空串,迁移后输入框刷新', async ({ page }) => {
   await setupSettings(page, { data_dir: 'D:\\programs\\linx-agent\\data' });
+  let cur = 'D:\\programs\\linx-agent\\data';
   await setMock(page, {
     set_data_dir: async (args) => {
       window.__DD_ARGS__ = args;
-      return 'D:\\programs\\linx-agent\\data';
+      cur = args.dir || 'D:\\programs\\linx-agent\\data';
+      return cur;
     },
+    // 迁移成功后 loadAll() 会重取 get_status,返回 cur(模拟后端真实状态)。
+    get_status: async () => ({
+      server: { host: '127.0.0.1', port: 8787, local_urls: [], local_keys: [], route_prefix: null, publish_models: { providers: false, routes: true } },
+      upstreams: [], routes: [], plugins: [], local_keys: [],
+      logging: { retention_days: 10, log_bodies: false, dir: null },
+      gui: { start_minimized: true },
+      update: { url: null, local_dir: null },
+      data_dir: cur,
+    }),
   });
   const card = dataCard(page);
   page.on('dialog', (d) => d.accept());
@@ -369,4 +384,13 @@ test('数据目录卡片:恢复默认走 set_data_dir 空串', async ({ page }) 
   await page.waitForTimeout(200);
   const args = await page.evaluate(() => window.__DD_ARGS__);
   expect(args.dir).toBe('');
+  // 迁移后 loadAll 重取状态:输入框刷新为新目录。
+  const input = card.locator('input[type="text"]');
+  await expect(input).toHaveValue('D:\\programs\\linx-agent\\data');
+  // 输入框清空后直接点「迁移到新位置」= 恢复默认语义(空串)。
+  await input.fill('');
+  await card.locator('button:has-text("迁移到新位置")').click();
+  await page.waitForTimeout(200);
+  const args2 = await page.evaluate(() => window.__DD_ARGS__);
+  expect(args2.dir).toBe('');
 });

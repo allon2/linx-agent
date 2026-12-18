@@ -486,6 +486,8 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
+        // 原生目录/文件选择对话框:设置页「数据目录」的「浏览…」按钮用。
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState { gateway: state })
         .setup(move |app| {
             // **setup 必须尽快返回**——它在事件循环开泵之前跑,窗口此刻已经
