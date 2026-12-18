@@ -4534,12 +4534,236 @@ async function loadMoreFileLogs(currentShown) {
   }
 }
 
+// 内存日志客户端缓存(2026-12-18 增量轮询):{entries(旧→新), lastSeq,
+// firstSeq}。3 秒轮询走 get_logs_since(lastSeq) 只拉新条目,IPC 体积从
+// "整环克隆"(log_bodies 开着时 500 条 × 数百 KB)降到 KB 级。null = 没有
+// 缓存(首次/清空后/mock 缺 get_logs_since),走 get_logs 全量。
+// 注意:测试 mock 往往只有 get_logs——get_logs_since 缺 handler 时 invoke
+// 返回 null,此时回退旧全量路径,行为与旧版一致。
+let logsCache = null;
+
+// 全量重建渲染(渲染逻辑主体,输入 all = 旧→新完整列表)。
+function renderLogsFull(all, anchor) {
+  const list = document.getElementById("logsList");
+  // 从日志里收集 route_hit 事件(最多 20 条),供流转图高亮。
+  // 「加载更多」读进来的文件日志条目(route_hit)也参与。
+  const found = [];
+  for (let i = all.length - 1; i >= 0 && found.length < 20; i--) {
+    const e = all[i];
+    if (e && e.event === "route_hit" && e.route) {
+      found.unshift({
+        key: `route:${e.route}`,
+        route: e.route,
+        time: e.time,
+        targets: Array.isArray(e.targets) ? e.targets : [],
+      });
+    }
+  }
+  routeHits = found;
+  if (cfg) renderFlowDiagram();
+  // 路由下拉:选项 = 配置里的路由(有名字的,含分类器——分类器命中也带 route)
+  // + 日志里实际流经过的路由(route_hit,配置可能已删)。保持选中项不变。
+  syncRouteFilterOptions(all);
+  // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
+  // 路由下拉选中时叠加「route 字段 = 选中路由」过滤(请求行与事件行都带 route)。
+  const filterInput = document.getElementById("logsFilter");
+  const kw = (filterInput ? filterInput.value : "").trim().toLowerCase();
+  const routeSel = document.getElementById("logsRouteFilter");
+  const routePick = routeSel ? routeSel.value || "" : "";
+  const routeOk = (e) => !routePick || (e && e.route === routePick);
+  const shown = (kw || routePick)
+    ? all.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
+    : all.filter(Boolean);
+  document.getElementById("logCount").textContent = (kw || routePick)
+    ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(all.length))
+    : all.length + " 条";
+  // 日志列表头(流转图下方)的左侧标题。
+  document.getElementById("logsListTitle").textContent = t("logs_list_title");
+  if (!all.length) {
+    list.innerHTML = "";
+    list.append(el("div", "hint", t("log_empty")));
+    appendLoadMoreRow(list, null);
+    return;
+  }
+  if (!shown.length) {
+    list.innerHTML = "";
+    list.append(el("div", "hint", t("log_filter_none")));
+    return;
+  }
+  const table = el("table", "log-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  ["log_col_time", "log_col_client", "log_col_model", "log_col_upstream", "log_col_status", "log_col_mode", "log_col_detail"].forEach(
+    (k) => htr.append(el("th", null, t(k)))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  const activeKw = kw;
+  shown
+    .slice()
+    .reverse()
+    .forEach((entry) => {
+      tbody.append(buildLogRow(entry, activeKw));
+    });
+  table.append(tbody);
+  list.innerHTML = "";
+  list.append(table);
+  // 「加载更多」按钮行:表格底部(旧端)。文件日志按需分页从这里点。
+  appendLoadMoreRow(list, shown);
+  // 重建完成:把重建前视口顶部的行滚回原视口位置,滚动不跳动。
+  // 行数变少(日志被清)时锚行不存在,自然保持顶部,不强行恢复。
+  if (anchor) {
+    const rows = list.querySelectorAll("tbody tr");
+    const sc2 = scrollAncestorOf(list);
+    const at = rows.length - 1 - anchor.fromEnd;
+    if (at >= 0 && sc2) {
+      // 相对调整:当前 scrollTop +(锚行现在的视口偏移 − 期望偏移)。
+      // 恒等于恢复到锚定时刻的位置(行当前偏移里的 scrollTop 与外层
+      // 相加时抵消),清空塌陷把 scrollTop 钳小过也一样成立。绝对赋值
+      // 只在 scrollTop 恰好被钳到 0 时碰巧正确——上方内容变高后(如
+      // 用量统计面板)清空不再钳到 0,绝对赋值会把位置写成 0,表现
+      // 为"刷新弹回顶部"。
+      sc2.scrollTop += rows[at].getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.vp;
+    }
+  }
+}
+
+// 构造一行日志的 <tr>(全量重建与增量插入共用,保证两种路径渲染一致)。
+function buildLogRow(entry, kw) {
+  const tr = el("tr");
+  tr.append(el("td", null, formatTime(entry.time)));
+  // 事件类日志(route_hit / upstream_failover / classifier_hit 等):
+  // 没有常规的 协议/状态/模式 字段,在协议列显示事件名、供应商列显示路由名,
+  // 状态列显示目标摘要,让日志表能读懂数据流向。
+  if (entry.event) {
+    tr.append(el("td", null, entry.event));
+    tr.append(el("td", null, entry.model || ""));
+    tr.append(el("td", null, entry.route || entry.upstream || entry.next || ""));
+    tr.append(el("td", null, ""));
+    const evText =
+      entry.event === "route_hit" && Array.isArray(entry.targets)
+        ? entry.targets.map((d) => `${d.upstream}/${d.model}`).join(" → ")
+        : entry.mode || "";
+    tr.append(el("td", null, evText));
+  } else {
+    tr.append(el("td", null, entry.client || ""));
+    tr.append(el("td", null, entry.model || ""));
+    tr.append(el("td", null, entry.upstream || ""));
+    const st = el("td", null, String(entry.status ?? ""));
+    st.className = (entry.status >= 200 && entry.status < 300) ? "status-2xx" : "status-err";
+    tr.append(st);
+    tr.append(el("td", null, entry.mode || ""));
+  }
+  // 详情列:有输入/返回文本的条目显示「详情」按钮,弹窗查看;
+  // 筛选命中详情内容时,在详情列上方给出命中片段,方便确认是哪次请求。
+  const tdD = el("td", "log-detail-cell");
+  const snippet = kw ? logMatchSnippet(entry, kw) : "";
+  if (snippet) {
+    const sp = el("pre", "log-match-snippet", snippet);
+    sp.title = snippet;
+    tdD.append(sp);
+  }
+  if (entry.input || entry.output || entry.body) {
+    const btnD = el("button", "btn small ghost", t("log_detail_btn"));
+    btnD.addEventListener("click", () => openLogDetail(entry));
+    tdD.append(btnD);
+  }
+  tr.append(tdD);
+  return tr;
+}
+
 async function refreshLogs() {
   try {
+    const list = document.getElementById("logsList");
+    // 每小时用量图:数据源是后端 get_hourly_requests(文件日志聚合),与
+    // 内存日志列表解耦——由调用方(切页/轮询)单独触发,不依赖 get_logs 成败。
+    renderHourlyUsage();
+    // 用量统计面板(独立数据源:后端聚合,不走请求日志)。
+    loadUsageStats();
+    // ---- 增量路径:有缓存时只拉新条目(3 秒轮询的主力) ----
+    if (logsCache) {
+      const inc = await invoke("get_logs_since", { afterSeq: logsCache.lastSeq });
+      if (inc && typeof inc === "object" && Array.isArray(inc.entries)) {
+        // 作废判定:客户端要增量补的区间(lastSeq 之前的部分)被后端挤出
+        // —— first_seq > lastSeq + 1 说明环里已没有客户端认识的连续起点
+        // (例:客户端 lastSeq=5,环里只剩 seq≥7 → 补不上)。仅 first_seq
+        // 前进但 ≤ lastSeq+1 时,挤掉的都是客户端已有的旧条目,缓存照用
+        // (高位流水号模型:关注连续性,不关注头部位置)。
+        if (inc.entries.length === 0 && inc.first_seq > logsCache.lastSeq + 1 && inc.last_seq > 0) {
+          logsCache = null;
+        } else if (inc.entries.length > 0) {
+          // 新条目接在缓存尾(旧→新);同步水位与环起点。
+          logsCache.entries = logsCache.entries.concat(inc.entries);
+          logsCache.lastSeq = inc.last_seq;
+          logsCache.firstSeq = inc.first_seq;
+        } else {
+          // 无新条目:只同步水位(后端环可能空转/刚清空)。
+          logsCache.lastSeq = Math.max(logsCache.lastSeq, inc.last_seq || 0);
+          // 环被清空(first_seq=0 且 last_seq=0):客户端缓存作废重新对齐。
+          if (inc.last_seq === 0 && inc.first_seq === 0 && logsCache.entries.length) {
+            logsCache = null;
+          }
+        }
+      } else if (inc === null || inc === undefined) {
+        // mock 缺 get_logs_since:回退旧全量路径(行为与旧版一致)。
+        logsCache = null;
+      }
+      if (logsCache) {
+        const kw = (document.getElementById("logsFilter")?.value || "").trim().toLowerCase();
+        const routePick = document.getElementById("logsRouteFilter")?.value || "";
+        if (kw || routePick || fileLoadedLogs.length) {
+          // 过滤中/有文件日志:整表重建(数据在本地缓存,不走 IPC)。
+          const scroller = scrollAncestorOf(list);
+          const anchor = captureLogAnchor(scroller, list);
+          renderLogsFull(fileLoadedLogs.concat(logsCache.entries), anchor);
+        } else if (inc && inc.entries.length > 0) {
+          // 无过滤:增量 DOM——新条目(时间倒序渲染 = 插表头,旧→新依次
+          // prepend 使最新一行在最上),旧行不动,视口天然稳定。
+          const tbody = list.querySelector("#logsList tbody");
+          if (tbody) {
+            for (const entry of inc.entries) {
+              if (!entry) continue;
+              tbody.prepend(buildLogRow(entry, ""));
+            }
+            // 行数超容量时从表尾(最旧)摘行,与后端环对齐。
+            const cap = 500;
+            while (tbody.children.length > cap) {
+              tbody.removeChild(tbody.lastElementChild);
+            }
+            const cnt = document.getElementById("logCount");
+            if (cnt) cnt.textContent = logsCache.entries.length + " 条";
+            syncRouteFilterOptions(logsCache.entries);
+            updateRouteHitsIncremental(inc.entries);
+          } else {
+            // 列表还是空态(此前无日志):转全量渲染。
+            const scroller = scrollAncestorOf(list);
+            const anchor = captureLogAnchor(scroller, list);
+            renderLogsFull(fileLoadedLogs.concat(logsCache.entries), anchor);
+          }
+        }
+        return;
+      }
+    }
+    // ---- 全量路径:首次/清空后/mock 缺增量命令 ----
     // mock 缺命令时 invoke 返回 null:按空列表处理(concat(null) 会静默
     // 产出 [null],让列表渲染出一条空行)。
     const logs = (await invoke("get_logs")) || [];
-    const list = document.getElementById("logsList");
+    // 渲染后尝试建立增量缓存:get_logs_since(0) 返回当前环水位(last_seq/
+    // first_seq)。真实后端两个命令都在 → 下一轮轮询起走增量;mock 只给了
+    // get_logs 时本命令返回 null → 不建缓存,轮询继续走全量(旧行为)。
+    // 缓存条目用 get_logs 的结果(同一把锁下的同一份数据,水位紧随其后,
+    // 中间插进来的新条目下一轮增量会补上——seq 水位比对保证不重不漏)。
+    try {
+      const wm = await invoke("get_logs_since", { afterSeq: 0 });
+      if (wm && typeof wm === "object" && Array.isArray(wm.entries)) {
+        logsCache = {
+          entries: logs.slice(),
+          lastSeq: wm.last_seq || 0,
+          firstSeq: wm.first_seq || 0,
+        };
+      }
+    } catch (_) { /* 建不了缓存就维持全量轮询 */ }
     // 「加载更多」从文件日志读的更早条目放头部(旧→新),内存日志接在后面
     // (后端 push 追加 = 也是旧→新):all = 纯时间升序,渲染 reverse 后整体
     // 时间倒序(最新在最上),加载的旧数据在列表底部。「清空」时一并重置。
@@ -4549,150 +4773,54 @@ async function refreshLogs() {
     // 顶部第一行可见行的「距底部序号」(新日志插在列表最前,旧行距底部
     // 序号不变,滚动锚的是内容而不是行号),重建后把它滚回原视口位置。
     const scroller = scrollAncestorOf(list);
-    let anchor = null;
-    if (scroller && scroller.scrollTop > 0) {
-      const scRect = scroller.getBoundingClientRect();
-      const prevRows = list.querySelectorAll("tbody tr");
-      for (let i = 0; i < prevRows.length; i++) {
-        if (prevRows[i].getBoundingClientRect().bottom >= scRect.top) {
-          anchor = {
-            // 距底部序号:0 = 最旧一行(表尾)。旧条目只增不减,该序号稳定。
-            fromEnd: prevRows.length - 1 - i,
-            // 行顶相对视口顶(可为负 = 行的上半截滚出视口)。
-            vp: prevRows[i].getBoundingClientRect().top - scRect.top,
-          };
-          break;
-        }
-      }
+    const anchor = captureLogAnchor(scroller, list);
+    renderLogsFull(all, anchor);
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
+// 重建前记住视口顶部第一行可见行的位置(滚动锚定,渲染后恢复)。
+function captureLogAnchor(scroller, list) {
+  if (!scroller || scroller.scrollTop <= 0) return null;
+  const scRect = scroller.getBoundingClientRect();
+  const prevRows = list.querySelectorAll("tbody tr");
+  for (let i = 0; i < prevRows.length; i++) {
+    if (prevRows[i].getBoundingClientRect().bottom >= scRect.top) {
+      return {
+        // 距底部序号:0 = 最旧一行(表尾)。旧条目只增不减,该序号稳定。
+        fromEnd: prevRows.length - 1 - i,
+        // 行顶相对视口顶(可为负 = 行的上半截滚出视口)。
+        vp: prevRows[i].getBoundingClientRect().top - scRect.top,
+      };
     }
-    list.innerHTML = "";
-    // 从日志里收集 route_hit 事件(最多 20 条),供流转图高亮。
-    // 内存日志每次都是全量返回,这里按事件内容去重后重建时间正序列表;
-    // 「加载更多」读进来的文件日志条目(route_hit)也参与。
-    const found = [];
-    for (let i = all.length - 1; i >= 0 && found.length < 20; i--) {
-      const e = all[i];
-      if (e && e.event === "route_hit" && e.route) {
-        found.unshift({
-          key: `route:${e.route}`,
+  }
+  return null;
+}
+
+// 增量路径下的 route_hit 集合维护:新条目里出现新的 route_hit 就插进
+// routeHits(保持时间正序、去重、最多 20 条),并重画流转图。
+function updateRouteHitsIncremental(newEntries) {
+  const known = new Set(routeHits.map((r) => r.key + ":" + r.time));
+  const fresh = [];
+  for (const e of newEntries) {
+    if (e && e.event === "route_hit" && e.route) {
+      const key = `route:${e.route}`;
+      const k = key + ":" + e.time;
+      if (!known.has(k)) {
+        known.add(k);
+        fresh.push({
+          key,
           route: e.route,
           time: e.time,
           targets: Array.isArray(e.targets) ? e.targets : [],
         });
       }
     }
-    routeHits = found;
+  }
+  if (fresh.length) {
+    routeHits = routeHits.concat(fresh).slice(-20);
     if (cfg) renderFlowDiagram();
-    // 路由下拉:选项 = 配置里的路由(有名字的,含分类器——分类器命中也带 route)
-    // + 日志里实际流经过的路由(route_hit,配置可能已删)。保持选中项不变。
-    syncRouteFilterOptions(all);
-    // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
-    // 路由下拉选中时叠加「route 字段 = 选中路由」过滤(请求行与事件行都带 route)。
-    const filterInput = document.getElementById("logsFilter");
-    const kw = (filterInput ? filterInput.value : "").trim().toLowerCase();
-    const routeSel = document.getElementById("logsRouteFilter");
-    const routePick = routeSel ? routeSel.value || "" : "";
-    const routeOk = (e) => !routePick || (e && e.route === routePick);
-    const shown = (kw || routePick)
-      ? all.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
-      : all.filter(Boolean);
-    document.getElementById("logCount").textContent = (kw || routePick)
-      ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(all.length))
-      : all.length + " 条";
-    // 每小时用量图:数据源是后端 get_hourly_requests(文件日志聚合),与
-    // 内存日志列表解耦——由调用方(切页/轮询)单独触发,不依赖 get_logs 成败。
-    renderHourlyUsage();
-    // 日志列表头(流转图下方)的左侧标题。
-    document.getElementById("logsListTitle").textContent = t("logs_list_title");
-    // 用量统计面板(独立数据源:后端聚合,不走请求日志)。放在 early return
-    // 之前:空日志/全被过滤时下面直接 return,不走到列表渲染,统计面板就
-    // 永远不更新。它异步渲染改变列表上方高度,但此时锚定恢复已执行完,不影响。
-    loadUsageStats();
-    if (!all.length) {
-      list.append(el("div", "hint", t("log_empty")));
-      appendLoadMoreRow(list, null);
-      return;
-    }
-    if (!shown.length) {
-      list.append(el("div", "hint", t("log_filter_none")));
-      return;
-    }
-    const table = el("table", "log-table");
-    const thead = el("thead");
-    const htr = el("tr");
-    ["log_col_time", "log_col_client", "log_col_model", "log_col_upstream", "log_col_status", "log_col_mode", "log_col_detail"].forEach(
-      (k) => htr.append(el("th", null, t(k)))
-    );
-    thead.append(htr);
-    table.append(thead);
-    const tbody = el("tbody");
-    shown
-      .slice()
-      .reverse()
-      .forEach((entry) => {
-        const tr = el("tr");
-        tr.append(el("td", null, formatTime(entry.time)));
-        // 事件类日志(route_hit / upstream_failover / classifier_hit 等):
-        // 没有常规的 协议/状态/模式 字段,在协议列显示事件名、供应商列显示路由名,
-        // 状态列显示目标摘要,让日志表能读懂数据流向。
-        if (entry.event) {
-          tr.append(el("td", null, entry.event));
-          tr.append(el("td", null, entry.model || ""));
-          tr.append(el("td", null, entry.route || entry.upstream || entry.next || ""));
-          tr.append(el("td", null, ""));
-          const evText =
-            entry.event === "route_hit" && Array.isArray(entry.targets)
-              ? entry.targets.map((d) => `${d.upstream}/${d.model}`).join(" → ")
-              : entry.mode || "";
-          tr.append(el("td", null, evText));
-        } else {
-          tr.append(el("td", null, entry.client || ""));
-          tr.append(el("td", null, entry.model || ""));
-          tr.append(el("td", null, entry.upstream || ""));
-          const st = el("td", null, String(entry.status ?? ""));
-          st.className = (entry.status >= 200 && entry.status < 300) ? "status-2xx" : "status-err";
-          tr.append(st);
-          tr.append(el("td", null, entry.mode || ""));
-        }
-        // 详情列:有输入/返回文本的条目显示「详情」按钮,弹窗查看;
-        // 筛选命中详情内容时,在详情列上方给出命中片段,方便确认是哪次请求。
-        const tdD = el("td", "log-detail-cell");
-        const snippet = kw ? logMatchSnippet(entry, kw) : "";
-        if (snippet) {
-          const sp = el("pre", "log-match-snippet", snippet);
-          sp.title = snippet;
-          tdD.append(sp);
-        }
-        if (entry.input || entry.output || entry.body) {
-          const btnD = el("button", "btn small ghost", t("log_detail_btn"));
-          btnD.addEventListener("click", () => openLogDetail(entry));
-          tdD.append(btnD);
-        }
-        tr.append(tdD);
-        tbody.append(tr);
-      });
-    table.append(tbody);
-    list.append(table);
-    // 「加载更多」按钮行:表格底部(旧端)。文件日志按需分页从这里点。
-    appendLoadMoreRow(list, shown);
-    // 重建完成:把重建前视口顶部的行滚回原视口位置,滚动不跳动。
-    // 行数变少(日志被清)时锚行不存在,自然保持顶部,不强行恢复。
-    if (anchor) {
-      const rows = list.querySelectorAll("tbody tr");
-      const sc2 = scrollAncestorOf(list);
-      const at = rows.length - 1 - anchor.fromEnd;
-      if (at >= 0 && sc2) {
-        // 相对调整:当前 scrollTop +(锚行现在的视口偏移 − 期望偏移)。
-        // 恒等于恢复到锚定时刻的位置(行当前偏移里的 scrollTop 与外层
-        // 相加时抵消),清空塌陷把 scrollTop 钳小过也一样成立。绝对赋值
-        // 只在 scrollTop 恰好被钳到 0 时碰巧正确——上方内容变高后(如
-        // 用量统计面板)清空不再钳到 0,绝对赋值会把位置写成 0,表现
-        // 为"刷新弹回顶部"。
-        sc2.scrollTop += rows[at].getBoundingClientRect().top - sc2.getBoundingClientRect().top - anchor.vp;
-      }
-    }
-  } catch (e) {
-    setStatus(String(e), true);
   }
 }
 
@@ -5058,6 +5186,8 @@ function main() {
       // 「加载更多」状态一并重置:已从文件加载的条目不再显示,可重新加载。
       fileLoadedLogs = [];
       fileLogsExhausted = false;
+      // 增量缓存作废:后端序号清零重新计数,必须全量重拉。
+      logsCache = null;
       await refreshLogs();
       setStatus(t("log_cleared"), false);
     } catch (e) {

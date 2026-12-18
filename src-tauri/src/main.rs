@@ -549,7 +549,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_status, save_config, save_upstream, get_logs, clear_logs, fetch_models,
+            get_status, save_config, save_upstream, get_logs, get_logs_since, clear_logs, fetch_models,
             detect_protocol,
             list_wifi_networks, current_wifi_ssid, get_client_configs, gateway_effective_models,
             apply_client_config, restore_client_config, list_client_backups, read_client_backup,
@@ -832,9 +832,43 @@ fn save_upstream(
 fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     match &*logs {
-        Some(list) if !list.is_empty() => Ok(list.clone()),
+        Some(ring) if !ring.entries.is_empty() => {
+            Ok(ring.entries.iter().map(|(_, e)| e.clone()).collect())
+        }
         _ => Ok(Vec::new()),
     }
+}
+
+/// 增量取日志:只返回序号大于 `afterSeq` 的条目(旧→新)+ 当前序号水位。
+///
+/// 3 秒轮询专用:内存环里条目带 (seq, entry),`after_seq = 上次 last_seq` 时
+/// IPC 只传新到的几条——此前 `get_logs` 每次全量克隆整个环(log_bodies 开着
+/// 时 500 条 × 数百 KB/条,几分钟就是 GB 级的序列化+拷贝,大请求高峰期的
+/// 内存峰值来源之一,2026-12-18 崩溃排查)。
+/// 返回 `{entries, last_seq, first_seq}`:`first_seq` = 环里最旧一条的序号,
+/// 客户端缓存的最旧序号比它小(= 后端已挤出客户端要增量补的区间)时整体
+/// 重新全量拉;`last_seq` = 环里最新序号,下轮 after_seq 传它。
+/// 测试 mock 只给 `get_logs`(本命令缺 handler 时 invoke 返回 null):前端
+/// 收到 null 回退全量刷新,行为与旧版一致。
+#[tauri::command]
+fn get_logs_since(
+    state: tauri::State<'_, AppState>,
+    after_seq: u64,
+) -> Result<serde_json::Value, String> {
+    let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
+    let empty = server::LogRing::default();
+    let ring = logs.as_ref().unwrap_or(&empty);
+    let entries: Vec<serde_json::Value> = ring
+        .entries
+        .iter()
+        .filter(|(s, _)| *s > after_seq)
+        .map(|(_, e)| e.clone())
+        .collect();
+    Ok(serde_json::json!({
+        "entries": entries,
+        "last_seq": ring.last_seq(),
+        "first_seq": ring.first_seq(),
+    }))
 }
 
 /// 清空内存日志(日志页「清空」按钮;只清内存展示,文件日志保留)。
@@ -1058,8 +1092,10 @@ fn search_logs(
     keyword: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
-    let list = match &*logs {
-        Some(l) if !l.is_empty() => l.clone(),
+    let list: Vec<Value> = match &*logs {
+        Some(ring) if !ring.entries.is_empty() => {
+            ring.entries.iter().map(|(_, e)| e.clone()).collect()
+        }
         _ => {
             // 内存日志为空时回退读文件日志尾部
             state.gateway.tail_file_logs(state.gateway.log_capacity.max(500))

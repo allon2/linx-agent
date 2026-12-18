@@ -43,7 +43,9 @@ pub struct GatewayState {
     /// 插件管理器(与插件调用方共享)。
     pub plugins: Arc<Mutex<PluginManager>>,
     /// 请求日志(GUI 展示用)。CLI 最小内存模式下不分配。
-    pub logs: Mutex<Option<Vec<Value>>>,
+    /// 条目带单调递增序号(`(seq, entry)`):`get_logs_since` 按序号增量取,
+    /// 前端 3 秒轮询不再全量克隆整个环(log_bodies 开着时 500 条 × 数百 KB)。
+    pub logs: Mutex<Option<LogRing>>,
     /// 日志容量。
     pub log_capacity: usize,
     /// 是否为最小内存模式(CLI):不记内存日志、不注册管理端点。
@@ -72,6 +74,33 @@ pub struct GatewayState {
 
 /// 客户端缓存容量上限(代理种类 × 超时档位,实际远小于此)。
 const HTTP_CLIENT_CACHE_CAP: usize = 32;
+
+/// 内存日志环:条目 + 单调递增序号。seq 从 1 起;0 表示"没有日志"。
+#[derive(Default)]
+pub struct LogRing {
+    /// 旧→新(push 尾追;挤出从头部 remove)。
+    pub entries: Vec<(u64, Value)>,
+    /// 下一条的序号。
+    pub next_seq: u64,
+}
+
+impl LogRing {
+    fn push(&mut self, entry: Value, capacity: usize) {
+        self.next_seq += 1;
+        self.entries.push((self.next_seq, entry));
+        while self.entries.len() > capacity {
+            self.entries.remove(0);
+        }
+    }
+    /// 当前最大序号(空环 = 0)。
+    pub fn last_seq(&self) -> u64 {
+        self.entries.last().map(|(s, _)| *s).unwrap_or(0)
+    }
+    /// 环里最旧一条的序号(空环 = 0)。
+    pub fn first_seq(&self) -> u64 {
+        self.entries.first().map(|(s, _)| *s).unwrap_or(0)
+    }
+}
 
 impl GatewayState {
     pub fn new(config: Config, config_path: std::path::PathBuf) -> Arc<Self> {
@@ -104,7 +133,7 @@ impl GatewayState {
             config_path: std::sync::RwLock::new(config_path.clone()),
             data_home: std::sync::RwLock::new(crate::config::data_home_dir()),
             plugins: Arc::new(Mutex::new(PluginManager::default())),
-            logs: Mutex::new(if minimal { None } else { Some(Vec::new()) }),
+            logs: Mutex::new(if minimal { None } else { Some(LogRing::default()) }),
             log_capacity: cap,
             minimal,
             file_logger,
@@ -316,8 +345,9 @@ impl GatewayState {
         self.logs_cleared
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut logs) = self.logs.lock() {
-            if let Some(list) = logs.as_mut() {
-                list.clear();
+            if let Some(ring) = logs.as_mut() {
+                ring.next_seq = 0; // 清空后序号从头:客户端缓存整体作废(前端清缓存)
+                ring.entries.clear();
             }
         }
     }
@@ -351,11 +381,8 @@ impl GatewayState {
             return;
         }
         if let Ok(mut logs) = self.logs.lock() {
-            if let Some(list) = logs.as_mut() {
-                list.push(entry);
-                while list.len() > self.log_capacity {
-                    list.remove(0);
-                }
+            if let Some(ring) = logs.as_mut() {
+                ring.push(entry, self.log_capacity);
             }
         }
     }
@@ -3088,7 +3115,15 @@ pub async fn health(State(state): State<Arc<GatewayState>>) -> Response {
 /// 网关状态(GUI 用)。
 pub async fn gateway_status(State(state): State<Arc<GatewayState>>) -> Response {
     let cfg = state.config.lock().ok();
-    let logs = state.logs.lock().ok().and_then(|l| l.clone());
+    let logs = state
+        .logs
+        .lock()
+        .ok()
+        .map(|l| {
+            l.as_ref()
+                .map(|ring| ring.entries.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>())
+        })
+        .unwrap_or(None);
     let (upstreams, routes, plugins, server): (Vec<Value>, Vec<Value>, Vec<Value>, Value) = match cfg {
         Some(c) => (
             c.upstreams
