@@ -50,6 +50,9 @@ pub struct GatewayState {
     pub minimal: bool,
     /// 按天切分的文件日志(保留 10 天)。None = 未启用。
     pub file_logger: Option<Logger>,
+    /// 逐小时请求量计数(天目录 stats.json,「每小时用量」柱状图直接读)。
+    /// 与日志同生命周期;None = 文件日志未启用(没有落盘就没有统计)。
+    pub hourly_stats: Option<crate::logfile::HourlyStats>,
     /// 最近一次配置热重载的时间(UNIX 秒)。None = 启动后未重载过。
     pub last_reload: Mutex<Option<u64>>,
     /// 用户点过「清空」后为 true:get_logs 不再回退读文件日志,直到有新请求进来。
@@ -91,6 +94,11 @@ impl GatewayState {
         } else {
             None
         };
+        // 逐小时请求量统计:跟着文件日志走(同目录同保留期);迁移数据目录时
+        // 日志目录整体搬迁,统计文件随之,无需单独处理。
+        let hourly_stats = file_logger.as_ref().map(|l| {
+            crate::logfile::HourlyStats::new(l.dir_path().to_path_buf())
+        });
         Arc::new(Self {
             config: std::sync::Mutex::new(config),
             config_path: std::sync::RwLock::new(config_path.clone()),
@@ -100,6 +108,7 @@ impl GatewayState {
             log_capacity: cap,
             minimal,
             file_logger,
+            hourly_stats,
             last_reload: Mutex::new(None),
             logs_cleared: std::sync::atomic::AtomicBool::new(false),
             sensitive_logs: Mutex::new(if minimal { None } else { Some(Vec::new()) }),
@@ -161,12 +170,15 @@ impl GatewayState {
 
     /// 当天逐小时请求量(「每小时用量」柱状图数据源)。
     ///
-    /// **从文件日志聚合,不读内存日志**——内存环重启即空,重启后上午的量就
-    /// 只剩文件里这一份(用户实测:重启后图表只剩当前小时的柱)。文件按 UTC
-    /// 天\小时切分而图表按本地天切分,本地今天 00:00 可能落在昨天那份里,所以
-    /// 今天+昨天两天都读,按条目时间戳过滤到本地 [day_start, now]。
-    /// 请求类条目 = 无 `event` 字段(常规请求行)或 `event = route_hit`
-    /// (一次转发的标记行);其余事件流水不计,与前端旧口径一致。
+    /// **优先读天目录 stats.json**(2026-12-18 起 record_log 落盘的逐小时
+    /// 计数):图表每 3 秒刷新一次,此前每次都全量扫两天日志行(小时文件
+    /// 几十 MB 时纯浪费);现在只读一个几 KB 的计数字典。统计文件缺失
+    /// (升级前的历史天)才回退扫日志行,口径不变。
+    /// 文件按 UTC 天\小时切分而图表按本地天切分,本地今天 00:00 可能落在
+    /// 昨天那份里,所以今天+昨天两天都取,按条目时间戳过滤到本地
+    /// [day_start, now]。请求类条目 = 无 `event` 字段(常规请求行)或
+    /// `event = route_hit`(一次转发的标记行);其余事件流水不计,与前端
+    /// 旧口径一致。
     ///
     /// 返回 `{"day_start": 秒, "hours": [h0,h1,...], "total": n}`(hours 长度
     /// = 已过小时数,含当前小时);`day_start`/`now` 为本地当天 00:00 与当前
@@ -181,49 +193,82 @@ impl GatewayState {
         let mut buckets = vec![0u64; hours];
         let mut total = 0u64;
         let dir = self.log_dir();
-        // 今天 + 昨天(UTC 天)两天的日志;旧版单文件/归档档在 read_day_text
-        // 内部兼容。
+        // 今天 + 昨天(UTC 天)两天的统计/日志;旧版单文件/归档档在
+        // read_day_text 内部兼容。
         let today = now / 86400;
-        for day in [today.saturating_sub(1), today] {
-            let text = logfile::read_day_text(&dir, day);
-            for line in text.lines() {
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                // 条目在 msg 字段里;time 在 msg 内部(请求日志条目自带 time)。
-                let msg = match v.get("msg") {
-                    Some(m) => m,
-                    None => continue,
-                };
-                // 请求类过滤:无 event(常规请求行)或 event == route_hit。
-                let ev = msg.get("event").and_then(|e| e.as_str());
-                if let Some(e) = ev {
-                    if e != "route_hit" {
+        // 路径 1:两天都有 stats.json → 直接按小时键累计(不计日志行)。
+        let stats_today = crate::logfile::read_day_stats(&dir, today);
+        let stats_yesterday = crate::logfile::read_day_stats(&dir, today.saturating_sub(1));
+        if stats_today.is_some() || stats_yesterday.is_some() {
+            for stats in [stats_yesterday, stats_today] {
+                let Some(stats) = stats else { continue };
+                for (utc_hour, count) in stats.iter() {
+                    // 小时键 = UTC 整点;day_start 也整点对齐(前端传的
+                    // 本地 00:00),常见时区整点/半点偏移下该 UTC 小时
+                    // 要么整段落进某个本地小时桶,要么完全不沾边。
+                    // 整点归属:桶序号 = (小时起点 - day_start) / 3600,
+                    // 负数/越界(超出当前小时数)丢弃。
+                    let t0 = (utc_hour * 3600) as i64;
+                    let ds = day_start as i64;
+                    if t0 + 3600 <= ds || t0 > now as i64 {
                         continue;
                     }
-                }
-                // time 格式:"t<unix秒>"(请求日志条目统一由 now_iso 生成)。
-                let t = msg
-                    .get("time")
-                    .and_then(|t| t.as_str())
-                    .and_then(|s| s.strip_prefix('t'))
-                    .and_then(|s| s.parse::<u64>().ok());
-                let Some(t) = t else { continue };
-                if t < day_start || t > now {
-                    continue;
-                }
-                let idx = ((t - day_start) / 3600) as usize;
-                if idx < hours {
-                    buckets[idx] += 1;
-                    total += 1;
+                    let idx = ((t0 - ds) / 3600) as usize;
+                    if idx < hours {
+                        buckets[idx] += count;
+                        total += count;
+                    }
                 }
             }
+            json!({
+                "day_start": day_start,
+                "hours": buckets,
+                "total": total,
+            })
+        } else {
+            // 路径 2(回退):没有统计文件(升级前的历史天/统计被手删)——
+            // 按旧口径扫日志行。
+            for day in [today.saturating_sub(1), today] {
+                let text = crate::logfile::read_day_text(&dir, day);
+                for line in text.lines() {
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    // 条目在 msg 字段里;time 在 msg 内部(请求日志条目自带 time)。
+                    let msg = match v.get("msg") {
+                        Some(m) => m,
+                        None => continue,
+                    };
+                    // 请求类过滤:无 event(常规请求行)或 event == route_hit。
+                    let ev = msg.get("event").and_then(|e| e.as_str());
+                    if let Some(e) = ev {
+                        if e != "route_hit" {
+                            continue;
+                        }
+                    }
+                    // time 格式:"t<unix秒>"(请求日志条目统一由 now_iso 生成)。
+                    let t = msg
+                        .get("time")
+                        .and_then(|t| t.as_str())
+                        .and_then(|s| s.strip_prefix('t'))
+                        .and_then(|s| s.parse::<u64>().ok());
+                    let Some(t) = t else { continue };
+                    if t < day_start || t > now {
+                        continue;
+                    }
+                    let idx = ((t - day_start) / 3600) as usize;
+                    if idx < hours {
+                        buckets[idx] += 1;
+                        total += 1;
+                    }
+                }
+            }
+            json!({
+                "day_start": day_start,
+                "hours": buckets,
+                "total": total,
+            })
         }
-        json!({
-            "day_start": day_start,
-            "hours": buckets,
-            "total": total,
-        })
     }
 
     /// 重新从磁盘加载配置并替换内存配置(GUI 保存通知 / mtime 轮询触发)。
@@ -278,6 +323,23 @@ impl GatewayState {
         // 文件日志:两种模式都写。
         if let Some(logger) = &self.file_logger {
             logger.info(entry.clone());
+        }
+        // 逐小时请求量统计:与「每小时用量」图表同口径(无 event 的常规请求
+        // 行 / event=route_hit 各计一笔——一次转发两条都记,与旧扫日志算法
+        // 的计数一致)。UTC 小时为键,图表按本地天过滤时换算。
+        let is_request_entry = entry
+            .get("event")
+            .and_then(|e| e.as_str())
+            .map(|e| e == "route_hit")
+            .unwrap_or(true);
+        if is_request_entry {
+            if let Some(stats) = &self.hourly_stats {
+                let hour = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() / 3600)
+                    .unwrap_or(0);
+                stats.bump(hour);
+            }
         }
         // 内存日志:仅 GUI 模式。
         if self.minimal {

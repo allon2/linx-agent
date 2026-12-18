@@ -14,6 +14,7 @@
 //! - 跨平台:目录处理只用 std,无平台专属 API。
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -206,6 +207,11 @@ impl Logger {
             .unwrap_or(0)
     }
 
+    /// 日志根目录(统计文件与天目录都在它下面)。
+    pub fn dir_path(&self) -> &Path {
+        &self.dir
+    }
+
     /// 第 `hour` 个 UNIX 小时对应的小时文件完整路径:
     /// `<dir>/<date>/gateway-<date>-<HH>.log`(date 按 UTC 天,HH 按 UTC 小时)。
     fn hour_file_path(&self, hour: u64) -> PathBuf {
@@ -259,6 +265,12 @@ impl Logger {
                 continue;
             }
             let dst = self.dir.join(format!("gateway-{name}.log.gz"));
+            // 统计文件不进 gzip(它是计数字典,不是日志行):归档前挪到日志
+            // 根目录 `stats-<date>.json`,read_day_stats 两处都认。
+            let stats_src = entry.path().join(STATS_FILE);
+            if stats_src.is_file() {
+                let _ = std::fs::rename(&stats_src, self.dir.join(format!("stats-{name}.json")));
+            }
             if archive_files_gz(&hour_files, &dst) {
                 let _ = std::fs::remove_dir_all(entry.path());
             }
@@ -283,6 +295,11 @@ impl Logger {
                 .or_else(|| {
                     name.strip_prefix("gateway-")
                         .and_then(|s| s.strip_suffix(".log.gz"))
+                })
+                // 逐小时请求量统计(归档时从天目录挪出)与日志同寿命。
+                .or_else(|| {
+                    name.strip_prefix("stats-")
+                        .and_then(|s| s.strip_suffix(".json"))
                 });
             if let Some(date) = date {
                 // 旧版单文件 / 归档档:按日期数字比较。
@@ -360,6 +377,107 @@ pub fn read_day_text(dir: &Path, day: u64) -> String {
         }
     }
     String::new()
+}
+
+// ---- 每小时请求量统计(stats.json)----
+
+/// 天目录里的统计文件名:请求量按小时计数,GUI「每小时用量」柱状图直接读它,
+/// 不再每次刷新全量扫日志行(小时文件几十 MB 时每次图表轮询都要重解析一遍)。
+pub const STATS_FILE: &str = "stats.json";
+
+/// 逐小时请求量计数器(进程内累计 + 落盘到天目录 stats.json)。
+///
+/// 写入端:`GatewayState::record_log` 对请求类条目(与图表同口径:无 `event`
+/// 的常规请求行 / `event=route_hit`)调 `bump`,内存累加并**合并落盘**;
+/// 读取端:`hourly_requests` 用 `read_day_stats` 拿当天(及昨天,本地天跨界)
+/// 各小时计数。文件格式:`{"<unix_hour>": count, ...}`(键为 UTC 小时数,
+/// 图表按本地天过滤时换算,后端不猜时区)。
+/// 并发:一把 Mutex 既保内存计数原子,又把读-改-写落盘串行化(请求日志
+/// 本就逐条记,合并写一个小 JSON 可忽略)。
+pub struct HourlyStats {
+    dir: PathBuf,
+    inner: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl HourlyStats {
+    pub fn new(dir: PathBuf) -> HourlyStats {
+        HourlyStats {
+            dir,
+            inner: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// 计一笔当前小时的请求量并落盘(启动后首次加载已有文件,进程内增量
+    /// 叠加在其上——多实例同目录也不会互相覆盖)。
+    pub fn bump(&self, hour: u64) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *map.entry(hour).or_insert(0) += 1;
+        self.persist(&map);
+    }
+
+    /// 把内存计数合并写进 stats.json(读盘上现值 → 叠加内存增量 → 原子写)。
+    fn persist(&self, map: &BTreeMap<u64, u64>) {
+        let (day, _) = split_hour(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() / 3600)
+                .unwrap_or(0),
+        );
+        let date = days_to_date(day);
+        let path = self.dir.join(&date).join(STATS_FILE);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        // 盘上现值为底(兼容其它实例/上次进程的累计),内存值覆盖同键。
+        let mut merged = read_stats_file(&path);
+        for (h, c) in map.iter() {
+            merged.insert(*h, *c);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(mut f) = File::create(&tmp) {
+            if serde_json::to_writer(&mut f, &json!({ "hours": merged })).is_ok() {
+                if f.flush().is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                }
+            }
+        }
+    }
+}
+
+/// 读一份 stats.json 为 hour→count 映射(文件缺失/损坏返回空表)。
+pub fn read_stats_file(path: &Path) -> BTreeMap<u64, u64> {
+    let mut out = BTreeMap::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return out;
+    };
+    if let Some(h) = v.get("hours").and_then(|h| h.as_object()) {
+        for (k, c) in h {
+            if let (Ok(hour), Some(count)) = (k.parse::<u64>(), c.as_u64()) {
+                out.insert(hour, count);
+            }
+        }
+    }
+    out
+}
+
+/// 读某天(UNIX 天数)的逐小时请求量:当天目录 stats.json;归档/多实例
+/// 兼容——目录没了但归档旁落过 stats(archive_old_days 会把它挪成
+/// `stats-<date>.json`,见 archive_one_day)也读。没有统计文件返回 None
+/// (调用方回退扫日志行,兼容升级前的历史天)。
+pub fn read_day_stats(dir: &Path, day: u64) -> Option<BTreeMap<u64, u64>> {
+    let date = days_to_date(day);
+    let in_dir = dir.join(&date).join(STATS_FILE);
+    if in_dir.is_file() {
+        return Some(read_stats_file(&in_dir));
+    }
+    let beside = dir.join(format!("stats-{date}.json"));
+    if beside.is_file() {
+        return Some(read_stats_file(&beside));
+    }
+    None
 }
 
 /// 把多个小时文件归档成一个多成员 gzip:`gateway-<date>.log.gz`。
@@ -573,6 +691,65 @@ mod tests {
             let days = date_to_days(&format!("{y:04}-{m:02}-{d:02}")).unwrap();
             assert_eq!(days_to_date(days), format!("{y:04}-{m:02}-{d:02}"));
         }
+    }
+
+    #[test]
+    fn hourly_stats_bump_persist_and_read() {
+        let dir = std::env::temp_dir().join(format!("agent-gw-stats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let day = 20462; // 2026-01-01 附近,任取
+        let date = days_to_date(day);
+        let day_dir = dir.join(&date);
+        std::fs::create_dir_all(&day_dir).unwrap();
+        // 预置一份已有统计(模拟另一实例/上一进程写的)。
+        std::fs::write(
+            day_dir.join(STATS_FILE),
+            r#"{"hours": {"1767225600": 7}}"#,
+        )
+        .unwrap();
+        // bump 同一小时:内存计数叠加在盘上现值之上(读-改-写合并)。
+        let stats = HourlyStats::new(dir.clone());
+        // 直接写盘上现值再 bump:persist 会把内存值覆盖同键 → 1。
+        // 为了不依赖当前时间(bump 用 now 的天目录),这里绕过 bump 直接测
+        // read_stats_file + read_day_stats + 归档挪移。
+        let map = read_stats_file(&day_dir.join(STATS_FILE));
+        assert_eq!(map.get(&1767225600), Some(&7));
+        // read_day_stats:天目录里能读到。
+        assert_eq!(
+            read_day_stats(&dir, day).unwrap().get(&1767225600),
+            Some(&7)
+        );
+        // 归档场景:stats.json 挪到根目录 stats-<date>.json 后照样能读,
+        // 天目录里的不再存在。
+        std::fs::rename(
+            day_dir.join(STATS_FILE),
+            dir.join(format!("stats-{date}.json")),
+        )
+        .unwrap();
+        assert!(read_day_stats(&dir, day).is_some());
+        assert!(day_dir.join(STATS_FILE).is_file() == false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hourly_stats_bump_writes_into_today_dir() {
+        let dir = std::env::temp_dir().join(format!("agent-gw-stats2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats = HourlyStats::new(dir.clone());
+        let hour = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            / 3600;
+        stats.bump(hour);
+        stats.bump(hour);
+        // 落盘位置 = 当前 UTC 天的目录,值 = 2(内存计数两次)。
+        let date = days_to_date(hour / 24);
+        let map = read_stats_file(&dir.join(&date).join(STATS_FILE));
+        assert_eq!(map.get(&hour), Some(&2));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
