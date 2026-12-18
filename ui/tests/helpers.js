@@ -76,6 +76,8 @@ export const tauriInitScript = (mock = {}) => {
             if (cmd === 'get_usage_stats') {
               return { total: { name: '', requests: 0, errors: 0, input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0, body_bytes: 0, duration_ms: 0, cost_usd: 0, priced: 0 }, by_day: [], by_key: [], by_model: [] };
             }
+            // 「加载更多」(文件日志分页):默认兜底 = 没有更早的文件日志。
+            if (cmd === 'get_file_logs_before') return [];
             return null;
           },
         },

@@ -556,7 +556,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, set_data_dir
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -816,21 +816,19 @@ fn save_upstream(
 /// 优先返回本进程内存日志;为空时回退读当天的文件日志——GUI 与 `agent serve`
 /// 是两个进程,若端口被 serve(最小内存模式,不写内存日志)占用,请求日志只落
 /// 文件,GUI 从这里照样能看到请求与 route_hit 事件(数据流转图依赖它)。
+/// 请求日志列表(日志页「请求列表」)。
+///
+/// **只返回内存保留的日志**(2026-12-18 起):此前内存为空时自动回退读
+/// 当天文件尾(最多几百条)——加载页/切页时都要全量解析文件,页面上还
+/// 一次性铺开大列表。现在文件日志改按需加载:列表底部「加载更多」按钮,
+/// 点一次从文件读 10 条(`get_file_logs_before`)。
+/// 用户刚点过「清空」:不回退,清空后界面保持空,直到有新请求进来。
 #[tauri::command]
 fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     match &*logs {
         Some(list) if !list.is_empty() => Ok(list.clone()),
-        // 用户刚点过「清空」:不回退读文件,否则清空后界面立刻被文件日志填回来。
-        _ if state
-            .gateway
-            .logs_cleared
-            .load(std::sync::atomic::Ordering::Relaxed) =>
-        {
-            Ok(Vec::new())
-        }
-        // 内存日志为空(可能没流量,也可能端口被 serve 占着):读文件日志尾部。
-        _ => Ok(state.gateway.tail_file_logs(state.gateway.log_capacity.max(500))),
+        _ => Ok(Vec::new()),
     }
 }
 
@@ -839,6 +837,62 @@ fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>,
 fn clear_logs(state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.gateway.clear_logs();
     Ok(())
+}
+
+/// 「加载更多」:从文件日志读**更早**的请求日志(每次 `count` 条)。
+///
+/// 日志页默认只展示内存保留的日志;点「加载更多」才按需从文件读更早的
+/// 一批(2026-12-18 起,`get_logs` 不再自动回退全量文件尾)。`before` =
+/// 当前已显示最旧一条的 time(unix 秒);0 = 从最新开始(首次加载)。
+/// 返回 ≤ `count` 条(新→旧排列,前端直接 prepend 到列表头部/旧端)。
+/// 读今天 + 昨天(UTC 天)两天的文件,兼容归档档与旧版单文件。
+#[tauri::command]
+fn get_file_logs_before(
+    state: tauri::State<'_, AppState>,
+    before: u64,
+    count: u32,
+) -> Result<Vec<serde_json::Value>, String> {
+    let count = count.clamp(1, 200) as usize;
+    let dir = state.gateway.log_dir_public();
+    let today = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() / 86400)
+        .unwrap_or(0);
+    // 昨天 + 今天(本地天跨界时更早的行在昨天那份里);顺序 = 旧→新。
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    for day in [today.saturating_sub(1), today] {
+        let text = logfile::read_day_text(&dir, day);
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if let Some(msg) = v.get("msg") {
+                all.push(msg.clone());
+            }
+        }
+    }
+    // 过滤:time < before(首次 before=0 全要)。time 格式 "t<unix秒>"。
+    let time_of = |v: &serde_json::Value| -> Option<u64> {
+        v.get("time")
+            .and_then(|t| t.as_str())
+            .and_then(|s| s.strip_prefix('t'))
+            .and_then(|s| s.parse::<u64>().ok())
+    };
+    let mut older: Vec<serde_json::Value> = if before > 0 {
+        all.into_iter()
+            .filter(|v| time_of(v).map(|t| t < before).unwrap_or(false))
+            .collect()
+    } else {
+        all
+    };
+    // 取最旧的窗口:列表是旧→新,尾部 = 最新;「加载更多」要**比 before 更旧**
+    // 的一批,取 older 的头部 count 条(旧→新),返回时反转成新→旧(前端
+    // prepend 后与内存日志列表顺序一致)。
+    if older.len() > count {
+        older.drain(count..);
+    }
+    older.reverse();
+    Ok(older)
 }
 
 /// 「每小时用量」柱状图数据:从文件日志聚合当天逐小时请求量。

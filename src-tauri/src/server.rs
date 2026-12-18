@@ -153,12 +153,12 @@ impl GatewayState {
         out
     }
 
-    /// 日志目录(配置 `logging.dir`,未配置回落默认;文件日志关闭时也返回默认——
-    /// 关闭只影响新写入,历史文件仍可读)。
+    /// 日志目录(配置 `logging.dir`,未配置回落默认;文件日志关闭时也返回配置
+    /// 目录——关闭只影响新写入,历史文件仍可读,「加载更多」还依赖它)。
     fn log_dir(&self) -> std::path::PathBuf {
         let cfg = self.config.lock().map(|c| c.clone());
         match cfg {
-            Ok(c) if c.logging.file_enabled => c
+            Ok(c) => c
                 .logging
                 .dir
                 .as_ref()
@@ -166,6 +166,11 @@ impl GatewayState {
                 .unwrap_or_else(default_log_dir),
             _ => default_log_dir(),
         }
+    }
+
+    /// 日志目录公开版(「加载更多」命令用:文件日志关闭时也允许读历史)。
+    pub fn log_dir_public(&self) -> std::path::PathBuf {
+        self.log_dir()
     }
 
     /// 当天逐小时请求量(「每小时用量」柱状图数据源)。

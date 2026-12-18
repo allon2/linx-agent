@@ -4472,10 +4472,56 @@ function syncRouteFilterOptions(logs) {
   if (sel.value !== keep) sel.value = ""; // 选中项已不在候选里:回退全部。
 }
 
+// 「加载更多」(文件日志按需分页):内存日志有限,更早的记录在文件里。
+// 默认只展示内存保留的日志;点「加载更多」每次从文件读 10 条 prepend 到
+// 列表旧端。fileLoadedLogs = 已从文件加载的条目(旧→新),3 秒重建时
+// 与内存日志拼接;全部读完(返回不足 10 条)后按钮收起。
+// 「清空日志」重置:清空后重新从内存积累,已加载的文件条目也不再显示。
+let fileLoadedLogs = [];
+let fileLogsExhausted = false;
+
+// 把「加载更多」行拼到列表底部。`currentShown` = 当前过滤后的列表
+// (null = 列表为空);文件没有更早记录时收起按钮(只在从未点过时提示)。
+function appendLoadMoreRow(list, currentShown) {
+  if (fileLogsExhausted) return;
+  const row = el("div", "logs-load-more");
+  const btn = el("button", "btn small ghost", t("logs_load_more"));
+  btn.addEventListener("click", () => loadMoreFileLogs(currentShown));
+  row.append(btn);
+  list.append(row);
+}
+
+// 点「加载更多」:以当前最旧一条的 time 为界,从文件日志再读 10 条更早的,
+// prepend 进 fileLoadedLogs 并立即重建列表。返回不足 10 条 = 文件读尽,
+// 收起按钮。
+async function loadMoreFileLogs(currentShown) {
+  const oldest = currentShown && currentShown.length ? currentShown[0] : null;
+  const before = logTimeSecs(oldest && oldest.time) || 0;
+  try {
+    const batch = await invoke("get_file_logs_before", { before, count: 10 });
+    if (!Array.isArray(batch) || batch.length === 0) {
+      fileLogsExhausted = true;
+    } else {
+      // 后端返回新→旧(与内存日志同序,logs[0] = 最新):更旧的一批接在
+      // fileLoadedLogs 尾部,拼进 all 时仍保持新→旧总序。
+      fileLoadedLogs = fileLoadedLogs.concat(batch);
+      if (batch.length < 10) fileLogsExhausted = true;
+    }
+    await refreshLogs();
+  } catch (e) {
+    setStatus(String(e), true);
+  }
+}
+
 async function refreshLogs() {
   try {
-    const logs = await invoke("get_logs");
+    // mock 缺命令时 invoke 返回 null:按空列表处理(concat(null) 会静默
+    // 产出 [null],让列表渲染出一条空行)。
+    const logs = (await invoke("get_logs")) || [];
     const list = document.getElementById("logsList");
+    // 「加载更多」从文件日志读的更早条目接在内存日志后面(同为新→旧序),
+    // 拼成完整列表;3 秒重建时保留(点按钮加载的一批不因轮询而丢)。
+    const all = logs.concat(fileLoadedLogs);
     // 列表每 3 秒全量重建:清空瞬间内容高度塌掉,滚动容器(.content)的
     // scrollTop 被钳到 0,表现为"往下滚动会弹回最上面"。重建前记住视口
     // 顶部第一行可见行的「距底部序号」(新日志插在列表最前,旧行距底部
@@ -4499,10 +4545,11 @@ async function refreshLogs() {
     }
     list.innerHTML = "";
     // 从日志里收集 route_hit 事件(最多 20 条),供流转图高亮。
-    // 内存日志每次都是全量返回,这里按事件内容去重后重建时间正序列表。
+    // 内存日志每次都是全量返回,这里按事件内容去重后重建时间正序列表;
+    // 「加载更多」读进来的文件日志条目(route_hit)也参与。
     const found = [];
-    for (let i = logs.length - 1; i >= 0 && found.length < 20; i--) {
-      const e = logs[i];
+    for (let i = all.length - 1; i >= 0 && found.length < 20; i--) {
+      const e = all[i];
       if (e && e.event === "route_hit" && e.route) {
         found.unshift({
           key: `route:${e.route}`,
@@ -4516,7 +4563,7 @@ async function refreshLogs() {
     if (cfg) renderFlowDiagram();
     // 路由下拉:选项 = 配置里的路由(有名字的,含分类器——分类器命中也带 route)
     // + 日志里实际流经过的路由(route_hit,配置可能已删)。保持选中项不变。
-    syncRouteFilterOptions(logs);
+    syncRouteFilterOptions(all);
     // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
     // 路由下拉选中时叠加「route 字段 = 选中路由」过滤(请求行与事件行都带 route)。
     const filterInput = document.getElementById("logsFilter");
@@ -4525,11 +4572,11 @@ async function refreshLogs() {
     const routePick = routeSel ? routeSel.value || "" : "";
     const routeOk = (e) => !routePick || (e && e.route === routePick);
     const shown = (kw || routePick)
-      ? logs.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
-      : logs.filter(Boolean);
+      ? all.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
+      : all.filter(Boolean);
     document.getElementById("logCount").textContent = (kw || routePick)
-      ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(logs.length))
-      : logs.length + " 条";
+      ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(all.length))
+      : all.length + " 条";
     // 每小时用量图:数据源是后端 get_hourly_requests(文件日志聚合),与
     // 内存日志列表解耦——由调用方(切页/轮询)单独触发,不依赖 get_logs 成败。
     renderHourlyUsage();
@@ -4539,8 +4586,9 @@ async function refreshLogs() {
     // 之前:空日志/全被过滤时下面直接 return,不走到列表渲染,统计面板就
     // 永远不更新。它异步渲染改变列表上方高度,但此时锚定恢复已执行完,不影响。
     loadUsageStats();
-    if (!logs.length) {
+    if (!all.length) {
       list.append(el("div", "hint", t("log_empty")));
+      appendLoadMoreRow(list, null);
       return;
     }
     if (!shown.length) {
@@ -4603,6 +4651,8 @@ async function refreshLogs() {
       });
     table.append(tbody);
     list.append(table);
+    // 「加载更多」按钮行:表格底部(旧端)。文件日志按需分页从这里点。
+    appendLoadMoreRow(list, shown);
     // 重建完成:把重建前视口顶部的行滚回原视口位置,滚动不跳动。
     // 行数变少(日志被清)时锚行不存在,自然保持顶部,不强行恢复。
     if (anchor) {
@@ -4983,6 +5033,9 @@ function main() {
   document.getElementById("clearLogsBtn").addEventListener("click", async () => {
     try {
       await invoke("clear_logs");
+      // 「加载更多」状态一并重置:已从文件加载的条目不再显示,可重新加载。
+      fileLoadedLogs = [];
+      fileLogsExhausted = false;
       await refreshLogs();
       setStatus(t("log_cleared"), false);
     } catch (e) {

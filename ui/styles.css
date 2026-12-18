@@ -1624,6 +1624,13 @@ svg.flow-links {
   border-collapse: collapse;
 }
 
+/* 「加载更多」行(日志列表底部,文件日志按需分页入口)。 */
+.logs-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 8px 0 4px;
+}
+
 .log-table th,
 .log-table td {
   text-align: left;
