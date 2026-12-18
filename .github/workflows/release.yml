@@ -1,26 +1,26 @@
 # 多平台打版 + 发布 Release + 同步 CNB 镜像
 #
 # 用法:推送到 main 即打版;推 build-* 标签或手动触发同样有效。
-# 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物(产物名里的
-# X.Y = Cargo.toml 的 major.minor,不写死):
-#   - windows-amd64:  linx-agent-X.Y.<ts>-windows-amd64.exe  (免安装,与其他平台
-#                      同款带平台后缀命名;内置自更新器按平台后缀挑资产,无后缀
-#                      历史包由兼容分支识别)
-#                      + linx-agent-X.Y.<ts>-windows-amd64-setup.exe (NSIS 安装包,
-#                      覆盖运行即升级;安装到 %LOCALAPPDATA%\linx-agent 免管理员)
-#   - windows-arm64:  linx-agent-X.Y.<ts>-windows-arm64.exe   (x64 runner 交叉编译,免安装)
-#                      + linx-agent-X.Y.<ts>-windows-arm64-setup.exe (NSIS 安装包:
-#                      安装器进程 x86-unicode(ARM64 Windows 仿真运行),应用目标
-#                      arm64;2026-12-15 起在 CI 验证出包)
-#   - macos-arm64:    linx-agent-X.Y.<ts>-macos-arm64.dmg     (Apple Silicon)
-#   - macos-x64:      linx-agent-X.Y.<ts>-macos-x64.dmg       (Intel,交叉编译)
-#   - linux-amd64:    linx-agent-X.Y.<ts>-linux-amd64.AppImage / .deb
-#   - linux-arm64:    linx-agent-X.Y.<ts>-linux-arm64.AppImage / .deb (原生 ARM64 runner:
+# 6 平台矩阵编译,构建成功后自动创建 GitHub Release 并上传产物。
+# **发布资产名不含版本号**(2026-12-18 用户要求):linx-agent-<平台>[-<架构>][-setup].<ext>
+#   - windows-amd64:  linx-agent-windows-amd64.exe        (免安装)
+#                      + linx-agent-windows-amd64-setup.exe (NSIS 安装包,覆盖运行即升级;
+#                        安装到 %LOCALAPPDATA%\linx-agent 免管理员)
+#   - windows-arm64:  linx-agent-windows-arm64.exe        (x64 runner 交叉编译,免安装)
+#                      + linx-agent-windows-arm64-setup.exe
+#   - macos-arm64:    linx-agent-macos-arm64.dmg          (Apple Silicon)
+#   - macos-x64:      linx-agent-macos-x64.dmg            (Intel,交叉编译)
+#   - linux-amd64:    linx-agent-linux-amd64.AppImage / .deb
+#   - linux-arm64:    linx-agent-linux-arm64.AppImage / .deb (原生 ARM64 runner:
 #                      ubuntu-24.04-arm,公共仓库免费;此前 x86 交叉编译 + qemu 打包
 #                      因 multiarch 求解器脆弱——runner 镜像一升级 arm64 依赖树就装不上)
+# 固定名 linx-agent-latest-linux-amd64.AppImage 照旧(--clobber 覆盖,供固定链接引用)。
 #
 # 版本号沿用项目约定 <major.minor>.<编译时间 yyyymmddhhmmss 编译机本地时间>
 # (major.minor 读 Cargo.toml,时间戳 build.rs 注入;**两段都不写死**)。
+# **资产名无版本后版本号唯一来源 = release tag**(v<major.minor>.<ts>):各平台
+# build job 输出 ts,release job 聚合取最大;自更新器从 tag 解析时间戳比新旧,
+# 下载落盘仍按 exe 内编译标记改名(第二道防线,机制不变)。
 # 注意三点:
 # 1. 时区:云端 runner 默认 UTC,而 UTC 时间戳比同刻北京时间小 8 小时,自更新器按
 #    数字比新旧会把 CI 包判成旧版。Windows 用 tzutil 设中国时区(GetTimeZoneInformation
