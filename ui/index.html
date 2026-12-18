@@ -196,8 +196,12 @@
                  分开写是因为 applyI18n 按 data-i18n 整写 textContent,复用
                  同一个 span 会在切语言时把 JS 填的版本号冲掉。 -->
             <div class="card update-card update-downloaded-card" id="downloadedRow">
+              <!-- 下载中提示**独占一行**(在状态条上方):「发现新版本…正在后台
+                   下载」与状态条文案是两件事,挤一行会互相顶(状态条右侧还有
+                   按钮),用户要求单独一行。终态(完成/失败/打开页面)由
+                   refreshDownloadedRow 清掉。 -->
+              <span class="hint hidden" id="downloadedDlHint"></span>
               <div class="udc-row">
-                <span class="hint hidden" id="downloadedDlHint"></span>
                 <span class="hint" id="downloadedPlaceholder" data-i18n="downloaded_none"></span>
                 <span class="hint hidden" id="downloadedVersion"></span>
                 <span class="spacer"></span>
