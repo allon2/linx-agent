@@ -94,6 +94,10 @@ jobs:
   build:
     name: 打版 (${{ matrix.platform }})
     needs: prepare
+    # 各平台实际编译时间戳(AGENT_BUILD_TS_OVERRIDE 统一给值,输出给 release
+    # job 聚合取最大——发布资产名无版本号后,版本号只能从这里/tag 来)。
+    outputs:
+      ts: ${{ steps.collect.outputs.ts }}
     strategy:
       fail-fast: false
       matrix:
@@ -251,36 +255,34 @@ jobs:
           fi
 
       # ts 取自 postbuild 生成的带版本号副本(源 = exe 里的 agent-build-ts 标记);
-      # 版本前缀(major.minor)不写死:产物名用通配匹配,变体名用 prepare 的 mm 重排。
+      # 发布资产名**不含版本号**(2026-12-18 用户要求,GitHub Assets 页面更清爽)
+      # ——版本号改从 release tag 解析,ts 输出给 release job 聚合。
+      # 版本前缀(major.minor)不写死:产物名用通配匹配。
       - name: 收集产物
+        id: collect
         shell: bash
-        env:
-          MM: ${{ needs.prepare.outputs.mm }}
         run: |
           mkdir -p dist
           if [ -n "$TRIPLE" ]; then td="src-tauri/target/$TRIPLE/release"; else td="src-tauri/target/release"; fi
           ver=$(ls -t "$td" | grep -E '^linx-agent-[0-9]+\.[0-9]+\.[0-9]+(\.exe)?$' | head -1)
           ts=$(echo "$ver" | grep -oE '[0-9]{14}' | head -1)
           echo "平台 $RUNNER_OS / $TRIPLE → $ver (ts=$ts)"
+          echo "ts=$ts" >> "$GITHUB_OUTPUT"
+          # 发布名 = <bin>[-<平台>[-<架构>]][-setup].<扩展名>,无版本段。
+          # SUFFIX 形如 "-windows-amd64"(见 job 顶部定义),互不冲突。
           if [ "$RUNNER_OS" = "Windows" ]; then
-            # 全部按 <bin>-<mm>.<ts><suffix>.exe 约定重排(自更新器按平台后缀挑
-            # 资产):历史上 windows-amd64 发无后缀规范包、windows-arm64 也发
-            # 同名文件,merge-multiple 合并互相覆盖(ARM64 曾覆盖 x64,x64 机器
-            # 装上 spawn 报 os error 216)——统一带平台后缀后文件名互不相同,
-            # 覆盖问题从根上消除。本机本地更新包(自搬迁/下载落盘名)仍是无
-            # 后缀格式,由更新器兼容分支识别,不受影响。
-            cp "$td/$ver" "dist/linx-agent-$MM.$ts$SUFFIX.exe"
+            cp "$td/$ver" "dist/linx-agent$SUFFIX.exe"
             # NSIS 安装包(windows-amd64 原生 + windows-arm64 交叉都出;
-            # postbuild --setup 已重排为 <bin>-<mm>.<ts>-setup.exe,重排回
-            # 带平台后缀的发布名——SUFFIX 含平台,两平台产物名不冲突)。
+            # postbuild --setup 已重排为 <bin>-<mm>.<ts>-setup.exe,重排成
+            # 无版本的发布名——SUFFIX 含平台,两平台产物名不冲突)。
             if ls "$td/bundle/nsis/"*-setup.exe >/dev/null 2>&1; then
-              cp "$td/bundle/nsis/"linx-agent-*.exe "dist/linx-agent-$MM.$ts$SUFFIX-setup.exe"
+              cp "$td/bundle/nsis/"linx-agent-*.exe "dist/linx-agent$SUFFIX-setup.exe"
             fi
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            cp "$td/bundle/dmg/"*.dmg "dist/linx-agent-$MM.$ts$SUFFIX.dmg"
+            cp "$td/bundle/dmg/"*.dmg "dist/linx-agent$SUFFIX.dmg"
           else
-            cp "$td/bundle/appimage/"*.AppImage "dist/linx-agent-$MM.$ts$SUFFIX.AppImage"
-            cp "$td/bundle/deb/"*.deb "dist/linx-agent-$MM.$ts$SUFFIX.deb"
+            cp "$td/bundle/appimage/"*.AppImage "dist/linx-agent$SUFFIX.AppImage"
+            cp "$td/bundle/deb/"*.deb "dist/linx-agent$SUFFIX.deb"
           fi
           ls -l dist
 
@@ -296,7 +298,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
-      # 发布的 tag(供 sync-cnb job 复用——ts 是 release 内部算出的最大平台时间戳)。
+      # 发布的 tag(供 sync-cnb job 复用——ts 是各平台编译时间戳的最大值)。
       tag: v${{ needs.prepare.outputs.mm }}.${{ steps.ver.outputs.ts }}
     steps:
       - uses: actions/checkout@v5
@@ -311,16 +313,19 @@ jobs:
       - name: 计算版本号(取各平台编译时间戳最大值)
         id: ver
         run: |
-          ts=$(ls dist | grep -oE '[0-9]{14}' | sort | tail -1)
+          # 发布资产名不含版本号(2026-12-18):ts 从各 build job 的输出聚合
+          # (矩阵 job outputs 聚合成对象 {platform: ts},取值里最大的)。
+          ts=$(echo '${{ toJSON(needs.build.outputs.ts) }}' \
+            | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{const o=JSON.parse(s);const v=Object.values(o).filter(Boolean).map(Number);console.log(v.length?Math.max(...v):'')})")
           echo "ts=$ts" >> "$GITHUB_OUTPUT"
+          if [ -z "$ts" ]; then echo "各平台未输出编译时间戳" >&2; exit 1; fi
 
       # 固定名产物:linx-agent-latest-linux-amd64.AppImage(每次 --clobber 覆盖)。
       # 供 `.github/actions/start-gateway` composite action 与其他 workflow 用
-      # `releases/latest/download/<固定名>` 引用——带版本号的文件名没法写进固定链接。
+      # `releases/latest/download/<固定名>` 引用。
       - name: 准备固定名产物
         run: |
-          src=$(ls dist/linx-agent-[0-9]*.[0-9]*.[0-9]*-linux-amd64.AppImage | head -1)
-          cp "$src" dist/linx-agent-latest-linux-amd64.AppImage
+          cp dist/linx-agent-linux-amd64.AppImage dist/linx-agent-latest-linux-amd64.AppImage
           ls -l dist/linx-agent-latest*
 
       - name: 生成 Release 说明(英文优先 + 中文对照 + 最近修改)
@@ -417,9 +422,10 @@ jobs:
             echo "Built from commit $SHA"
           } > notes.md
           # 资产直链占位符替换:表格里的下载链接指向本 Release 的资产
-          # (releases/download/<tag>/<文件名>,文件名里带版本号,tag 与资产
-          # 版本号同源)。放在 heredoc 之后统一替换,表内 URL 不写死。
-          asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/linx-agent-${TAG#v}"
+          # (releases/download/<tag>/<文件名>;**文件名不含版本号**(2026-12-18),
+          # 版本在 tag 里——URL 里的 tag 已带版本,链接天然逐版唯一)。
+          # 放在 heredoc 之后统一替换,表内 URL 不写死。
+          asset_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/linx-agent"
           sed -i "s|__ASSET_URL__|$asset_url|g" notes.md
 
       - name: 创建 Release 并上传产物

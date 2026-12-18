@@ -72,18 +72,6 @@ pub fn runtime_dir() -> PathBuf {
     base_home_dir().join("app")
 }
 
-/// 当前 exe 是否在 cargo 编译产物目录里(target\release / target\debug)。
-pub fn in_target_build_dir() -> bool {
-    let Ok(exe) = current_exe() else {
-        return false;
-    };
-    let p = exe.to_string_lossy().to_lowercase();
-    p.contains("target\\release")
-        || p.contains("target/release")
-        || p.contains("target\\debug")
-        || p.contains("target/debug")
-}
-
 /// 当前运行的 exe 是否为带版本号的常驻文件(新约定下的常态)。
 pub fn running_versioned() -> bool {
     current_exe()
@@ -272,12 +260,18 @@ pub fn relocate_out_of_target() -> bool {
         return false;
     };
     let versioned_self = is_versioned_exe_file(&exe);
-    // 已是带版本号的常驻文件,或不在 target 目录也不在旧运行目录:无事可做。
-    // 旧运行目录判定放这里:只有「不带版本号 + 不在 target」才可能是旧版拉起的。
-    let in_legacy_dir = exe.starts_with(runtime_dir());
-    if versioned_self || (!in_target_build_dir() && !in_legacy_dir) {
+    // 已是带版本号的常驻文件:无事可做(运行版本 = 更新包,常态)。
+    if versioned_self {
         return false;
     }
+    // 入口不带版本号 → 一律自搬迁(release 构建):target 产物目录(cargo
+    // 编出后直接跑)、**安装目录**(NSIS setup 装到 Program Files 后快捷
+    // 方式启动——此前只在 target/旧运行目录搬迁,安装目录场景漏掉,目录里
+    // 永远只有无版本的 linx-agent.exe,「常驻文件=更新包」的约定失效,
+    // 2026-12-18 用户反馈"release 的文件中不包含版本号")、以及任何别处
+    // 摆着的入口副本。旧运行目录场景特殊:dest 用 --from 指的启动来源目录
+    // (自愈回真正该常驻的地方)。
+    let in_legacy_dir = exe.starts_with(runtime_dir());
     // 搬迁目标目录:target 产物目录(常态)/ 旧目录场景 = 启动来源所在目录。
     let dest_dir = if in_legacy_dir {
         let from_dir = launch_from()
@@ -885,20 +879,17 @@ fn is_cnb_url(url: &str) -> bool {
 /// 本机本地更新包都是该格式。
 fn asset_matches_platform(name: &str) -> bool {
     let lower = name.to_lowercase();
-    let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
+    let prefix = format!("{APP_BIN_NAME}-");
     let Some(rest) = lower.strip_prefix(&prefix) else {
         return false;
     };
-    // 版本号 = 前导十进制数字(不能找第一个 '.':平台后缀场景里那是扩展名的点)。
-    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 {
-        return false;
-    }
-    // 剩余部分形如 "-windows-amd64.exe" / ".exe" / "-macos-arm64.dmg"。
-    let tail = &rest[digits_len..];
+    // 平台后缀(含架构,如 -windows-amd64)与扩展名照常匹配;**版本号段可
+    // 选**(2026-12-18 起发布资产名不含版本号,版本从 release tag 解析;
+    // 历史发布/本地包仍带 `0.0.<数字>` 段)——版本段与平台后缀之间只可能
+    // 是数字和点,把后缀之前的部分整体校验为「空或纯数字点串」即可同时
+    // 认两种格式,不需要逐字符猜版本段的边界。
     let plat = platform_asset_tag();
     let arch = arch_asset_tag();
-    // 完整平台后缀 = <plat>-<arch>(如 -windows-amd64 / -macos-arm64)。
     let full = format!("{plat}-{arch}");
     let ext = match std::env::consts::OS {
         "windows" => ".exe",
@@ -906,11 +897,33 @@ fn asset_matches_platform(name: &str) -> bool {
         "linux" => ".appimage",
         _ => return false,
     };
-    if !tail.ends_with(ext) {
+    // stem = 后缀+扩展名之前的部分:
+    //   新格式 "windows-amd64-setup" / 旧格式 "0.0.2026...-windows-amd64"
+    //   历史无后缀规范包 "0.0.2026..."(stem 全数字点)。没有扩展名后缀 → 不匹配。
+    let Some(stem) = rest.strip_suffix(ext) else {
+        return false;
+    };
+    let stem = stem.to_string();
+    if stem.is_empty() {
         return false;
     }
-    let stem = &tail[..tail.len() - ext.len()];
-    stem.is_empty() || stem == full
+    // 无平台后缀(历史规范包):stem 必须纯数字点("0.0.<ts>")。
+    // 带平台后缀:以 "-<plat>" 结尾(或 "-<plat>-setup" 等)。stem 去掉版本
+    // 段后可能是 "windows-amd64"(平台标签自带的 '-' 已随 suffix 剥掉)。
+    if stem == full || stem == full.trim_start_matches('-') {
+        return true;
+    }
+    let full_l = full.to_string();
+    if let Some(head) = stem
+        .strip_suffix(&full_l)
+        .or_else(|| stem.strip_suffix(full_l.trim_start_matches('-')))
+    {
+        // setup 变体/纯后缀;head = 版本段(可空)。
+        let head = head.strip_suffix('-').unwrap_or(head);
+        return head.is_empty() || head.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    }
+    // 无平台后缀的 stem:纯数字点 = 历史规范包(同架构)。
+    stem.bytes().all(|b| b.is_ascii_digit() || b == b'.') && !stem.is_empty()
 }
 
 /// 查 GitHub 最新 Release 并返回当前平台的更新资产(URL + 文件名 + 版本时间戳)。
@@ -965,6 +978,11 @@ fn latest_asset(
     let rel: serde_json::Value = resp
         .json()
         .map_err(|e| format!("解析版本信息失败: {e}"))?;
+    // 版本时间戳从 **release tag**(v0.0.<14位编译时间>)解析——发布资产名
+    // 已不含版本号(2026-12-18),tag 是版本唯一来源。旧 tag/无法解析的
+    // tag 按无新版处理(拿不到版本就无从比较,不能盲目下载)。
+    let tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("");
+    let tag_ts = tag_build_ts(tag).ok_or_else(|| format!("release tag 里没有版本时间戳: {tag}"))?;
     let assets = rel
         .get("assets")
         .and_then(|a| a.as_array())
@@ -977,10 +995,10 @@ fn latest_asset(
             Some((name, url))
         })
         .collect();
-    match pick_asset(cur_ts, &list) {
-        Some((url, name, pick)) => Ok((url.to_string(), name.to_string(), pick)),
+    match pick_asset(cur_ts, tag_ts, &list) {
+        Some((url, name)) => Ok((url.to_string(), name.to_string(), (tag_ts, true))),
         None => {
-            // 有本平台资产但时间戳都不比当前新 = 已是最新,不是错误
+            // 有本平台资产但版本不比当前新 = 已是最新,不是错误
             // (NO_NEWER_SENTINEL,check_for_update 转成 Ok(None));
             // 连平台资产都没有才是真错误(发布不完整)。
             if has_platform_asset(&list) {
@@ -992,8 +1010,34 @@ fn latest_asset(
     }
 }
 
+/// 从 release tag(`v0.0.<14位编译时间>` / 兼容无 v 前缀与 build- 前缀)
+/// 解析编译时间戳:在 tag 里找**第一个恰好 14 位**的连续数字段(两侧都不是
+/// 数字,避免把 v0.0.20261218150333 里的 "0" 与时间戳连读)。
+fn tag_build_ts(tag: &str) -> Option<u64> {
+    let b = tag.as_bytes();
+    let mut i = 0;
+    while i + 14 <= b.len() {
+        if !b[i].is_ascii_digit() {
+            i += 1;
+            continue;
+        }
+        // 找到数字起点:向后数连续数字长度。
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j - i == 14 {
+            return tag[i..j].parse().ok();
+        }
+        i = j; // 连续数字段不是 14 位,跳到下一段
+    }
+    None
+}
+
 /// 资产列表里是否存在本平台的更新包样式(不带时间戳新旧判断):
-/// `<bin>-<mm>.<数字>[<平台后缀>]<平台扩展名>`。
+/// `<bin>[版本段][-<平台>[-<任意架构>]]<平台扩展名>`(版本段可选;架构
+/// 不限——跨架构资产存在同样说明 release 是完整的;setup 安装包排除——
+/// 它不是自更新载体)。
 fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
     let plat = platform_asset_tag();
     let ext = match std::env::consts::OS {
@@ -1002,17 +1046,24 @@ fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
         "linux" => ".appimage",
         _ => return false,
     };
-    let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
     assets.iter().any(|(name, _)| {
         let lower = name.to_lowercase();
-        if !lower.starts_with(&prefix) || !lower.ends_with(ext) {
+        let Some(rest) = lower.strip_prefix(&format!("{APP_BIN_NAME}-")) else {
             return false;
-        }
-        // 剥掉版本时间戳(前导数字)后,剩余 = 空(无后缀的历史发布/本地包)/ 平台后缀。
-        let body = &lower[prefix.len()..lower.len() - ext.len()];
-        let digits = body.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let stem = &body[digits..];
-        stem.is_empty() || stem == plat || stem.starts_with(&format!("{plat}-"))
+        };
+        lower.ends_with(ext)
+            && !lower.contains("-setup")
+            && {
+                let stem = &rest[..rest.len() - ext.len()];
+                // 去掉版本段(纯数字点串,可空)后 = 空 / "<plat>" / "<plat>-<arch>"。
+                let head = stem
+                    .trim_start_matches(|c: char| c.is_ascii_digit() || c == '.')
+                    .trim_start_matches('-');
+                let plat_name = plat.trim_start_matches('-');
+                head.is_empty()
+                    || head == plat_name
+                    || head.starts_with(&format!("{plat_name}-"))
+            }
     })
 }
 
@@ -1022,41 +1073,44 @@ fn has_platform_asset(assets: &[(&str, &str)]) -> bool {
 /// 比当前新;多个匹配取时间最新的,**同时间戳优先带本机架构后缀的变体**(如
 /// `-windows-amd64`),无后缀包只作兜底(历史发布/本地包格式;早期 CI 曾因
 /// 同名规范包互相覆盖装错架构,下载后的映像头校验是第二道防线)。
+/// 从资产列表里挑当前平台的更新包:(url, name)。
+///
+/// 规则:名字匹配当前平台(`linx-agent[版本段][平台后缀].<平台扩展名>`,
+/// 版本段可选——2026-12-18 起发布资产名不含版本号)。**新旧比较不再看资产
+/// 名**(发布名无版本;历史名里的时间戳也只是同名同版本的重复产物),
+/// 由调用方从 release tag 解析出编译时间戳传入 `tag_ts`,与当前版本比较。
+/// 多个匹配优先带本机架构后缀的变体(如 `-windows-amd64`),无后缀包只作
+/// 兜底(历史发布/本地包格式;下载后的映像头校验是第二道防线)。
 fn pick_asset<'a>(
     cur_ts: u64,
+    tag_ts: u64,
     assets: &[(&'a str, &'a str)],
-) -> Option<(&'a str, &'a str, (u64, bool))> {
+) -> Option<(&'a str, &'a str)> {
+    if tag_ts <= cur_ts {
+        return None;
+    }
     let plat = platform_asset_tag();
     let arch = arch_asset_tag();
     let explicit_tag = format!("{plat}-{arch}");
-    let mut best: Option<(&str, &str, (u64, bool))> = None;
+    let mut best: Option<(&str, &str, bool)> = None;
     for (name, url) in assets {
         if name.is_empty() || url.is_empty() || !asset_matches_platform(name) {
             continue;
         }
-        // 资产名里的版本时间戳 = 前导十进制数字(与 asset_matches_platform 同一解析)。
-        let digits: String = name[format!("{APP_BIN_NAME}-{}", version_prefix()).len()..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit())
-            .collect();
-        let Ok(ts) = digits.parse::<u64>() else {
-            continue;
-        };
-        if ts <= cur_ts {
+        // setup 安装包不用于自更新(免安装包优先;NSIS 装的入口自己会搬迁)。
+        if name.to_lowercase().contains("-setup") {
             continue;
         }
         let explicit_arch = name.to_lowercase().contains(&explicit_tag);
         let better = match best.as_ref() {
             None => true,
-            Some((_, _, (b_ts, b_explicit))) => {
-                ts > *b_ts || (ts == *b_ts && explicit_arch && !*b_explicit)
-            }
+            Some((_, _, b_explicit)) => explicit_arch && !*b_explicit,
         };
         if better {
-            best = Some((url, name, (ts, explicit_arch)));
+            best = Some((url, name, explicit_arch));
         }
     }
-    best
+    best.map(|(url, name, _)| (url, name))
 }
 
 /// 处理配置的更新地址:GitHub Releases / CNB Releases 页面地址 → 查最新发布
@@ -1198,35 +1252,50 @@ fn cnb_web_latest_asset(
         .pointer("/props/pageProps/initialState/slug/repo/index/releasesInfo/releases")
         .and_then(|a| a.as_array())
         .ok_or_else(|| "CNB 页面数据里没有 release 列表(页面可能改版)".to_string())?;
-    // 列表页是 snake_case(tag_ref/size_in_byte),详情页是 camelCase——只用
-    // 列表页,资产只需要 name + path 两个字段。
-    let mut list: Vec<(&str, &str)> = Vec::new();
+    // 列表页是 snake_case(tag_ref/size_in_byte),详情页是 camelCase——只用列表页。
+    // **逐 release 处理**(2026-12-18 起资产名不含版本号,版本从各自 tag_ref
+    // 解析,不能再把所有 release 的资产摊平混在一起):按列表顺序(新→旧)
+    // 找第一条**带本平台资产**的 release,用它的 tag_ref 解析版本时间戳,
+    // 在该 release 的资产里挑本平台的更新包。
+    let mut saw_platform_asset = false;
     for rel in releases {
         let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) else {
             continue;
         };
-        for a in assets {
-            if let (Some(name), Some(path)) = (
-                a.get("name").and_then(|v| v.as_str()),
-                a.get("path").and_then(|v| v.as_str()),
-            ) {
+        let list: Vec<(&str, &str)> = assets
+            .iter()
+            .filter_map(|a| {
+                let name = a.get("name").and_then(|v| v.as_str())?;
+                let path = a.get("path").and_then(|v| v.as_str())?;
                 // path 是站点绝对路径(/owner/repo/-/releases/download/...),拼站点根。
-                if path.starts_with('/') {
-                    list.push((name, path));
-                }
+                path.starts_with('/').then(|| (name, path))
+            })
+            .collect();
+        if list.iter().any(|(name, _)| asset_matches_platform(name)) {
+            saw_platform_asset = true;
+        } else {
+            // 空资产/没有本平台资产:被中断的发布占住 latest 时跳过它继续往前翻。
+            if !list.is_empty() {
+                continue;
             }
+            continue;
+        }
+        let tag_ref = rel.get("tag_ref").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(tag_ts) = tag_build_ts(tag_ref) else {
+            continue; // tag 无版本号(异常 release),看下一条
+        };
+        if tag_ts <= cur_ts {
+            // 这条不比当前新:列表按新→旧排,后面只会更旧——直接按"已是最新"收。
+            return Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"));
+        }
+        if let Some((path, name)) = pick_asset(cur_ts, tag_ts, &list) {
+            return Ok((format!("https://cnb.cool{path}"), name.to_string()));
         }
     }
-    match pick_asset(cur_ts, &list) {
-        Some((path, name, _pick)) => Ok((format!("https://cnb.cool{path}"), name.to_string())),
-        None => {
-            // 同 latest_asset 的语义:有平台资产但都不比当前新 = 已是最新。
-            if has_platform_asset(&list) {
-                Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"))
-            } else {
-                Err("线上没有当前平台的更新产物".to_string())
-            }
-        }
+    if saw_platform_asset {
+        Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"))
+    } else {
+        Err("线上没有当前平台的更新产物".to_string())
     }
 }
 
@@ -2281,34 +2350,42 @@ mod tests {
             .pointer("/props/pageProps/initialState/slug/repo/index/releasesInfo/releases")
             .and_then(|a| a.as_array())
             .expect("实测指针路径应能取到 releases");
+        // 模拟 cnb_web_latest_asset 的逐 release 处理:空 release 跳过,
+        // 带平台资产的 release 用各自 tag_ref 解析 ts。
         let mut list: Vec<(&str, &str)> = Vec::new();
+        let mut tag_ts = None;
         for rel in releases {
             let Some(assets) = rel.get("assets").and_then(|a| a.as_array()) else {
                 continue;
             };
-            for a in assets {
-                if let (Some(name), Some(path)) = (
-                    a.get("name").and_then(|v| v.as_str()),
-                    a.get("path").and_then(|v| v.as_str()),
-                ) {
-                    if path.starts_with('/') {
-                        list.push((name, path));
-                    }
-                }
+            let collected: Vec<(&str, &str)> = assets
+                .iter()
+                .filter_map(|a| {
+                    let name = a.get("name").and_then(|v| v.as_str())?;
+                    let path = a.get("path").and_then(|v| v.as_str())?;
+                    path.starts_with('/').then(|| (name, path))
+                })
+                .collect();
+            if collected.is_empty() {
+                continue;
+            }
+            let tref = rel.get("tag_ref").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(ts) = tag_build_ts(tref) {
+                tag_ts = Some(ts);
+                list = collected;
+                break;
             }
         }
-        // 空 release 被跳过;两条资产(本平台 + 异平台)都进收集列表,
-        // 平台过滤交给 pick_asset。
         assert_eq!(list.len(), 2, "空 release 跳过,两条资产都收集");
+        assert_eq!(tag_ts, Some(old));
         // pick_asset 从收集列表里能挑出比当前新的包;URL 拼站点根由
         // cnb_web_latest_asset 做(联网逻辑不在单测覆盖),这里验证 path 原样。
-        let pick = pick_asset(cur, &list).expect("应有可选资产");
+        let pick = pick_asset(cur, old, &list).expect("应有可选资产");
         assert!(
             pick.0.starts_with("/o/r/-/releases/download/"),
             "path 应是站点绝对路径,实际 {}",
             pick.0
         );
-        assert_eq!(pick.2, (old, true));
     }
 
     #[test]
@@ -2523,14 +2600,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// GitHub 资产挑选:只认本平台+比当前新的;同时间戳优先显式架构变体
-    /// (无后缀规范包曾被交叉架构 job 覆盖)。非本平台资产一律不挑。
+    /// GitHub 资产挑选:只认本平台(tag 时间戳比当前新);同 tag 内优先
+    /// 显式架构变体(无后缀规范包曾被交叉架构 job 覆盖)。非本平台资产、
+    /// setup 安装包一律不挑。2026-12-18 起发布资产名不含版本号,版本从
+    /// release tag 传参。
     #[test]
     fn pick_asset_prefers_explicit_arch() {
         fn refs<'a>(v: &'a [(String, &'a str)]) -> Vec<(&'a str, &'a str)> {
             v.iter().map(|(n, u)| (n.as_ref(), *u)).collect()
         }
-        let mm = version_prefix();
         let cur = 20_261_212_000_000_u64;
         let new = 20_261_212_184_250_u64;
         let plat = match std::env::consts::OS {
@@ -2544,74 +2622,109 @@ mod tests {
             "macos" => ".dmg",
             _ => ".appimage",
         };
-        // 复现实际事故:无后缀包(实为交叉架构产物)与显式架构变体同 ts。
+        // 复现实际事故:无后缀包(实为交叉架构产物)与显式架构变体同 tag。
+        // **新版资产名无版本段**;带版本段的旧格式也认(历史发布)。
         let assets: Vec<(String, &str)> = vec![
             (
-                format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"),
+                format!("linx-agent-{new}{plat}-{arch}{ext}"),
                 "https://x/variant",
             ),
-            (format!("linx-agent-{mm}{new}{ext}"), "https://x/plain"),
+            (format!("linx-agent-{new}{ext}"), "https://x/plain"),
         ];
-        let pick = pick_asset(cur, &refs(&assets)).expect("应有候选");
-        assert_eq!(pick.1, format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"));
-        assert_eq!(pick.2, (new, true));
+        let pick = pick_asset(cur, new, &refs(&assets)).expect("应有候选");
+        assert_eq!(pick.1, format!("linx-agent-{new}{plat}-{arch}{ext}"));
 
         // 只有无后缀包时也挑它(兜底)。
         let only_plain: Vec<(String, &str)> =
-            vec![(format!("linx-agent-{mm}{new}{ext}"), "https://x/plain")];
-        let pick2 = pick_asset(cur, &refs(&only_plain)).expect("无后缀包兜底也应挑中");
-        assert_eq!(pick2.2, (new, false));
+            vec![(format!("linx-agent-{new}{ext}"), "https://x/plain")];
+        let pick2 = pick_asset(cur, new, &refs(&only_plain)).expect("无后缀包兜底也应挑中");
+        assert_eq!(pick2.1, format!("linx-agent-{new}{ext}"));
 
         // 异构架构变体(-<plat>-<other-arch>)不挑。
         let other_arch = if arch == "amd64" { "arm64" } else { "amd64" };
         let wrong: Vec<(String, &str)> = vec![(
-            format!("linx-agent-{mm}{new}{plat}-{other_arch}{ext}"),
+            format!("linx-agent-{new}{plat}-{other_arch}{ext}"),
             "https://x/wrong",
         )];
-        assert!(pick_asset(cur, &refs(&wrong)).is_none());
+        assert!(pick_asset(cur, new, &refs(&wrong)).is_none());
 
-        // 不比当前新的不挑。
-        let old: Vec<(String, &str)> = vec![(format!("linx-agent-{mm}{cur}{ext}"), "https://x/old")];
-        assert!(pick_asset(cur, &refs(&old)).is_none());
+        // setup 安装包不挑(自更新用免安装包;NSIS 是给用户手动装的)。
+        let setup: Vec<(String, &str)> = vec![(
+            format!("linx-agent-{new}{plat}-{arch}-setup{ext}"),
+            "https://x/setup",
+        )];
+        assert!(pick_asset(cur, new, &refs(&setup)).is_none());
 
-        // 更新时间戳的无后缀包 beats 旧时间戳的显式变体(时间优先)。
-        let newer_plain: Vec<(String, &str)> = vec![
-            (format!("linx-agent-{mm}{new}{ext}"), "https://x/plain"),
+        // tag 时间戳不比当前新的不挑。
+        let old: Vec<(String, &str)> = vec![(format!("linx-agent-{new}{ext}"), "https://x/old")];
+        assert!(pick_asset(cur, cur, &refs(&old)).is_none());
+
+        // 同 tag 里显式架构变体 beats 无后缀兜底(同版本时)。
+        let both: Vec<(String, &str)> = vec![
+            (format!("linx-agent-{new}{ext}"), "https://x/plain"),
             (
-                format!("linx-agent-{mm}{cur}{plat}-{arch}{ext}"),
+                format!("linx-agent-{new}{plat}-{arch}{ext}"),
                 "https://x/variant",
             ),
         ];
-        let pick3 = pick_asset(cur, &refs(&newer_plain)).expect("应有候选");
-        assert_eq!(pick3.2, (new, false));
+        let pick3 = pick_asset(cur, new, &refs(&both)).expect("应有候选");
+        assert_eq!(pick3.1, format!("linx-agent-{new}{plat}-{arch}{ext}"));
+
+        // **带版本段的历史资产名也认**(兼容旧 release)。
+        let mm = version_prefix();
+        let legacy: Vec<(String, &str)> = vec![(
+            format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"),
+            "https://x/legacy",
+        )];
+        let pick4 = pick_asset(cur, new, &refs(&legacy)).expect("历史格式也应挑中");
+        assert_eq!(pick4.1, format!("linx-agent-{mm}{new}{plat}-{arch}{ext}"));
+    }
+
+    /// release tag 解析版本时间戳:v0.0.<14位>(含 refs/tags/ 前缀、无 v、
+    /// build- 前缀都能取到 14 位段);非 14 位数字返回 None。
+    #[test]
+    fn tag_ts_parsing() {
+        assert_eq!(tag_build_ts("v0.0.20261218150333"), Some(20261218150333));
+        assert_eq!(
+            tag_build_ts("refs/tags/v0.0.20261218150333"),
+            Some(20261218150333)
+        );
+        assert_eq!(tag_build_ts("0.0.20261218150333"), Some(20261218150333));
+        assert_eq!(tag_build_ts("v1.2.3"), None);
+        assert_eq!(tag_build_ts("v0.0.2026121"), None); // 不足 14 位
+        assert_eq!(tag_build_ts(""), None);
     }
 
     /// 平台资产存在性(「已是最新」与「发布不完整」的区分依据):
-    /// 无后缀包(历史发布/本地包格式)/带平台后缀的变体都算;别的平台、
+    /// 无版本号发布名(新)/无后缀历史包/带平台后缀的变体都算;别的平台、
     /// 安装包、别的 bin 名不算。
     #[test]
     fn platform_asset_presence() {
-        let mm = version_prefix();
         let plat = platform_asset_tag();
+        let arch = arch_asset_tag();
         let ext = match std::env::consts::OS {
             "windows" => ".exe",
             "macos" => ".dmg",
             _ => ".appimage",
         };
         let ok = |n: &str| has_platform_asset(&[(n, "https://x")]);
-        // 无后缀包与显式平台变体都算本平台资产。
-        assert!(ok(&format!("linx-agent-{mm}20261213120000{ext}")));
-        assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-amd64{ext}")));
-        assert!(ok(&format!("linx-agent-{mm}20261213120000{plat}-arm64{ext}")));
+        // 新发布名(无版本号)与显式平台变体都算本平台资产。
+        assert!(ok(&format!("linx-agent{plat}-{arch}{ext}")));
+        assert!(ok(&format!("linx-agent{plat}-arm64{ext}")));
+        // 带版本段的历史发布名也算。
+        assert!(ok(&format!(
+            "linx-agent-0.0.20261213120000{plat}-{arch}{ext}"
+        )));
+        assert!(ok("linx-agent-0.0.20261213120000.exe"));
+        // setup 安装包不算(自更新不用它)。
+        assert!(!ok(&format!("linx-agent{plat}-{arch}-setup{ext}")));
         // 别的平台(扩展名不同)不算。
         let wrong_ext = match std::env::consts::OS {
             "windows" => ".dmg",
             "macos" => ".appimage",
             _ => ".exe",
         };
-        assert!(!ok(&format!(
-            "linx-agent-{mm}20261213120000{wrong_ext}"
-        )));
+        assert!(!ok(&format!("linx-agent{wrong_ext}")));
         // 别的 bin 名 / 完全不相关文件不算。
         assert!(!ok("agent-0.0.20261213120000.exe"));
         assert!(!ok("readme.txt"));
