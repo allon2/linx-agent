@@ -4522,11 +4522,17 @@ async function loadMoreFileLogs(currentShown) {
     const batch = await invoke("get_file_logs_before", { before, count: 10 });
     if (!Array.isArray(batch) || batch.length === 0) {
       fileLogsExhausted = true;
+      // 按钮读尽后消失,给出原因(不然看起来像按钮坏了——2026-12-18 用户反馈
+      // "没加载更多按钮了":文件里本就没有比内存环更旧的行)。
+      setStatus(t("logs_load_more_none"), false);
     } else {
       // 后端返回新→旧(本批内);fileLoadedLogs 维持**旧→新**总序:新一批
       // (比已加载的更旧)反转后 prepend 到头部。
       fileLoadedLogs = batch.slice().reverse().concat(fileLoadedLogs);
-      if (batch.length < 10) fileLogsExhausted = true;
+      if (batch.length < 10) {
+        fileLogsExhausted = true;
+        setStatus(t("logs_load_more_end"), false);
+      }
     }
     await refreshLogs();
   } catch (e) {

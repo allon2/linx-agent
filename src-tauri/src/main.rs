@@ -924,11 +924,12 @@ fn get_file_logs_before(
     } else {
         all
     };
-    // 取最旧的窗口:列表是旧→新,尾部 = 最新;「加载更多」要**比 before 更旧**
-    // 的一批,取 older 的头部 count 条(旧→新),返回时反转成新→旧(前端
-    // prepend 后与内存日志列表顺序一致)。
+    // 列表是旧→新;「加载更多」要**紧挨 before 之前**的一批(不是最旧的一批
+    // ——取头部会让用户每点一次都跳到最远古,中间的永远加载不到):取
+    // older 尾部 count 条(其中最新的 = 最接近 before),返回时反转成新→旧
+    // (前端 prepend 后与内存日志列表顺序一致)。
     if older.len() > count {
-        older.drain(count..);
+        older.drain(..older.len() - count);
     }
     older.reverse();
     Ok(older)

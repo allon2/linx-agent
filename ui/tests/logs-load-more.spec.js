@@ -187,3 +187,48 @@ test('清空日志:重置分页状态,重新点加载还能读文件', async ({ 
   // 再点加载:又能读到文件(分页状态重置,按钮回来了)。
   await expect(page.locator('.logs-load-more button')).toBeVisible();
 });
+
+// 读尽反馈(2026-12-18):文件里没有更早记录时按钮消失要有原因提示——
+// 真实场景:内存环 500 条的第一条恰好是文件第二行,文件里比它更旧的只有
+// 一行无 time 的 config_reload,点「加载更多」返回 0 条,按钮无声消失像坏了。
+test('读尽:返回 0 条时按钮消失并提示"没有更早的记录"', async ({ page }) => {
+  await loadPage(page, { get_logs: memLogs(10) });
+  await setMock(page, {
+    get_logs: memLogs(10),
+    get_file_logs_before: async () => [],
+  });
+  await openLogs(page);
+  const btn = page.locator('.logs-load-more button');
+  await btn.click();
+  // 按钮消失 + 状态栏给原因。
+  await expect(page.locator('.logs-load-more')).toHaveCount(0);
+  await expect(page.locator('#statusText')).toContainText('没有更早的记录');
+});
+
+test('读尽:返回不足 10 条时加载进列表并提示"已加载到最早"', async ({ page }) => {
+  await loadPage(page, { get_logs: memLogs(10) });
+  await setMock(page, {
+    get_logs: memLogs(10),
+    get_file_logs_before: async () => {
+      const B = Math.floor(Date.now() / 1000);
+      const arr = [];
+      for (let i = 0; i < 4; i++) {
+        arr.push({
+          time: 't' + (B - 100 - i),
+          client: 'claude-code',
+          model: 'gpt-file-' + i,
+          upstream: 'up',
+          status: 200,
+          mode: 'forward',
+        });
+      }
+      return arr;
+    },
+  });
+  await openLogs(page);
+  const btn = page.locator('.logs-load-more button');
+  await btn.click();
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(14);
+  await expect(page.locator('.logs-load-more')).toHaveCount(0);
+  await expect(page.locator('#statusText')).toContainText('已加载到最早');
+});
