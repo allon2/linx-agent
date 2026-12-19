@@ -70,6 +70,11 @@ pub struct GatewayState {
     /// 缓存后,同一上游的后续请求复用 keep-alive 连接。
     /// 容量上限 `HTTP_CLIENT_CACHE_CAP`,超出后整表清空(上游数量个位数,实际到不了)。
     http_clients: Mutex<HashMap<(String, u64), reqwest::Client>>,
+    /// 「每小时用量」图表缓存(10 秒 TTL):无统计文件的天要走**全量扫两天
+    /// 日志行**的回退路径(几百 MB 日志时秒级),而前端每 3 秒刷新一次图表——
+    /// 不缓存的话日志页会持续吃满 IO(表现为窗口"未响应")。键 = day_start,
+    /// 值 = (到期 unix 秒, 结果)。
+    hourly_cache: std::sync::Mutex<Option<(u64, u64, Value)>>,
 }
 
 /// 客户端缓存容量上限(代理种类 × 超时档位,实际远小于此)。
@@ -143,6 +148,7 @@ impl GatewayState {
             sensitive_logs: Mutex::new(if minimal { None } else { Some(Vec::new()) }),
             usage: UsageStore::new(Some(crate::usage::default_usage_dir()), usage_days),
             http_clients: Mutex::new(HashMap::new()),
+            hourly_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -219,6 +225,28 @@ impl GatewayState {
     /// 时间的 unix 秒,由调用方(GUI 前端)传入——本机进程,前端时钟即本机
     /// 时区,后端不猜时区。
     pub fn hourly_requests(&self, day_start: u64, now: u64) -> Value {
+        // 10 秒 TTL 缓存:前端 3 秒一刷,回退路径(无统计文件)全量扫两天
+        // 日志行太贵——10 秒内直接复用上次结果。
+        if let Ok(guard) = self.hourly_cache.lock() {
+            if let Some((cached_ds, expires, cached)) = guard.as_ref() {
+                if *cached_ds == day_start && now < *expires {
+                    return cached.clone();
+                }
+            }
+        }
+        let computed = self.hourly_requests_uncached(day_start, now);
+        if let Ok(mut guard) = self.hourly_cache.lock() {
+            // 实际过期时间按真实时钟取(参数 now 是前端视角,可能落后)。
+            let wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(now);
+            *guard = Some((day_start, wall + 10, computed.clone()));
+        }
+        computed
+    }
+
+    fn hourly_requests_uncached(&self, day_start: u64, now: u64) -> Value {
         let hours = if now > day_start {
             ((now - day_start) / 3600 + 1) as usize
         } else {

@@ -4581,6 +4581,14 @@ async function loadMoreFileLogs(currentShown) {
 // 注意:测试 mock 往往只有 get_logs——get_logs_since 缺 handler 时 invoke
 // 返回 null,此时回退旧全量路径,行为与旧版一致。
 let logsCache = null;
+// 过滤/文件日志场景整表重建的"内容签名":签名没变(条目数与过滤条件都
+// 没变)就不重建——日志页 3 秒轮询在此场景此前每轮全量重建几百行表格 +
+// 流转图连线,连点几分钟窗口就"未响应"。全量路径渲染后也更新它。
+let lastLogsRenderSig = null;
+// 每小时用量图/用量统计的"数据签名":数据没变就不重建 DOM(3 秒轮询的
+// 两个常驻 invoke,数据不变时重建纯属浪费)。
+let lastHourlySig = null;
+let lastUsageSig = null;
 
 // 全量重建渲染(渲染逻辑主体,输入 all = 旧→新完整列表)。
 function renderLogsFull(all, anchor) {
@@ -4753,10 +4761,16 @@ async function refreshLogs() {
         const kw = (document.getElementById("logsFilter")?.value || "").trim().toLowerCase();
         const routePick = document.getElementById("logsRouteFilter")?.value || "";
         if (kw || routePick || fileLoadedLogs.length) {
-          // 过滤中/有文件日志:整表重建(数据在本地缓存,不走 IPC)。
-          const scroller = scrollAncestorOf(list);
-          const anchor = captureLogAnchor(scroller, list);
-          renderLogsFull(fileLoadedLogs.concat(logsCache.entries), anchor);
+          // 过滤中/有文件日志:整表重建(**仅当有新条目或过滤条件变化**——
+          // 此前每 3 秒无条件重建几百行的表 + 流转图,是日志页"未响应"的
+          // 大头;空转轮询现在直接跳过渲染)。
+          const sig = `${kw}\u0000${routePick}\u0000${fileLoadedLogs.length}\u0000${logsCache.entries.length}`;
+          if (sig !== lastLogsRenderSig) {
+            lastLogsRenderSig = sig;
+            const scroller = scrollAncestorOf(list);
+            const anchor = captureLogAnchor(scroller, list);
+            renderLogsFull(fileLoadedLogs.concat(logsCache.entries), anchor);
+          }
         } else if (inc && inc.entries.length > 0) {
           // 无过滤:增量 DOM——新条目(时间倒序渲染 = 插表头,旧→新依次
           // prepend 使最新一行在最上),旧行不动,视口天然稳定。
@@ -4814,6 +4828,9 @@ async function refreshLogs() {
     // 序号不变,滚动锚的是内容而不是行号),重建后把它滚回原视口位置。
     const scroller = scrollAncestorOf(list);
     const anchor = captureLogAnchor(scroller, list);
+    // 全量渲染后同步内容签名:这样下一轮增量轮询在无新条目时不会再来一遍
+    // 全量重建(签名含条目数,新日志进来会变化,照常触发渲染)。
+    lastLogsRenderSig = `${(document.getElementById("logsFilter")?.value || "").trim().toLowerCase()}\u0000${document.getElementById("logsRouteFilter")?.value || ""}\u0000${fileLoadedLogs.length}\u0000${all.length}`;
     renderLogsFull(all, anchor);
   } catch (e) {
     setStatus(String(e), true);
@@ -4962,6 +4979,10 @@ function renderUsageTable(tableId, rows, nameHeader) {
 async function loadUsageStats() {
   try {
     const stats = await invoke("get_usage_stats");
+    // 数据签名:聚合结果没变就不重建三张表(3 秒轮询空转跳过)。
+    const sig = JSON.stringify(stats);
+    if (sig === lastUsageSig) return;
+    lastUsageSig = sig;
     const hint = document.getElementById("usageHint");
     const total = (stats && stats.total) || {};
     if (hint) {
@@ -5007,6 +5028,11 @@ async function renderHourlyUsage() {
   const HOURS = Math.max(1, buckets.length);
   const hourStart = now - (now % 3600);
   const max = Math.max(...buckets, 1);
+  // 数据签名:分桶与总数都没变就不重建(3 秒轮询,数据不变时重建 17 列
+  // 柱状 DOM 纯属浪费)。「now」小时列的高亮随钟点走,并进签名。
+  const sig = JSON.stringify(buckets) + "|" + total + "|" + hourStart;
+  if (sig === lastHourlySig) return;
+  lastHourlySig = sig;
   box.innerHTML = "";
   if (!total) {
     if (hint) hint.textContent = t("hourly_usage_none");
@@ -5164,6 +5190,11 @@ function onLangChanged() {
     renderSettings();
   }
   applyTheme();
+  // 语言变了 → 数据签名里不含语言,先作废各处"数据没变就跳过"的缓存,
+  // 让 refreshLogs/loadUsageStats 真正重绘(表头/按钮/提示都是新语言)。
+  lastLogsRenderSig = null;
+  lastUsageSig = null;
+  lastHourlySig = null;
   // 更新页「已下载」行:版本文本是 JS 填的(不在 data-i18n 表里),
   // 切语言后重填一次占位由 applyI18n 管,这里补已下载态。
   if (document.getElementById("downloadedVersion")?.classList.contains("hidden") === false) {
