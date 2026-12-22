@@ -4998,11 +4998,12 @@ async function loadUsageStats() {
   }
 }
 
-// 每小时用量柱状图:显示当天 00:00 起各小时请求数。
-// 数据源 = 后端 `get_hourly_requests`(从**文件日志**聚合当天逐小时请求量),
-// 不再依赖内存日志——内存环重启即空,重启后上午的量就没了(文件日志按天\小时
-// 落盘、保留 10 天,数据一直在)。前端只传本地时区的今天 00:00 与当前时间
-// (unix 秒),分桶在后端做;`day_start`/`now` 都按本机时钟,后端不猜时区。
+// 每小时用量柱状图:显示当天 00:00 起各小时请求数 + token 统计。
+// 数据源 = 后端 `get_hourly_requests`(从**文件日志**聚合当天逐小时请求量,
+// tokens 从 usage 落盘文件聚合,同一命令返回)——不再依赖内存日志,内存环
+// 重启即空,重启后上午的量就没了(文件按天\小时落盘、保留 10 天,数据一直在)。
+// 前端只传本地时区的今天 00:00 与当前时间(unix 秒),分桶在后端做;
+// `day_start`/`now` 都按本机时钟,后端不猜时区。
 async function renderHourlyUsage() {
   const box = document.getElementById("hourlyUsage");
   if (!box) return;
@@ -5012,7 +5013,7 @@ async function renderHourlyUsage() {
   // now - now % 86400,那是按 UTC 天切分的,时区偏移会让 00:00 错位。
   const nd = new Date();
   const dayStart = new Date(nd.getFullYear(), nd.getMonth(), nd.getDate()).getTime() / 1000;
-  let buckets, total;
+  let buckets, total, tokens;
   try {
     const agg = await invoke("get_hourly_requests", {
       dayStart: Math.floor(dayStart),
@@ -5020,6 +5021,7 @@ async function renderHourlyUsage() {
     });
     buckets = Array.isArray(agg.hours) ? agg.hours : [];
     total = Number(agg.total) || 0;
+    tokens = agg.tokens || null;
   } catch (e) {
     // 命令失败(旧后端/异常):显示空态,不打断日志页刷新。
     if (hint) hint.textContent = t("hourly_usage_none");
@@ -5029,8 +5031,11 @@ async function renderHourlyUsage() {
   const hourStart = now - (now % 3600);
   const max = Math.max(...buckets, 1);
   // 数据签名:分桶与总数都没变就不重建(3 秒轮询,数据不变时重建 17 列
-  // 柱状 DOM 纯属浪费)。「now」小时列的高亮随钟点走,并进签名。
-  const sig = JSON.stringify(buckets) + "|" + total + "|" + hourStart;
+  // 柱状 DOM 纯属浪费)。「now」小时列的高亮随钟点走,并进签名;
+  // token 总量也并进签名(请求数不变但 token 变了——上游计入 usage——要重画)。
+  const tokIn = tokens ? Number(tokens.input) || 0 : 0;
+  const tokOut = tokens ? Number(tokens.output) || 0 : 0;
+  const sig = JSON.stringify(buckets) + "|" + total + "|" + hourStart + "|" + tokIn + "|" + tokOut;
   if (sig === lastHourlySig) return;
   lastHourlySig = sig;
   box.innerHTML = "";
@@ -5039,7 +5044,12 @@ async function renderHourlyUsage() {
     return;
   }
   if (hint) {
-    hint.textContent = `${total} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}`.trim();
+    // 主提示:总请求数 + 全窗口 token(输入/输出,k/M 缩写)。旧后端没有
+    // tokens 字段时不追加(显示为 — 不如不显示)。
+    const tokPart = tokens
+      ? ` · ${t("usage_col_input")} ${fmtTokens(tokIn)} · ${t("usage_col_output")} ${fmtTokens(tokOut)}`
+      : "";
+    hint.textContent = `${total} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}${tokPart}`.trim();
   }
   for (let i = 0; i < HOURS; i++) {
     const v = buckets[i] || 0;
@@ -5050,7 +5060,12 @@ async function renderHourlyUsage() {
     bar.style.height = v ? `${Math.max((v / max) * 100, 4)}%` : "2px";
     const count = el("div", "hourly-count", v ? String(v) : "");
     const label = el("div", "hourly-label", hh);
-    col.title = `${hourDate.toLocaleDateString()} ${hh} — ${v}`;
+    // 悬停 title:请求数 + 该小时的输入/输出 token(有数据才带)。
+    const ht = tokens && tokens.hours && tokens.hours[i];
+    const tokTitle = ht
+      ? `\n${t("usage_col_input")} ${fmtTokens(ht.input)} · ${t("usage_col_output")} ${fmtTokens(ht.output)}`
+      : "";
+    col.title = `${hourDate.toLocaleDateString()} ${hh} — ${v}${tokTitle}`;
     col.append(count, bar, label);
     box.append(col);
   }

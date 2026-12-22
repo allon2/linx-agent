@@ -220,10 +220,12 @@ impl GatewayState {
     /// `event = route_hit`(一次转发的标记行);其余事件流水不计,与前端
     /// 旧口径一致。
     ///
-    /// 返回 `{"day_start": 秒, "hours": [h0,h1,...], "total": n}`(hours 长度
-    /// = 已过小时数,含当前小时);`day_start`/`now` 为本地当天 00:00 与当前
-    /// 时间的 unix 秒,由调用方(GUI 前端)传入——本机进程,前端时钟即本机
-    /// 时区,后端不猜时区。
+    /// 返回 `{"day_start": 秒, "hours": [h0,h1,...], "total": n,
+    /// "tokens": {"hours": [{input,output}...], "input": n, "output": n,
+    /// "cache_read": n, "cache_write": n}}`(hours 长度 = 已过小时数,含当前
+    /// 小时;tokens 与请求柱同长度对齐,数据源是 usage 落盘文件,重启不丢);
+    /// `day_start`/`now` 为本地当天 00:00 与当前时间的 unix 秒,由调用方
+    /// (GUI 前端)传入——本机进程,前端时钟即本机时区,后端不猜时区。
     pub fn hourly_requests(&self, day_start: u64, now: u64) -> Value {
         // 10 秒 TTL 缓存:前端 3 秒一刷,回退路径(无统计文件)全量扫两天
         // 日志行太贵——10 秒内直接复用上次结果。
@@ -252,6 +254,9 @@ impl GatewayState {
         } else {
             1
         };
+        // 逐小时 token 统计(usage 落盘文件聚合),挂在同一返回值里——前端
+        // 一次 invoke 拿齐请求数与 tokens,不用第二条命令再扫一遍盘。
+        let tokens = self.usage.hourly_tokens(day_start, now, hours);
         let mut buckets = vec![0u64; hours];
         let mut total = 0u64;
         let dir = self.log_dir();
@@ -286,6 +291,7 @@ impl GatewayState {
                 "day_start": day_start,
                 "hours": buckets,
                 "total": total,
+                "tokens": tokens,
             })
         } else {
             // 路径 2(回退):没有统计文件(升级前的历史天/统计被手删)——
@@ -329,6 +335,7 @@ impl GatewayState {
                 "day_start": day_start,
                 "hours": buckets,
                 "total": total,
+                "tokens": tokens,
             })
         }
     }

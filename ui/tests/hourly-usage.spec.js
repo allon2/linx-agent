@@ -50,6 +50,42 @@ test('柱数 = 后端返回的 hours 长度,数值逐柱对应,提示总数', as
   expect(hint).toContain('7');
 });
 
+test('带 tokens:提示行追加输入/输出 token,悬停 title 带该小时 token', async ({ page }) => {
+  const nHours = new Date().getHours() + 1;
+  const counts = new Array(nHours).fill(0);
+  counts[0] = 2;
+  const agg = aggAtHours(counts);
+  // tokens 与 hours 同长度对齐(后端 hourly_tokens 的返回)。
+  agg.tokens = {
+    hours: counts.map((_, i) => ({ input: i === 0 ? 25000 : 0, output: i === 0 ? 15000 : 0 })),
+    input: 25000,
+    output: 15000,
+    cache_read: 0,
+    cache_write: 0,
+  };
+  const cols = await loadWithAgg(page, agg);
+  await expect(cols).toHaveCount(nHours);
+  // 提示行:总请求数 + 输入 25.0k · 输出 15.0k(fmtTokens 缩写)。
+  const hint = await page.locator('#hourlyUsageHint').textContent();
+  expect(hint).toContain('输入 25.0k');
+  expect(hint).toContain('输出 15.0k');
+  // 悬停 title:第 0 小时带该小时的 token。
+  const title = await cols.first().getAttribute('title');
+  expect(title).toContain('输入 25.0k');
+  expect(title).toContain('输出 15.0k');
+});
+
+test('不带 tokens(旧后端):提示行不追加 token 段', async ({ page }) => {
+  const nHours = new Date().getHours() + 1;
+  const counts = new Array(nHours).fill(0);
+  counts[0] = 3;
+  const cols = await loadWithAgg(page, aggAtHours(counts));
+  await expect(cols).toHaveCount(nHours);
+  const hint = await page.locator('#hourlyUsageHint').textContent();
+  expect(hint).toContain('3');
+  expect(hint).not.toContain('输入');
+});
+
 test('全部为 0 时显示「暂无请求」,不画柱', async ({ page }) => {
   await loadPage(page, {
     get_status: {

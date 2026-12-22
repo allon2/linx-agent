@@ -209,6 +209,69 @@ impl UsageStore {
         }
         total.to_json(json!("since"))
     }
+
+    /// 逐小时 token 聚合(「每小时用量」图表的 token 统计)。
+    ///
+    /// 数据源 = usage 落盘文件(`usage-YYYY-MM-DD.jsonl`,按 UTC 天切分):
+    /// 重启不丢,与图表请求数(文件日志聚合)同等的持久性——内存环只有近期
+    /// 2 万条,上午的量重启就没了,不能用。本地今天 00:00 可能落在昨天那份
+    /// 文件里(UTC+X 时区),所以从 `day_start` 到 `now` 覆盖的 UTC 天逐个读,
+    /// 按条目时间过滤到 [day_start, now] 再分桶。失败请求也记 usage(tokens
+    /// 为 0),不影响累计。
+    ///
+    /// `hours` = 请求数桶的长度,由调用方传入,保证与请求柱一一对齐。
+    /// 返回 `{"hours": [{"input": n, "output": n}, ...],
+    /// "input"/"output"/"cache_read"/"cache_write": 全窗口总量}`。
+    pub fn hourly_tokens(&self, day_start: u64, now: u64, hours: usize) -> Value {
+        let mut in_b = vec![0u64; hours];
+        let mut out_b = vec![0u64; hours];
+        let mut total_in = 0u64;
+        let mut total_out = 0u64;
+        let mut total_cr = 0u64;
+        let mut total_cw = 0u64;
+        if let Some(file) = &self.file {
+            let first_day = day_start / 86400;
+            let last_day = now / 86400;
+            for day in first_day..=last_day {
+                let path = file.dir.join(format!("usage-{}.jsonl", days_to_date(day)));
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in text.lines() {
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let t = v.get("time").and_then(Value::as_u64).unwrap_or(0);
+                    if t < day_start || t > now {
+                        continue;
+                    }
+                    let idx = ((t - day_start) / 3600) as usize;
+                    if idx >= hours {
+                        continue;
+                    }
+                    let i = v.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    let o = v.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    in_b[idx] += i;
+                    out_b[idx] += o;
+                    total_in += i;
+                    total_out += o;
+                    total_cr += v.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+                    total_cw += v.get("cache_write_tokens").and_then(Value::as_u64).unwrap_or(0);
+                }
+            }
+        }
+        json!({
+            "hours": in_b
+                .iter()
+                .zip(out_b.iter())
+                .map(|(i, o)| json!({"input": i, "output": o}))
+                .collect::<Vec<_>>(),
+            "input": total_in,
+            "output": total_out,
+            "cache_read": total_cr,
+            "cache_write": total_cw,
+        })
+    }
 }
 
 /// 聚合桶(按天/密钥/模型各一份)。
@@ -537,6 +600,42 @@ mod tests {
         assert_eq!(s["output_tokens"], 2_000);
         // since=0 = 全量。
         assert_eq!(store.stats_since(0)["requests"], 2);
+    }
+
+    #[test]
+    fn hourly_tokens_buckets_from_disk() {
+        let dir = std::env::temp_dir().join(format!("agent-usage-hourly-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = UsageStore::new(Some(dir.clone()), 10);
+        // 窗口取「now 前 2 小时」起(3 个桶)。**不能用历史日期**:append 按
+        // 墙钟把记录写进「今天」的文件,记录 time 若是过去日期,读的文件对不上。
+        // 跨 UTC 零点时 first_day..=last_day 两天都读,同样覆盖。
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let day_start = now.saturating_sub(2 * 3600);
+        let mut a = rec("gpt-4o", 200, 100, 50);
+        a.time = day_start + 600; // 第 0 小时。
+        let mut b = rec("gpt-4o", 200, 300, 70);
+        b.time = now; // 第 2 小时(当前)。
+        let mut old = rec("gpt-4o", 200, 999, 999);
+        old.time = day_start.saturating_sub(86400); // 窗口外不计。
+        store.record(a);
+        store.record(b);
+        store.record(old);
+        let agg = store.hourly_tokens(day_start, now, 3);
+        let hours = agg["hours"].as_array().unwrap();
+        assert_eq!(hours.len(), 3);
+        assert_eq!(hours[0]["input"], 100);
+        assert_eq!(hours[0]["output"], 50);
+        assert_eq!(hours[2]["input"], 300);
+        assert_eq!(hours[2]["output"], 70);
+        assert_eq!(agg["input"], 400);
+        assert_eq!(agg["output"], 120);
+        // 缓存列:默认记录 cache_* 为 0。
+        assert_eq!(agg["cache_read"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
