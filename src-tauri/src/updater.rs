@@ -1128,7 +1128,7 @@ pub fn resolve_update_from_url(
 ) -> Result<Option<Candidate>, String> {
     match resolve_update_probe(url, proxy, token) {
         // GitHub/CNB 页面地址:探测已挑好资产,下载它。
-        Ok(Some((asset_url, asset_name, kind))) => {
+        Ok(Some((asset_url, asset_name, kind, _ts))) => {
             let mut c = download_update(&asset_url, proxy, token)?;
             c.source = format!("{kind}: {asset_name}");
             Ok(Some(c))
@@ -1144,31 +1144,33 @@ pub fn resolve_update_from_url(
 }
 
 /// 轻量探测线上最新版本(不下载):解析更新源地址,挑出当前平台的资产,
-/// 返回 (资产 URL, 资产名, 来源标签)。无新版返回 Ok(None)。
+/// 返回 (资产 URL, 资产名, 来源标签, 版本时间戳)。无新版返回 Ok(None)。
 ///
 /// 与 [`resolve_update_from_url`] 的差别:只查元数据(GitHub API / CNB 页面
 /// 数据都是几 KB 的请求,秒回),不触发几十 MB 的资产下载——「检查更新」
 /// 先用它快速给出结论,发现新版本再由调用方决定何时下载。
 ///
-/// 普通直链没有独立的元数据接口,探测 = 下载本身:返回带
-/// [`PROBE_UNSUPPORTED_SENTINEL`] 前缀的 Err,`resolve_update_from_url`
-/// 据此退回直接下载(调用方也可据此走「一步到位」路径)。
+/// 版本时间戳 = **release tag 的编译时间**(`latest_asset`/`cnb_web_latest_asset`
+/// 内部已从 tag 解析过,顺手带回;2026-12-18 起发布资产名不含版本号,名字里
+/// 解析时间戳的旧逻辑只作历史资产的兜底)。普通直链没有独立的元数据接口,
+/// 探测 = 下载本身:返回带 [`PROBE_UNSUPPORTED_SENTINEL`] 前缀的 Err,
+/// `resolve_update_from_url` 据此退回直接下载(调用方也可据此走「一步到位」路径)。
 pub fn resolve_update_probe(
     url: &str,
     proxy: Option<&str>,
     token: Option<&str>,
-) -> Result<Option<(String, String, &'static str)>, String> {
+) -> Result<Option<(String, String, &'static str, u64)>, String> {
     if is_github_releases_url(url) {
         let api = github_api_url(url);
-        let (asset_url, asset_name, _pick) = latest_asset(&api, proxy, token)?;
-        Ok(Some((asset_url, asset_name, "GitHub Release")))
+        let (asset_url, asset_name, (tag_ts, _)) = latest_asset(&api, proxy, token)?;
+        Ok(Some((asset_url, asset_name, "GitHub Release", tag_ts)))
     } else if is_cnb_releases_url(url) {
         // 令牌可选:公开仓库的页面数据与资产下载都匿名可用(实测 307→200
         // 拿全量 release JSON、`/-/releases/download/...` 直接 200/206)。
         // 配了令牌优先走 api.cnb.cool(私有仓库只有这条路),失败退回网页
         // 通道;没配令牌直接走网页通道,不再报「需要访问令牌」。
-        let (asset_url, asset_name) = cnb_resolve_with_fallback(url, proxy, token)?;
-        Ok(Some((asset_url, asset_name, "CNB Release")))
+        let (asset_url, asset_name, tag_ts) = cnb_resolve_with_fallback(url, proxy, token)?;
+        Ok(Some((asset_url, asset_name, "CNB Release", tag_ts)))
     } else {
         // 普通直链:没有独立元数据,探测即下载——哨兵标记「不支持探测」,
         // 由 resolve_update_from_url 退回直接下载,不算查询故障。
@@ -1180,21 +1182,22 @@ pub fn resolve_update_probe(
 
 /// CNB 最新版本解析:配了令牌先走 REST API(私有仓库只有这条路),API 失败
 /// (401/网络/无资产)再退网页通道;没配令牌直接走网页通道。
+/// 返回 (资产 URL, 资产名, release tag 的版本时间戳)。
 fn cnb_resolve_with_fallback(
     page_url: &str,
     proxy: Option<&str>,
     token: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, u64), String> {
     let has_token = token.map(str::trim).filter(|s| !s.is_empty()).is_some();
     if has_token {
         let api = cnb_api_url(page_url);
         match latest_asset(&api, proxy, token) {
-            Ok((url, name, _pick)) => return Ok((url, name)),
+            Ok((url, name, (ts, _))) => return Ok((url, name, ts)),
             Err(api_err) => {
                 // API 通道失败(私有仓库令牌失效/网络问题),退网页通道兜底;
                 // 网页也失败时两边错误一起报。
-                if let Ok(pair) = cnb_web_latest_asset(page_url, proxy) {
-                    return Ok(pair);
+                if let Ok(triple) = cnb_web_latest_asset(page_url, proxy) {
+                    return Ok(triple);
                 }
                 return Err(api_err);
             }
@@ -1222,10 +1225,11 @@ fn cnb_resolve_with_fallback(
 /// (公开仓库也如此),而页面/下载链不设卡;页面被改版时 API 通道
 /// (配令牌)仍是兜底。资产挑选/NO_NEWER 逻辑复用(格式与 `latest_asset`
 /// 对齐:assets[].name → (name, url) 列表)。
+/// 返回 (资产 URL, 资产名, release tag 的版本时间戳)。
 fn cnb_web_latest_asset(
     page_url: &str,
     proxy: Option<&str>,
-) -> Result<(String, String), String> {
+) -> Result<(String, String, u64), String> {
     let cur_ts = current_build_ts();
     // 拿 releases 列表页 HTML(`.../releases` 本身就是列表;裸仓库地址补路径)。
     let u = page_url.trim().trim_end_matches('/');
@@ -1289,7 +1293,7 @@ fn cnb_web_latest_asset(
             return Err(format!("{NO_NEWER_SENTINEL}线上版本不比当前版本新"));
         }
         if let Some((path, name)) = pick_asset(cur_ts, tag_ts, &list) {
-            return Ok((format!("https://cnb.cool{path}"), name.to_string()));
+            return Ok((format!("https://cnb.cool{path}"), name.to_string(), tag_ts));
         }
     }
     if saw_platform_asset {
@@ -1479,9 +1483,16 @@ pub fn probe_for_update(
     let (u, allow_fallback) = resolve_source(source, url);
     let mut errors: Vec<String> = Vec::new();
     match resolve_update_probe(&u, proxy, token) {
-        Ok(Some((asset_url, asset_name, kind))) => {
+        Ok(Some((asset_url, asset_name, kind, ts))) => {
             return Ok(Some(ProbeHit {
-                build_ts: probe_ts_from_name(&asset_name)?,
+                // 版本时间戳优先取探测带回的 release tag 值(2026-12-18 起资产
+                // 名不含版本号);tag 值异常(0)时退回从资产名解析——兼容
+                // 历史带版本段资产与手工发布的包。
+                build_ts: if ts > 0 {
+                    ts
+                } else {
+                    probe_ts_from_name(&asset_name)?
+                },
                 source: format!("{kind}: {asset_name}"),
                 asset_url,
             }));
@@ -1494,9 +1505,13 @@ pub fn probe_for_update(
             if allow_fallback {
                 errors.push(format!("GitHub: {e}"));
                 match resolve_update_probe(default_cnb_update_url(), proxy, token) {
-                    Ok(Some((asset_url, asset_name, kind))) => {
+                    Ok(Some((asset_url, asset_name, kind, ts))) => {
                         return Ok(Some(ProbeHit {
-                            build_ts: probe_ts_from_name(&asset_name)?,
+                            build_ts: if ts > 0 {
+                                ts
+                            } else {
+                                probe_ts_from_name(&asset_name)?
+                            },
                             source: format!("{kind}: {asset_name}"),
                             asset_url,
                         }));
@@ -1519,6 +1534,9 @@ pub fn probe_for_update(
 
 /// 从资产名解析版本时间戳(探测结果给 UI 显示版本号用)。
 /// 资产名 = `<bin>-<mm>.<数字>[平台后缀]<扩展名>`,数字段即编译时间。
+/// 仅作兜底:2026-12-18 起发布资产名不含版本号,主路径版本来自 release tag
+/// (probe_for_update 优先用探测带回的 tag 时间戳,只在它缺失时走到这里)。
+#[allow(dead_code)]
 fn probe_ts_from_name(asset_name: &str) -> Result<u64, String> {
     let prefix = format!("{APP_BIN_NAME}-{}", version_prefix());
     let lower = asset_name.to_lowercase();
