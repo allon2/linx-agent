@@ -25,6 +25,9 @@ toml_edit = "0.25.21"
 serde_yaml = "0.9.34"
 # 历史日志文件隔天 gzip 轮转(已在依赖树里,reqwest 传递引入;直接依赖复用不新增编译)。
 flate2 = "1"
+# 日志天目录/小时文件名按本机时间切分(已在依赖树里,serde_with 传递引入,
+# 默认特性含 clock + iana-time-zone;直接依赖复用不新增编译)。
+chrono = { version = "0.4", default-features = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

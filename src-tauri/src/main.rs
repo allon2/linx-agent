@@ -894,10 +894,13 @@ fn get_file_logs_before(
 ) -> Result<Vec<serde_json::Value>, String> {
     let count = count.clamp(1, 200) as usize;
     let dir = state.gateway.log_dir_public();
-    let today = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 86400)
-        .unwrap_or(0);
+    // 今天按本机布局天算(与日志天目录同时区,2026-12-23 起;此前 UTC 天)。
+    let (today, _) = logfile::local_layout_public(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    );
     // 流式读取(2026-12-18):旧实现 read_day_text 全量读两天日志再逐行
     // JSON 解析——日志开着 log_bodies 时一天几百 MB,点一次「加载更多」
     // 内存峰值放大数倍、耗时数秒,前端表现为"点按钮假死"。改为**从尾部

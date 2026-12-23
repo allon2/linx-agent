@@ -169,10 +169,13 @@ impl GatewayState {
     /// 从文件读最近 `max` 条(解析每行 JSON 的 `msg` 字段)。
     pub fn tail_file_logs(&self, max: usize) -> Vec<Value> {
         let dir = self.log_dir();
-        let today = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() / 86400)
-            .unwrap_or(0);
+        // 今天按本机布局天算(与日志文件名同时区,2026-12-23 起)。
+        let (today, _) = crate::logfile::local_layout_public(
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
         // 按天\小时两级布局读当天全部小时文件(含已归档/旧版单文件兼容)。
         let text = logfile::read_day_text(&dir, today);
         // 解析每行 JSON,取 `msg` 字段;只保留尾部 max 条。
@@ -260,30 +263,31 @@ impl GatewayState {
         let mut buckets = vec![0u64; hours];
         let mut total = 0u64;
         let dir = self.log_dir();
-        // 今天 + 昨天(UTC 天)两天的统计/日志;旧版单文件/归档档在
-        // read_day_text 内部兼容。
-        let today = now / 86400;
+        // 今天 + 昨天(**本机布局天**,与日志天目录/stats 键同时区——2026-12-23
+        // 前这里用 UTC 天,图表本地天跨界时已靠"两天都读"兜住,换本机天后
+        // 边界更准);旧版单文件/归档档在 read_day_text 内部兼容。
+        let (today, _) = crate::logfile::local_layout_public(now);
         // 路径 1:两天都有 stats.json → 直接按小时键累计(不计日志行)。
         let stats_today = crate::logfile::read_day_stats(&dir, today);
         let stats_yesterday = crate::logfile::read_day_stats(&dir, today.saturating_sub(1));
         if stats_today.is_some() || stats_yesterday.is_some() {
             for stats in [stats_yesterday, stats_today] {
                 let Some(stats) = stats else { continue };
-                for (utc_hour, count) in stats.iter() {
-                    // 小时键 = UTC 整点;day_start 也整点对齐(前端传的
-                    // 本地 00:00),常见时区整点/半点偏移下该 UTC 小时
-                    // 要么整段落进某个本地小时桶,要么完全不沾边。
-                    // 整点归属:桶序号 = (小时起点 - day_start) / 3600,
-                    // 负数/越界(超出当前小时数)丢弃。
-                    let t0 = (utc_hour * 3600) as i64;
+                for (hour_key, count) in stats.iter() {
+                    // 小时键两种口径(旧 UTC / 新本机布局)两个候选都试:
+                    // 落进本地天窗口的那个计入(见 hour_key_candidates)。
+                    let (t_utc, t_local) = hour_key_candidates(*hour_key, now);
                     let ds = day_start as i64;
-                    if t0 + 3600 <= ds || t0 > now as i64 {
-                        continue;
-                    }
-                    let idx = ((t0 - ds) / 3600) as usize;
-                    if idx < hours {
-                        buckets[idx] += count;
-                        total += count;
+                    for t0 in [t_utc, t_local] {
+                        if t0 + 3600 <= ds || t0 > now as i64 {
+                            continue;
+                        }
+                        let idx = ((t0 - ds) / 3600) as usize;
+                        if idx < hours {
+                            buckets[idx] += count;
+                            total += count;
+                        }
+                        break; // 落进窗口即取该口径,不再试另一个。
                     }
                 }
             }
@@ -341,7 +345,6 @@ impl GatewayState {
     }
 
     /// 重新从磁盘加载配置并替换内存配置(GUI 保存通知 / mtime 轮询触发)。
-    ///
     /// 返回 `Ok(true)` 表示重载成功(返回摘要信息),`Ok(false)` 表示文件与
     /// 当前内存配置一致(无变化),`Err` 表示加载失败(内存配置保持不变)。
     pub fn reload_config(&self) -> Result<Option<String>, String> {
@@ -396,7 +399,8 @@ impl GatewayState {
         }
         // 逐小时请求量统计:与「每小时用量」图表同口径(无 event 的常规请求
         // 行 / event=route_hit 各计一笔——一次转发两条都记,与旧扫日志算法
-        // 的计数一致)。UTC 小时为键,图表按本地天过滤时换算。
+        // 的计数一致)。键 = 本机布局小时(与日志文件名同时区,2026-12-23 起;
+        // 旧键是 UTC 小时,读侧统一当"小时数"按秒换算回本地桶,新旧口径一致)。
         let is_request_entry = entry
             .get("event")
             .and_then(|e| e.as_str())
@@ -404,11 +408,12 @@ impl GatewayState {
             .unwrap_or(true);
         if is_request_entry {
             if let Some(stats) = &self.hourly_stats {
-                let hour = std::time::SystemTime::now()
+                let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs() / 3600)
+                    .map(|d| d.as_secs())
                     .unwrap_or(0);
-                stats.bump(hour);
+                let (day, hh) = crate::logfile::local_layout_public(secs);
+                stats.bump(day * 24 + hh as u64);
             }
         }
         // 内存日志:仅 GUI 模式。
@@ -2925,6 +2930,34 @@ mod tests {
         assert_eq!(risk_summary(""), "内容可能违反安全政策,请人工确认");
     }
 
+    #[test]
+    fn hour_key_candidates_align_both_eras_to_local_bucket() {
+        // 不变量:同一时刻的两种口径小时键(旧 UTC 键 / 新布局键)各自经
+        // **属于自己的候选**(UTC 键 → utc 候选,布局键 → local 候选)还原,
+        // 得到的是**同一个**小时起点(= 该时刻所在真实小时的起始 unix 秒)。
+        // hourly_requests 的双候选循环靠窗口判定自动选中正确的那个,两种
+        // 键最终都落进与真实时刻相同的本地小时桶。
+        let now = now_unix();
+        let (day, hh) = crate::logfile::local_layout_public(now);
+        let layout_key = day * 24 + hh as u64;
+        let utc_key = now / 3600;
+        let (utc_from_utc_key, _) = hour_key_candidates(utc_key, now);
+        let (_, local_from_layout_key) = hour_key_candidates(layout_key, now);
+        // 两个还原结果都是"当前真实小时"的起点:与 now 减去秒内偏移相等。
+        let real_hour_start = (now / 3600 * 3600) as i64;
+        assert_eq!(utc_from_utc_key, real_hour_start, "UTC 键按 utc 候选还原 = 真实小时起点");
+        assert_eq!(
+            local_from_layout_key, real_hour_start,
+            "布局键按 local 候选还原 = 同一真实小时起点(偏移精确反解)"
+        );
+        // 布局键与 UTC 键数值差 = 偏移小时数(反解后两键归一,上面已证)。
+        assert_eq!(
+            layout_key as i64 - utc_key as i64,
+            crate::logfile::local_utc_offset_secs() / 3600,
+            "两种键的差 = 时区偏移(小时)"
+        );
+    }
+
     #[tokio::test]
     async fn human_confirm_response_anthropic_non_stream() {
         let resp = human_confirm_response(Protocol::Anthropic, "涉密内容", false);
@@ -3246,6 +3279,19 @@ pub async fn update_config(
 /// 当前时间(UNIX 秒,GUI 端转可读)。
 fn now_iso() -> String {
     format!("t{}", now_unix())
+}
+
+/// stats.json 小时键的两个候选起点(unix 秒):`(utc 口径, 布局口径)`。
+///
+/// 键有两种口径(见 logfile 模块注释):2026-12-23 前是 **UTC 小时**(起点
+/// = 键*3600),之后是**布局小时**(本机天*24+本机小时,起点 = 键*3600 −
+/// 本机偏移)。两种数值不可区分,好在本地图表窗口(day_start..now)判定
+/// 天然筛掉错的那个:同一时刻两种键差固定时区偏移,两个候选最多一个落
+/// 进窗口,调用方两个都试、落桶的计入即可。
+fn hour_key_candidates(key: u64, _now: u64) -> (i64, i64) {
+    let offset = crate::logfile::local_utc_offset_secs();
+    let as_utc = (key * 3600) as i64;
+    (as_utc, as_utc - offset)
 }
 
 fn now_unix() -> u64 {
