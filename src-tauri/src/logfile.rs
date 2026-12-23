@@ -857,6 +857,7 @@ fn payload_string(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// 归档档列 `gateway-*.log.gz`,明文列 `gateway-*.log`(旧版单文件;新版小时
 /// 文件在天目录里,此处仍以根目录条目为准)。
 #[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(test, allow(dead_code))]
 pub fn list_log_files(dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -975,7 +976,7 @@ mod tests {
         )
         .unwrap();
         // bump 同一小时:内存计数叠加在盘上现值之上(读-改-写合并)。
-        let stats = HourlyStats::new(dir.clone());
+        let _stats = HourlyStats::new(dir.clone());
         // 直接写盘上现值再 bump:persist 会把内存值覆盖同键 → 1。
         // 为了不依赖当前时间(bump 用 now 的天目录),这里绕过 bump 直接测
         // read_stats_file + read_day_stats + 归档挪移。

@@ -1100,29 +1100,31 @@ fn get_claude_project_usage(
     }))
 }
 
-/// 「用量」页「重新加载」:同步重扫转录 + 落盘,返回合并后的按范围求和行。
+/// 「用量」页「重新加载」:重扫转录 + 落盘,返回合并后的按范围求和行。
+/// **async 命令**(Tauri 的同步命令跑在主线程——此处虽用 spawn_blocking 扫描,
+/// 外层 `block_on` 会停在主线程等它,扫描期间窗口事件循环不跑,标题栏
+/// 「未响应」)。async 命令跑在异步运行时线程,主线程无阻塞;并发去抖
+/// 由前端 `rescanning` 标志负责(按钮置灰),后端再加一道同刻去重。
 #[tauri::command]
-fn rescan_claude_project_usage(
+async fn rescan_claude_project_usage(
     since: Option<u64>,
     until: Option<u64>,
     tz_offset: Option<i64>,
 ) -> Result<serde_json::Value, String> {
     let tz = tz_offset.unwrap_or(0);
-    tauri::async_runtime::block_on(async {
-        tauri::async_runtime::spawn_blocking(move || {
-            claude_usage::scan_and_save(tz);
-            let updated = claude_usage::cache_updated();
-            let rows = claude_usage::cached_usage(since, until, tz);
-            Ok(serde_json::json!({
-                "rows": rows.into_iter()
-                    .map(|p| serde_json::to_value(p).unwrap_or_default())
-                    .collect::<Vec<_>>(),
-                "updated": updated,
-            }))
-        })
-        .await
-        .map_err(|e| format!("项目用量扫描失败: {e}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        claude_usage::scan_and_save(tz);
+        let updated = claude_usage::cache_updated();
+        let rows = claude_usage::cached_usage(since, until, tz);
+        Ok(serde_json::json!({
+            "rows": rows.into_iter()
+                .map(|p| serde_json::to_value(p).unwrap_or_default())
+                .collect::<Vec<_>>(),
+            "updated": updated,
+        }))
     })
+    .await
+    .map_err(|e| format!("项目用量扫描失败: {e}"))?
 }
 
 /// 托盘悬浮卡片的今日用量:`since` = 前端本地「今天 00:00」(unix 秒)。

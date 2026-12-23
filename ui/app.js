@@ -3196,7 +3196,7 @@ async function loadAgentClients() {
 // ---- 用量页(按项目):本机 Claude Code 会话转录统计 ----
 // 数据源 = 后端 get_claude_project_usage(读落盘缓存 data/claude-usage-days.json,
 // 过期后台重扫),与网关用量链路无关。token 缩位与用量统计同款(fmtTokens)。
-// 「重新加载」走 rescan_claude_project_usage(同步重扫 + 落盘)。
+// 「重新加载」走 rescan_claude_project_usage(异步重扫 + 落盘,按钮置灰防重复)。
 function localTzOffsetSecs() {
   return -new Date().getTimezoneOffset() * 60;
 }
@@ -3269,10 +3269,19 @@ async function loadProjectUsage() {
   }
 }
 
-// 「重新加载」:同步重扫转录 + 落盘(重启/历史都走缓存,这个按钮强制最新)。
+// 「重新加载」:异步重扫转录 + 落盘(重启/历史都走缓存,这个按钮强制最新)。
+// 重扫期间按钮置灰 + 提示「扫描中」,防重复点击(后端已不阻塞 UI,这里管交互)。
+let projectUsageRescanning = false;
 async function rescanProjectUsage() {
   const box = document.getElementById("projectsUsage");
-  if (!box) return;
+  const btn = document.getElementById("reloadProjects");
+  if (!box || projectUsageRescanning) return;
+  projectUsageRescanning = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.dataset.i18nOrig = btn.textContent;
+    btn.textContent = t("projects_rescanning");
+  }
   try {
     const { since, until, tzOffset } = projectUsageParams();
     const res = await invoke("rescan_claude_project_usage", { since, until, tzOffset });
@@ -3280,6 +3289,13 @@ async function rescanProjectUsage() {
   } catch (e) {
     box.innerHTML = "";
     box.append(el("div", "hint", String(e)));
+  } finally {
+    projectUsageRescanning = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = btn.dataset.i18nOrig || t("btn_reload");
+      delete btn.dataset.i18nOrig;
+    }
   }
 }
 
