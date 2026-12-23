@@ -88,9 +88,19 @@ pub fn cache_updated() -> u64 {
     load_cache().map(|c| c.updated).unwrap_or(0)
 }
 
+/// 用户主目录(USERPROFILE / HOME;**不是** legacy_home_dir——那返回的是
+/// `~/.linx-agent` 数据目录,拼出来的 `.claude` 路径不存在)。
+fn user_home() -> Option<PathBuf> {
+    std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map(PathBuf::from)
+        .ok()
+        .filter(|p| p.is_dir())
+}
+
 /// 转录目录:`~/.claude/projects/`。找不到(未装 Claude Code)返回 None。
 fn projects_root() -> Option<PathBuf> {
-    let home = crate::config::legacy_home_dir();
+    let home = user_home()?;
     let p = home.join(".claude").join("projects");
     p.is_dir().then_some(p)
 }
@@ -515,4 +525,18 @@ mod tests {
         let (n2, _) = project_display("", "F--tmp-x");
         assert_eq!(n2, "F--tmp-x");
     }
+}
+
+/// 真机冒烟(ignored,本地跑):本机 ~/.claude/projects 存在时,扫描应有输出。
+/// CI 无转录目录,自动跳过(projects_root()=None → 断言通过)。
+#[test]
+#[ignore = "本地真机验证:cargo test -- --ignored scan_real_machine"]
+fn scan_real_machine() {
+    if projects_root().is_none() {
+        return;
+    }
+    let all = scan_days(8 * 3600);
+    assert!(!all.is_empty(), "真实转录目录扫描结果为空!");
+    let total: u64 = all.values().map(|p| p.days.values().map(|d| d.input_tokens + d.output_tokens).sum::<u64>()).sum();
+    assert!(total > 0, "真实转录总 token 为 0!");
 }
