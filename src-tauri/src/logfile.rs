@@ -2,7 +2,11 @@
 //!
 //! - 布局:日志目录下每天一个子目录,内含每小时一个文件:
 //!   `gateway-YYYY-MM-DD/gateway-YYYY-MM-DD-HH.log`(默认目录 `~/.linx-agent/logs/`)。
-//!   按小时切分让「每小时用量」这类统计只碰当小时文件,也避免单日大文件。
+//!   **文件名按本机时区**(2026-12-23 起:此前按 UTC,本机 UTC+8 下用户看
+//!   "06" 文件以为是凌晨 6 点的,实际是本机 14 点——按文件名找日志必然误
+//!   会);天目录名、小时文件名、stats.json 的小时键一致用本机时间。历史
+//!   UTC 文件名的天目录不迁移,照常按日期读。按小时切分让「每小时用量」
+//!   这类统计只碰当小时文件,也避免单日大文件。
 //! - 每条日志一行 JSON(时间、级别、内容),便于解析。
 //! - 启动时清理一次过期文件;之后小时轮转(写入时发现小时变化)再清理。
 //! - **隔天归档**:天轮转(及启动)时把昨天及更早的天目录里的小时文件按顺序
@@ -16,7 +20,7 @@
 //!   一视同仁。
 //! - **旧版兼容**:2026-12-17 之前是按天单文件(`gateway-YYYY-MM-DD.log`),
 //!   保留期内的旧明文文件照常参与压缩(压成同名 .gz)与读取,过期照常删除。
-//! - 跨平台:目录处理只用 std,无平台专属 API。
+//! - 跨平台:目录处理只用 std,时区偏移走 chrono(已在依赖树)。
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -140,7 +144,14 @@ impl Logger {
 
     /// 写一条日志(任意 JSON 值;字符串会包成 `{"message": ...}`)。
     pub fn log(&self, level: &str, message: Value) {
-        let hour = self.current_hour();
+        // 布局小时 = 本机天*24 + 本机小时(文件名按本机时间,见模块注释)。
+        let (today, hh) = local_layout(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        let layout_hour = today * 24 + hh as u64;
         let line = json!({
             "time": iso_now(),
             "level": level,
@@ -151,21 +162,21 @@ impl Logger {
         // 检查是否需要换小时(或首次写)/清理。
         let need_roll = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.hour != hour || inner.file.is_none()
+            inner.hour != layout_hour || inner.file.is_none()
         };
         if need_roll {
             let rolled = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.hour != hour || inner.file.is_none() {
+                if inner.hour != layout_hour || inner.file.is_none() {
                     // 天或小时变了:关旧文件,开新文件。
                     inner.file = None;
-                    let path = self.hour_file_path(hour);
+                    let path = self.layout_hour_file_path(layout_hour);
                     if let Some(dir) = path.parent() {
                         let _ = std::fs::create_dir_all(dir);
                     }
                     match OpenOptions::new().create(true).append(true).open(&path) {
                         Ok(f) => {
-                            inner.hour = hour;
+                            inner.hour = layout_hour;
                             inner.file = Some(f);
                             true
                         }
@@ -204,12 +215,15 @@ impl Logger {
         self.log("error", message);
     }
 
-    /// 当前 UNIX 小时数(UTC;= 天数*24 + 小时)。
-    fn current_hour(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() / 3600)
-            .unwrap_or(0)
+    /// 当前**布局小时**(本机天*24 + 本机小时)。
+    fn current_layout_hour(&self) -> u64 {
+        let (day, hh) = local_layout(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        day * 24 + hh as u64
     }
 
     /// 日志根目录(统计文件与天目录都在它下面)。
@@ -217,10 +231,10 @@ impl Logger {
         &self.dir
     }
 
-    /// 第 `hour` 个 UNIX 小时对应的小时文件完整路径:
-    /// `<dir>/<date>/gateway-<date>-<HH>.log`(date 按 UTC 天,HH 按 UTC 小时)。
-    fn hour_file_path(&self, hour: u64) -> PathBuf {
-        let (day, hh) = split_hour(hour);
+    /// 第 `layout_hour` 个**本机布局小时**对应的小时文件完整路径:
+    /// `<dir>/<date>/gateway-<date>-<HH>.log`(date/HH 均按本机日历)。
+    fn layout_hour_file_path(&self, layout_hour: u64) -> PathBuf {
+        let (day, hh) = split_hour(layout_hour);
         let date = days_to_date(day);
         self.dir
             .join(&date)
@@ -238,10 +252,11 @@ impl Logger {
     /// 多小时文件 → 多成员 gzip:各小时文件内容依次作为独立 gzip 成员拼接,
     /// 读档用 MultiGzDecoder 依次解出,与逐文件拼接文本等价。
     fn archive_old_days(&self) {
-        let today = days_to_date(self.current_hour() / 24);
+        let now_layout = self.current_layout_hour();
+        let today = days_to_date(now_layout / 24);
         // 今天目录里停写 ≥ 1 小时的小时文件即时压缩(不删目录,还有
         // 当前小时在写)。
-        self.compress_cold_hour_files(self.current_hour());
+        self.compress_cold_hour_files(now_layout);
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -309,8 +324,8 @@ impl Logger {
     /// 已有同名 `.gz` 时跳过(压过;明文是残留,留给隔天归档/过期清理)。
     /// 单文件单成员 gzip(与隔天归档的多成员拼接档不同:这里一文件一档,
     /// 读侧对天目录里的 .log.gz 同样用 MultiGzDecoder,两种都兼容)。
-    fn compress_cold_hour_files(&self, now_hour: u64) {
-        let (today, _) = split_hour(now_hour);
+    fn compress_cold_hour_files(&self, now_layout_hour: u64) {
+        let (today, _) = split_hour(now_layout_hour);
         let date = days_to_date(today);
         let day_dir = self.dir.join(&date);
         let Ok(rd) = std::fs::read_dir(&day_dir) else {
@@ -325,7 +340,7 @@ impl Logger {
             if !name.starts_with("gateway-") || !name.ends_with(".log") {
                 continue;
             }
-            // 文件名里的小时段(最后一段 "-HH")→ UNIX 小时数,判冷。
+            // 文件名里的小时段(最后一段 "-HH")→ 布局小时数,判冷。
             let Some(file_hour) = name
                 .strip_suffix(".log")
                 .and_then(|s| s.rsplit('-').next())
@@ -334,7 +349,7 @@ impl Logger {
             else {
                 continue;
             };
-            if file_hour + 2 > now_hour {
+            if file_hour + 2 > now_layout_hour {
                 continue; // 当前小时 / 上一小时:可能仍在写,不动。
             }
             let gz = path.with_extension("log.gz");
@@ -355,8 +370,15 @@ impl Logger {
 
     /// 删除超过保留期的日志(天目录、归档档、旧版单文件一并算)。
     fn cleanup_expired(&self) {
-        // 保留期按天算:cutoff 之前的 UNIX 天数内文件都删。
-        let cutoff = (self.current_hour() / 24).saturating_sub(self.retention_days as u64);
+        // 保留期按天算:cutoff 之前的**本机布局天**内文件都删(与文件布局
+        // 同一时区,当天目录名直接比日期)。
+        let (today_layout, _) = local_layout(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
+        let cutoff = today_layout.saturating_sub(self.retention_days as u64);
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -397,6 +419,41 @@ impl Logger {
 /// UNIX 小时数 → (UNIX 天数, 0-23 小时)。
 fn split_hour(hour: u64) -> (u64, u32) {
     ((hour / 24) as u64, (hour % 24) as u32)
+}
+
+/// **布局时刻**(UNIX 秒)→ (本机天数, 本机小时 0-23)。
+///
+/// 文件布局(天目录/小时文件名/stats 小时键)按本机时区切分:真实 UNIX 秒
+/// 加上本机偏移后按 UTC 切,得到的"天数/小时数"即本机日历上的天与小时。
+/// 偏移取本机当前时区(chrono Local;夏令时时区内偏移会变——写文件用的
+/// `now` 与读文件用的天数各自取当下偏移,边界小时可能归错目录,与旧行为
+/// 一样可接受,中国等无夏令时时区完全无此问题)。
+fn local_layout(secs: u64) -> (u64, u32) {
+    let offset = chrono::Local::now().offset().local_minus_utc() as i64;
+    let shifted = (secs as i64 + offset).max(0) as u64;
+    ((shifted / 86400) as u64, ((shifted % 86400) / 3600) as u32)
+}
+
+/// 本机时区偏移(秒;本地钟面 − UTC 钟面,如中国 = 28800)。
+///
+/// 供读侧把布局小时键反解回 unix 秒(写侧的 `local_layout` 已内置偏移,
+/// 读侧需要显式值)。
+pub fn local_utc_offset_secs() -> i64 {
+    chrono::Local::now().offset().local_minus_utc() as i64
+}
+
+/// `local_layout` 的公开包装:server/main 算"今天/昨天(本机天)"用。
+pub fn local_layout_public(secs: u64) -> (u64, u32) {
+    local_layout(secs)
+}
+
+/// **布局小时**(本机天数*24 + 本机小时)→ 该小时的起始 UNIX 秒(近似:
+/// 用当下偏移反算;DST 切换日的边界小时有 ±1h 误差,可接受)。
+#[allow(dead_code)]
+fn layout_hour_start(layout_hour: u64) -> u64 {
+    let offset = chrono::Local::now().offset().local_minus_utc() as i64;
+    let shifted = layout_hour * 3600;
+    (shifted as i64 - offset).max(0) as u64
 }
 
 /// 读某一天的全部日志文本(按行拼接)。
@@ -619,8 +676,9 @@ pub const STATS_FILE: &str = "stats.json";
 /// 写入端:`GatewayState::record_log` 对请求类条目(与图表同口径:无 `event`
 /// 的常规请求行 / `event=route_hit`)调 `bump`,内存累加并**合并落盘**;
 /// 读取端:`hourly_requests` 用 `read_day_stats` 拿当天(及昨天,本地天跨界)
-/// 各小时计数。文件格式:`{"<unix_hour>": count, ...}`(键为 UTC 小时数,
-/// 图表按本地天过滤时换算,后端不猜时区)。
+/// 各小时计数。文件格式:`{"<布局小时>": count, ...}`(键为**本机布局小时**
+/// = 本机天*24 + 本机小时,与日志文件布局同时区——2026-12-23 前是 UTC 小时,
+/// 历史文件里的旧键读侧照常当小时数用,图表按秒换算回本地桶,口径不变)。
 /// 并发:一把 Mutex 既保内存计数原子,又把读-改-写落盘串行化(请求日志
 /// 本就逐条记,合并写一个小 JSON 可忽略)。
 pub struct HourlyStats {
@@ -638,18 +696,18 @@ impl HourlyStats {
 
     /// 计一笔当前小时的请求量并落盘(启动后首次加载已有文件,进程内增量
     /// 叠加在其上——多实例同目录也不会互相覆盖)。
-    pub fn bump(&self, hour: u64) {
+    pub fn bump(&self, layout_hour: u64) {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        *map.entry(hour).or_insert(0) += 1;
+        *map.entry(layout_hour).or_insert(0) += 1;
         self.persist(&map);
     }
 
     /// 把内存计数合并写进 stats.json(读盘上现值 → 叠加内存增量 → 原子写)。
     fn persist(&self, map: &BTreeMap<u64, u64>) {
-        let (day, _) = split_hour(
+        let (day, _) = local_layout(
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs() / 3600)
+                .map(|d| d.as_secs())
                 .unwrap_or(0),
         );
         let date = days_to_date(day);
@@ -1108,15 +1166,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let stats = HourlyStats::new(dir.clone());
-        let hour = SystemTime::now()
+        // 键 = 布局小时(本机天*24+本机小时,与文件名同时区——2026-12-23 起)。
+        let secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
-            .as_secs()
-            / 3600;
+            .as_secs();
+        let (day, hh) = local_layout(secs);
+        let hour = day * 24 + hh as u64;
         stats.bump(hour);
         stats.bump(hour);
-        // 落盘位置 = 当前 UTC 天的目录,值 = 2(内存计数两次)。
-        let date = days_to_date(hour / 24);
+        // 落盘位置 = 当前本机天的目录,值 = 2(内存计数两次)。
+        let date = days_to_date(day);
         let map = read_stats_file(&dir.join(&date).join(STATS_FILE));
         assert_eq!(map.get(&hour), Some(&2));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1126,6 +1186,37 @@ mod tests {
     fn epoch_is_1970_01_01() {
         assert_eq!(days_to_date(0), "1970-01-01");
         assert_eq!(date_to_days("1970-01-01"), Some(0));
+    }
+
+    #[test]
+    fn local_layout_matches_chrono_local() {
+        // 布局换算 = chrono 本地时间的 (天, 小时)。直接对拍 chrono:
+        use chrono::TimeZone;
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (day, hh) = local_layout(secs);
+        let date = days_to_date(day);
+        let expect = chrono::Local
+            .timestamp_opt(secs as i64, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H")
+            .to_string();
+        assert_eq!(
+            format!("{date} {hh:02}"),
+            expect,
+            "布局换算应与 chrono Local 一致"
+        );
+        // UNIX 纪元在东八区是 1970-01-01 08 点(负偏移时区则是 1969-12-31)。
+        let (d0, h0) = local_layout(0);
+        let d0_str = days_to_date(d0);
+        let expect0 = chrono::Local
+            .timestamp_opt(0, 0)
+            .unwrap()
+            .format("%Y-%m-%d %H")
+            .to_string();
+        assert_eq!(format!("{d0_str} {h0:02}"), expect0);
     }
 
     #[test]
@@ -1144,9 +1235,10 @@ mod tests {
         logger.info(json!({"event": "test"}));
         assert!(!old.exists(), "过期单文件应被删除");
         assert!(!old_dir.exists(), "过期天目录应被删除");
-        // 今天的小时文件存在(天目录 + gateway-<date>-HH.log)。
-        let today = days_to_date(current_hour_unix() / 24);
-        let hh = (current_hour_unix() % 24) as u32;
+        // 今天的小时文件存在(天目录 + gateway-<date>-HH.log;本机时区)。
+        let now_layout = current_layout_hour_test();
+        let today = days_to_date(now_layout / 24);
+        let hh = (now_layout % 24) as u32;
         let f = dir
             .join(&today)
             .join(format!("gateway-{today}-{hh:02}.log"));
@@ -1226,11 +1318,12 @@ mod tests {
     /// 造一个"今天"天目录,内含三个小时文件:冷(hh−3)、温(hh−1,上一
     /// 小时,仍在写)、当前(hh)。行用外壳格式(与 Logger 落盘一致),
     /// msg 带各自的标记键(cold/warm/hot)与递增 time,供尾部读过滤。
-    /// 返回 (dir, now_hour, today)。
+    /// 小时按**布局口径**(本机天*24+本机小时,与被测代码同口径)。
+    /// 返回 (dir, now_layout_hour, today_layout_day)。
     fn cold_day_setup(tag: &str) -> (PathBuf, u64, u64) {
         let dir = std::env::temp_dir().join(format!("agent-cold-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let now_hour = current_hour_unix();
+        let now_hour = current_layout_hour_test();
         let today = now_hour / 24;
         let date = days_to_date(today);
         let day_dir = dir.join(&date);
@@ -1363,5 +1456,16 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs() / 3600)
             .unwrap_or(0)
+    }
+
+    /// 当前**布局小时**(本机天*24+本机小时;测试造期望文件路径统一走它,
+    /// 与被测代码同口径——文件名是本机时区,2026-12-23 起)。
+    fn current_layout_hour_test() -> u64 {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (day, hh) = local_layout(secs);
+        day * 24 + hh as u64
     }
 }
