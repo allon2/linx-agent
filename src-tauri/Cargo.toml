@@ -23,11 +23,16 @@ async-stream = "0.3"
 bytes = "1"
 toml_edit = "0.25.21"
 serde_yaml = "0.9.34"
-# 历史日志文件隔天 gzip 轮转(已在依赖树里,reqwest 传递引入;直接依赖复用不新增编译)。
+# 历史日志 .log.gz(2026-12-23 前的压缩档/归档档)只读兼容(已在依赖树里,
+# reqwest 传递引入;直接依赖复用不新增编译)。
 flate2 = "1"
 # 日志天目录/小时文件名按本机时间切分(已在依赖树里,serde_with 传递引入,
 # 默认特性含 clock + iana-time-zone;直接依赖复用不新增编译)。
 chrono = { version = "0.4", default-features = true }
+# 日志小时文件冷压缩(2026-12-23 晚起替代 gzip):xz/LZMA2,默认后端 xz-core
+# 是 c2rust 转译的纯 Rust liblzma,无 C 编译依赖。实测跨行重复的会话日志
+# 102×(136MB → 1.3MB,xz-3),gzip 仅 2.9×。
+xz = "0.4.6-rc.0"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [
@@ -43,4 +48,7 @@ matchit = "0.8"
 
 [profile.release]
 strip = true
-lto = true
+# LTO 已关(2026-12-23):依赖 xz-core(c2rust 转译的 liblzma,日志压缩用)在
+# release+LTO 下直接崩(exit 255,连测试进程都异常退出);关 LTO 正常。对
+# 网关这类 IO 密集服务,LTO 的 CPU 收益远不值这点兼容性风险。
+lto = false

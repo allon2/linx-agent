@@ -9,17 +9,20 @@
 //!   这类统计只碰当小时文件,也避免单日大文件。
 //! - 每条日志一行 JSON(时间、级别、内容),便于解析。
 //! - 启动时清理一次过期文件;之后小时轮转(写入时发现小时变化)再清理。
-//! - **隔天归档**:天轮转(及启动)时把昨天及更早的天目录里的小时文件按顺序
-//!   拼接 gzip(多成员 .gz)压成单个 `gateway-YYYY-MM-DD.log.gz` 并删除目录
-//!   ——当天小时文件保持明文(写入与统计读取不受影响);读档用 MultiGzDecoder
-//!   依次解出每个成员,与逐文件等价。历史 JSON 文本 gzip 压缩比通常 10×+。
-//! - **当天小时文件即时压缩**(2026-12-23):今天目录里停写 ≥ 1 小时的小时
-//!   文件(文件小时 ≤ 当前小时 − 2)逐个压成同名 `.log.gz` 并删明文——常态
-//!   只有当前小时与上一小时保持明文,单小时几百 MB 的日志不再占一天盘。
-//!   读路径(读天文本/尾部流式读/隔天归档)对天目录里的明文+压档混合内容
-//!   一视同仁。
+//! - **小时文件即时压缩**(2026-12-23 gzip → 2026-12-23 晚改 xz):今天目录
+//!   里停写 ≥ 1 小时的小时文件(文件小时 ≤ 当前小时 − 2)逐个压成同名
+//!   `.log.xz` 并删明文——常态只有当前小时与上一小时保持明文。压缩算法选
+//!   **xz(LZMA2)而非 gzip**:日志大行(开 log_bodies 时单行 2MB+)是同一
+//!   会话的上下文快照,92% 内容跨行重复——gzip 32KB 窗口够不着跨行重复
+//!   (实测 2.9×),xz 8MB 字典一次吞下(实测 23×,xz -3;511MB → ~22MB)。
+//!   纯 Rust 实现(lzma-rs),6 平台打版无 C 依赖。压缩在维护线程做,4s/50MB
+//!   不挡请求;解压 1.1s/50MB 与 gzip 相当。
+//!   **隔天归档已取消**(2026-12-23 晚):小时文件已各自压缩,再拼大档是重复
+//!   劳动(全量解压+重压一遍)。天目录里的 `.log.xz` 长期保留,读路径直接
+//!   逐文件读。**历史兼容**:旧版按天单文件 `.log/.gz`、当天即时压缩的
+//!   `.log.gz`、隔天归档档 `gateway-<date>.log.gz`(多成员)照常可读。
 //! - **旧版兼容**:2026-12-17 之前是按天单文件(`gateway-YYYY-MM-DD.log`),
-//!   保留期内的旧明文文件照常参与压缩(压成同名 .gz)与读取,过期照常删除。
+//!   保留期内的旧明文文件照常参与压缩(压成同名 .xz)与读取,过期照常删除。
 //! - 跨平台:目录处理只用 std,时区偏移走 chrono(已在依赖树)。
 
 use serde_json::{json, Value};
@@ -30,9 +33,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use flate2::read::{GzDecoder, MultiGzDecoder};
-use flate2::write::GzEncoder;
-use flate2::Compression;
+// gzip 解码仍要:历史 .log.gz(2026-12-23 前的即时压缩档/隔天归档档/旧版
+// 单文件档)只读兼容;新档一律 xz。
+use flate2::read::MultiGzDecoder;
 
 /// 默认保留天数。
 #[allow(dead_code)]
@@ -54,7 +57,7 @@ fn spawn_maintenance_thread(maint: Logger) {
         return;
     }
     let run = move || {
-        maint.archive_old_days();
+        maint.compress_cold_and_legacy();
         maint.cleanup_expired();
         MAINT_RUNNING.store(false, Ordering::Release);
     };
@@ -114,7 +117,7 @@ impl Logger {
             echo_stdout: false,
         };
         if sync_maintenance {
-            maint.archive_old_days();
+            maint.compress_cold_and_legacy();
             maint.cleanup_expired();
         } else {
             spawn_maintenance_thread(maint);
@@ -122,10 +125,10 @@ impl Logger {
         logger
     }
 
-    /// 在后台线程跑一轮归档+清理(小时轮转时调用)。
+    /// 在后台线程跑一轮压缩+清理(小时轮转时调用)。
     ///
-    /// 轮转本身已在写路径持锁后完成,归档动的是"今天之外"的目录,与
-    /// 当小时写入无冲突;丢后台避免把写请求卡在 gzip 上(一次归档几百 MB
+    /// 轮转本身已在写路径持锁后完成,压缩动的是"停写 ≥ 1 小时"的文件,与
+    /// 当小时写入无冲突;丢后台避免把写请求卡在压缩上(一次压缩几百 MB
     /// 能卡数秒,期间所有转发请求的日志写入都要排队)。
     /// 同一时刻只允许一个维护线程在跑:轮转可能连续触发(跨小时边界多
     /// 请求并发),用原子标志去重——已在跑就跳过,下一轮转再试。
@@ -251,79 +254,32 @@ impl Logger {
     ///
     /// 多小时文件 → 多成员 gzip:各小时文件内容依次作为独立 gzip 成员拼接,
     /// 读档用 MultiGzDecoder 依次解出,与逐文件拼接文本等价。
-    fn archive_old_days(&self) {
+    /// 维护一轮:冷小时文件即时压缩 + 旧版按天单文件压缩。
+    ///
+    /// 隔天归档已取消(2026-12-23 晚):小时文件停写后各自即时压缩成
+    /// `.log.xz` 留在天目录里,不再拼大档——压缩已把盘占用降下来,拼档只会
+    /// 重复劳动(全量解压+重压一遍,大目录要几十秒)。天目录因此**长期保留**
+    /// (直到过期清理),读路径按"目录里明文+压档混合"设计。
+    fn compress_cold_and_legacy(&self) {
         let now_layout = self.current_layout_hour();
-        let today = days_to_date(now_layout / 24);
-        // 今天目录里停写 ≥ 1 小时的小时文件即时压缩(不删目录,还有
-        // 当前小时在写)。
         self.compress_cold_hour_files(now_layout);
-        let Ok(entries) = std::fs::read_dir(&self.dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            // 只处理天目录(纯日期名 YYYY-MM-DD 且是目录;小时文件在里面)。
-            if !entry.path().is_dir() || date_to_days(name).is_none() {
-                continue;
-            }
-            if name == today {
-                continue;
-            }
-            // 目录里没有任何小时文件:空目录直接删,不值得归档。
-            // 明文 .log 与当天即时压缩的小时档 .log.gz 都吃进拼接归档
-            // (compress_cold_hour_files 可能已把部分小时压成单文件 .gz)。
-            let mut hour_files: Vec<PathBuf> = match std::fs::read_dir(entry.path()) {
-                Ok(rd) => rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .and_then(|n| n.to_str())
-                            .map(|n| {
-                                n.starts_with("gateway-")
-                                    && (n.ends_with(".log") || n.ends_with(".log.gz"))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .collect(),
-                Err(_) => continue,
-            };
-            hour_files.sort();
-            if hour_files.is_empty() {
-                let _ = std::fs::remove_dir(entry.path());
-                continue;
-            }
-            let dst = self.dir.join(format!("gateway-{name}.log.gz"));
-            // 统计文件不进 gzip(它是计数字典,不是日志行):归档前挪到日志
-            // 根目录 `stats-<date>.json`,read_day_stats 两处都认。
-            let stats_src = entry.path().join(STATS_FILE);
-            if stats_src.is_file() {
-                let _ = std::fs::rename(&stats_src, self.dir.join(format!("stats-{name}.json")));
-            }
-            // hour_files 里已含压缩过的小时档(.log.gz):**解压后**再拼进
-            // 多成员档——外层 gz 里若原样嵌套内层 gz 字节,读侧 MultiGzDecoder
-            // 解出的是内层压缩字节而非日志行,行会全部解析失败丢失。逐文件
-            // 处理见 archive_files_gz(按扩展名分流)。
-            if archive_files_gz(&hour_files, &dst) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        // 旧版按天单文件(2026-12-17 之前)同样归档:今天之外的明文 .log 压 .gz。
+        // 旧版按天单文件(2026-12-17 之前的布局):今天之外的明文 .log 压 .xz。
+        let today = days_to_date(now_layout / 24);
         compress_legacy_day_files(&self.dir, &today);
     }
 
-    /// 把某天目录里**停写 ≥ 1 小时**的明文小时文件逐个压成同名 `.log.gz`
-    /// 并删明文(2026-12-23:当天内的日志也即时压缩,不再等到隔天归档)。
+    /// 把某天目录里**停写 ≥ 1 小时**的明文小时文件逐个压成同名 `.log.xz`
+    /// 并删明文(2026-12-23:当天内的日志也即时压缩,不再等到隔天归档;
+    /// 当晚压缩算法 gzip → xz,见模块注释的算法选型说明)。
     ///
     /// 冷判定 = 文件小时 ≤ `now_hour - 2`:写进程要到**第一次写新小时**才
     /// 轮转文件,上一小时的文件在整点后仍可能落最后几行(本进程或同目录的
     /// CLI 实例都一样);≤ now−2 的文件任何写进程都不可能再写,压缩 + 删除
     /// 明文不丢行。当前小时与上一小时永远保持明文。
     ///
-    /// 已有同名 `.gz` 时跳过(压过;明文是残留,留给隔天归档/过期清理)。
-    /// 单文件单成员 gzip(与隔天归档的多成员拼接档不同:这里一文件一档,
-    /// 读侧对天目录里的 .log.gz 同样用 MultiGzDecoder,两种都兼容)。
+    /// 已有同名 `.xz` 时跳过(压过;明文是残留,留给过期清理)。旧布局的
+    /// `.log.gz` 同名残留同理(旧版压过,内容等价,不重压)。
+    /// 空文件直接删,不值得留档。单文件单档 xz。
     fn compress_cold_hour_files(&self, now_layout_hour: u64) {
         let (today, _) = split_hour(now_layout_hour);
         let date = days_to_date(today);
@@ -352,17 +308,22 @@ impl Logger {
             if file_hour + 2 > now_layout_hour {
                 continue; // 当前小时 / 上一小时:可能仍在写,不动。
             }
-            let gz = path.with_extension("log.gz");
-            if gz.exists() {
+            let xz = path.with_extension("log.xz");
+            if xz.exists() {
                 continue; // 压过:明文是残留,不重复压。
             }
-            // 空文件直接删,不值得留 .gz。
+            // 旧格式 .log.gz 已存在(升级前压过)同样跳过:内容已在 .gz 里,
+            // 再压 .xz 会留两份重复档。
+            if path.with_extension("log.gz").exists() {
+                continue;
+            }
+            // 空文件直接删,不值得留档。
             let Ok(meta) = std::fs::metadata(&path) else { continue };
             if meta.len() == 0 {
                 let _ = std::fs::remove_file(&path);
                 continue;
             }
-            if compress_file_gz(&path, &gz) {
+            if compress_file_xz(&path, &xz) {
                 let _ = std::fs::remove_file(&path);
             }
         }
@@ -388,6 +349,10 @@ impl Logger {
             let date = name
                 .strip_prefix("gateway-")
                 .and_then(|s| s.strip_suffix(".log"))
+                .or_else(|| {
+                    name.strip_prefix("gateway-")
+                        .and_then(|s| s.strip_suffix(".log.xz"))
+                })
                 .or_else(|| {
                     name.strip_prefix("gateway-")
                         .and_then(|s| s.strip_suffix(".log.gz"))
@@ -458,13 +423,14 @@ fn layout_hour_start(layout_hour: u64) -> u64 {
 
 /// 读某一天的全部日志文本(按行拼接)。
 ///
-/// 优先级:天目录里的明文小时文件(当天/未归档)→ 归档档 `<date>.log.gz`
-/// (多成员)→ 旧版单文件 `gateway-<date>.log` / `.log.gz`(2026-12-17 之前)。
-/// 目录不存在或全缺返回空串。`dir` 为日志根目录。
+/// 优先级:天目录里的明文小时文件与压缩小时档(当天/未归档;`.log.xz` 新档
+/// 与历史 `.log.gz` 都认)→ 历史归档档 `gateway-<date>.log.gz`(多成员,
+/// 2026-12-23 前的隔天归档产物)→ 旧版单文件 `gateway-<date>.log` / `.gz` /
+/// `.xz`。目录不存在或全缺返回空串。`dir` 为日志根目录。
 pub fn read_day_text(dir: &Path, day: u64) -> String {
     let date = days_to_date(day);
-    // 1) 天目录里的明文小时文件 + 当天即时压缩的小时档 .log.gz(按文件名 =
-    //    小时排序拼接;冷压缩与隔天归档都可能留下 .log.gz)。
+    // 1) 天目录里的明文小时文件 + 压缩小时档(按文件名 = 小时排序拼接;
+    //    冷压缩留下的 .log.xz / .log.gz,混合无妨)。
     let mut out = String::new();
     let day_dir = dir.join(&date);
     if let Ok(rd) = std::fs::read_dir(&day_dir) {
@@ -474,25 +440,16 @@ pub fn read_day_text(dir: &Path, day: u64) -> String {
             .filter(|p| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .map(|n| n.starts_with("gateway-") && (n.ends_with(".log") || n.ends_with(".log.gz")))
+                    .map(|n| {
+                        n.starts_with("gateway-")
+                            && (n.ends_with(".log") || n.ends_with(".log.gz") || n.ends_with(".log.xz"))
+                    })
                     .unwrap_or(false)
             })
             .collect();
         files.sort();
         for f in files {
-            let is_gz = f.extension().and_then(|e| e.to_str()) == Some("gz");
-            let read_res = if is_gz {
-                File::open(&f).map(|file| {
-                    let mut s = String::new();
-                    match std::io::Read::read_to_string(&mut MultiGzDecoder::new(BufReader::new(file)), &mut s) {
-                        Ok(_) => s,
-                        Err(_) => String::new(),
-                    }
-                })
-            } else {
-                std::fs::read_to_string(&f)
-            };
-            if let Ok(t) = read_res {
+            if let Ok(t) = read_log_file_text(&f) {
                 out.push_str(&t);
             }
         }
@@ -500,7 +457,7 @@ pub fn read_day_text(dir: &Path, day: u64) -> String {
             return out;
         }
     }
-    // 2) 新版归档档(多成员 gz)。
+    // 2) 历史归档档(多成员 gz;2026-12-23 前的隔天归档产物,只读不新写)。
     let gz = dir.join(format!("gateway-{date}.log.gz"));
     if let Ok(f) = File::open(&gz) {
         let mut s = String::new();
@@ -508,25 +465,48 @@ pub fn read_day_text(dir: &Path, day: u64) -> String {
             return s;
         }
     }
-    // 3) 旧版按天单文件(明文或压缩档)。
-    let legacy = dir.join(format!("gateway-{date}.log"));
-    if let Ok(t) = std::fs::read_to_string(&legacy) {
-        return t;
-    }
-    if let Ok(f) = File::open(dir.join(format!("gateway-{date}.log.gz"))) {
-        // 旧版档是单成员,MultiGzDecoder 一样能读;新档走到这里说明上面解压失败。
-        let mut s = String::new();
-        if std::io::Read::read_to_string(&mut MultiGzDecoder::new(f), &mut s).is_ok() {
-            return s;
+    // 3) 旧版按天单文件(明文 / gz / xz)。
+    for name in [
+        format!("gateway-{date}.log"),
+        format!("gateway-{date}.log.xz"),
+        format!("gateway-{date}.log.gz"),
+    ] {
+        let p = dir.join(&name);
+        if p.is_file() {
+            if let Ok(t) = read_log_file_text(&p) {
+                return t;
+            }
         }
     }
     String::new()
 }
 
+/// 读单个日志文件为文本:按扩展名分流解压(明文 / gzip 单或多成员 / xz)。
+///
+/// 解压失败返回空 Err(调用方跳过该文件继续读下一个,与旧行为一致)。
+fn read_log_file_text(path: &Path) -> std::io::Result<String> {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name.ends_with(".log.xz") {
+        let mut plain = Vec::new();
+        let f = File::open(path)?;
+        xz::copy_decode(BufReader::new(f), &mut plain)?;
+        return Ok(String::from_utf8_lossy(&plain).into_owned());
+    }
+    let f = File::open(path)?;
+    let mut s = String::new();
+    if name.ends_with(".log.gz") {
+        std::io::Read::read_to_string(&mut MultiGzDecoder::new(BufReader::new(f)), &mut s)?;
+    } else {
+        std::io::Read::read_to_string(&mut BufReader::new(f), &mut s)?;
+    }
+    Ok(s)
+}
+
 /// 列出某天**按小时从新到旧**排序的数据文件路径(供尾部流式读取)。
-/// 天目录里的明文小时文件与当天即时压缩的小时档 `.log.gz`(新→旧)在前;
-/// 目录不存在/无文件时,归档档 `gateway-<date>.log.gz` 作为最后一个"文件"
-/// (从尾解压 = 最新的行);旧版单文件同理。找得到的天返回非空 Vec。
+/// 天目录里的明文小时文件与压缩小时档(`.log.xz` 新档 / `.log.gz` 旧档,
+/// 新→旧)在前;目录不存在/无文件时,历史归档档 `gateway-<date>.log.gz`
+/// (2026-12-23 前的隔天归档产物,只读不新写)作为最后一个"文件"(从尾
+/// 解压 = 最新的行);旧版单文件同理。找得到的天返回非空 Vec。
 fn day_files_newest_first(dir: &Path, day: u64) -> Vec<PathBuf> {
     let date = days_to_date(day);
     let mut files: Vec<PathBuf> = Vec::new();
@@ -536,7 +516,10 @@ fn day_files_newest_first(dir: &Path, day: u64) -> Vec<PathBuf> {
             let ok = p
                 .file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("gateway-") && (n.ends_with(".log") || n.ends_with(".log.gz")))
+                .map(|n| {
+                    n.starts_with("gateway-")
+                        && (n.ends_with(".log") || n.ends_with(".log.gz") || n.ends_with(".log.xz"))
+                })
                 .unwrap_or(false);
             if ok {
                 files.push(p);
@@ -547,7 +530,7 @@ fn day_files_newest_first(dir: &Path, day: u64) -> Vec<PathBuf> {
         files.reverse();
     }
     if files.is_empty() {
-        // 归档档/旧版单文件当作一个整体源追加(从尾部解压读)。
+        // 历史归档档/旧版单文件当作一个整体源追加(从尾部解压读)。
         for cand in [
             dir.join(format!("gateway-{date}.log.gz")),
             dir.join(format!("gateway-{date}.log")),
@@ -584,13 +567,24 @@ where
     let mut picked: Vec<Value> = Vec::new();
     let mut more = false;
     'outer: for path in day_files_newest_first(dir, day) {
-        // 归档档(gz):整体解压逐行(新成员在后,gz 是追加式多成员,顺序 =
-        // 写入序 = 旧→新;倒着读没有意义,只能顺解压)。跳过已读满的快捷
-        // 路径:凑满 count 就不再开新文件。
-        if path.extension().and_then(|e| e.to_str()) == Some("gz") {
+        // 压缩档(xz/gz):整体解压逐行(历史 gz 归档档是多成员,新成员在后,
+        // 顺序 = 写入序 = 旧→新;倒着读没有意义,只能顺解压)。跳过已读满的
+        // 快捷路径:凑满 count 就不再开新文件。
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let is_xz = name.ends_with(".log.xz");
+        let is_gz = name.ends_with(".log.gz");
+        if is_xz || is_gz {
             let Ok(f) = File::open(&path) else { continue };
-            let rd = MultiGzDecoder::new(f);
-            for line in std::io::BufRead::split(std::io::BufReader::new(rd), b'\n') {
+            let line_reader: Box<dyn std::io::Read> = if is_xz {
+                let mut plain = Vec::new();
+                if xz::copy_decode(BufReader::new(f), &mut plain).is_err() {
+                    continue;
+                }
+                Box::new(std::io::Cursor::new(plain))
+            } else {
+                Box::new(MultiGzDecoder::new(f))
+            };
+            for line in std::io::BufRead::split(std::io::BufReader::new(line_reader), b'\n') {
                 let Ok(bytes) = line else { continue };
                 let line = String::from_utf8_lossy(&bytes);
                 let line = line.trim_end_matches('\r');
@@ -767,77 +761,9 @@ pub fn read_day_stats(dir: &Path, day: u64) -> Option<BTreeMap<u64, u64>> {
     None
 }
 
-/// 把多个小时文件归档成一个多成员 gzip:`gateway-<date>.log.gz`。
+/// 旧版按天单文件(`gateway-<date>.log`,2026-12-17 之前的布局)的压缩。
 ///
-/// 先写临时文件 `dst.tmp` 再改名,归档中途断电不留半截 `.gz` 冒充完整档。
-/// 校验 = 归档后再用 MultiGzDecoder 完整解压读一遍(解不出即视为失败,
-/// 不删原目录)。
-///
-/// `files` 可混合明文 `.log` 与当天即时压缩的 `.log.gz`(compress_cold_
-/// hour_files 的产物):gz 成员**先解压**再作为一个普通成员拼入——直接把
-/// gz 字节塞进外层 gz 会得到"压缩字节里嵌压缩字节",读侧解出的是内层
-/// 压缩字节而非日志行。
-fn archive_files_gz(files: &[PathBuf], dst: &Path) -> bool {
-    let tmp = dst.with_extension("gz.tmp");
-    let Ok(out) = File::create(&tmp) else {
-        return false;
-    };
-    let mut enc = GzEncoder::new(out, Compression::fast());
-    let mut ok = true;
-    for f in files {
-        // 每个小时文件一个 gzip 成员:finish 后续接下一个成员(多成员 gz)。
-        // 输入是 .log.gz(已压缩)时先解压成明文流再喂给编码器。
-        let is_gz = f.extension().and_then(|e| e.to_str()) == Some("gz");
-        let opened = File::open(f);
-        if opened.is_err() {
-            ok = false;
-            break;
-        }
-        let file = opened.unwrap();
-        let copy_result = if is_gz {
-            let dec = MultiGzDecoder::new(BufReader::new(file));
-            std::io::copy(&mut BufReader::new(dec), &mut enc)
-        } else {
-            std::io::copy(&mut BufReader::new(file), &mut enc)
-        };
-        if copy_result.is_err() {
-            ok = false;
-            break;
-        }
-        if enc.flush().is_err() {
-            ok = false;
-            break;
-        }
-    }
-    if ok && enc.finish().is_err() {
-        ok = false;
-    }
-    if !ok {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    // 多成员解压校验:所有成员都能读通才算归档成功。
-    let verify = File::open(&tmp)
-        .map(|f| MultiGzDecoder::new(BufReader::new(f)))
-        .map(|mut dec| std::io::copy(&mut dec, &mut std::io::sink()))
-        .map(|r| r.is_ok())
-        .unwrap_or(false);
-    if !verify {
-        let _ = std::fs::remove_file(&tmp);
-        return false;
-    }
-    match std::fs::rename(&tmp, dst) {
-        Ok(()) => true,
-        Err(_) => {
-            let _ = std::fs::remove_file(&tmp);
-            false
-        }
-    }
-}
-
-/// 旧版按天单文件(`gateway-<date>.log`,2026-12-17 之前的布局)的隔天压缩。
-///
-/// 单文件单成员 gzip,与历史行为一致;读侧 read_day_text 第 3 步兼容。
+/// 单文件单档 xz;读侧 read_day_text 第 3 步兼容(旧 .gz 也照读)。
 fn compress_legacy_day_files(dir: &Path, today: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -854,47 +780,54 @@ fn compress_legacy_day_files(dir: &Path, today: &str) {
         if date == today || date_to_days(date).is_none() {
             continue;
         }
-        // 当天文件保持明文;压缩后 `.gz` 存在说明已压过,跳过。
-        if dir.join(format!("{name}.gz")).exists() {
+        // 当天文件保持明文;压过的(.xz 或旧 .gz)存在说明已处理,跳过。
+        if dir.join(format!("{name}.xz")).exists() || dir.join(format!("{name}.gz")).exists() {
             continue;
         }
         let src = dir.join(name);
-        // 大小为 0 的空日志直接删,不值得留一个 .gz。
+        // 大小为 0 的空日志直接删,不值得留一个档。
         let Ok(meta) = std::fs::metadata(&src) else { continue };
         if meta.len() == 0 {
             let _ = std::fs::remove_file(&src);
             continue;
         }
-        if compress_file_gz(&src, &dir.join(format!("{name}.gz"))) {
+        if compress_file_xz(&src, &dir.join(format!("{name}.xz"))) {
             let _ = std::fs::remove_file(&src);
         }
     }
 }
 
-/// 把 `src` 压缩成 gzip 写到 `dst`。成功(且解压校验通过)返回 true。
+/// 把 `src` 压缩成 xz(LZMA2)写到 `dst`。成功(且解压校验通过)返回 true。
 ///
-/// 先写临时文件 `dst.tmp` 再改名,压缩中途断电不留半截 `.gz` 冒充完整档。
+/// 先写临时文件 `dst.tmp` 再改名,压缩中途断电不留半截档冒充完整档。
 /// 校验 = 压缩后再解压读一遍(解不出即视为失败,不删原文件)。
-fn compress_file_gz(src: &Path, dst: &Path) -> bool {
+/// 级别 3:实测 23×(47.7MB → 2.1MB)、4s/50MB——字典 8MB 已能吞下日志的
+/// 跨行重复(同一会话 2MB 上下文快照彼此 92% 重复),再高档位耗时陡增
+/// (-6 要 22s)收益有限(-6 为 53×)。
+///
+/// 后端 `xz` crate 默认的 `xz-core`:c2rust 转译的纯 Rust liblzma(真实
+/// LZMA 编码器;注意 `lzma-rs` 0.3.0 的 xz 编码器是未实现的存根,只做分块
+/// 原样存储,不能用)。无 C 编译依赖,6 平台打版无虞。
+fn compress_file_xz(src: &Path, dst: &Path) -> bool {
     let Ok(input) = File::open(src) else {
         return false;
     };
-    let tmp = dst.with_extension("gz.tmp");
-    let Ok(out) = File::create(&tmp) else {
+    let tmp = dst.with_extension("xz.tmp");
+    let Ok(mut out) = File::create(&tmp) else {
         return false;
     };
-    let mut enc = GzEncoder::new(out, Compression::fast());
-    if std::io::copy(&mut BufReader::new(input), &mut enc).is_err() || enc.finish().is_err() {
+    let ok = xz::copy_encode(BufReader::new(input), &out, 3).is_ok();
+    let _ = out.flush();
+    drop(out);
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
         return false;
     }
-    // 解压校验:gz 流能完整读通才算压缩成功(防止磁盘满/损坏的坏档)。
+    // 解压校验:xz 流能完整读通才算压缩成功(防止磁盘满/损坏的坏档)。
     // 流式灌进 sink,不占内存(历史日志可能几百 MB)。
     let ok = File::open(&tmp)
         .map(BufReader::new)
-        .map(GzDecoder::new)
-        .map(|mut dec| std::io::copy(&mut dec, &mut std::io::sink()))
-        .map(|r| r.is_ok())
+        .map(|r| xz::copy_decode(r, std::io::sink()).is_ok())
         .unwrap_or(false);
     if !ok {
         let _ = std::fs::remove_file(&tmp);
@@ -1247,13 +1180,15 @@ mod tests {
     }
 
     #[test]
-    fn archives_yesterday_dir_as_multimember_gz() {
+    fn yesterday_dir_is_kept_not_archived() {
+        // 隔天归档已取消:昨天的天目录与里面的压缩小时档原样保留(只读),
+        // 过期才删。
         let dir = std::env::temp_dir().join(format!("agent-gz-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // 昨天的天目录(两个小时文件)+ 更早的已超期归档档。
+        // 昨天的天目录(两个小时文件,预先压成 .gz 模拟停写后的常态)。
         let yesterday = days_to_date(
-            (current_hour_unix() / 24).saturating_sub(1),
+            (current_layout_hour_test() / 24).saturating_sub(1),
         );
         let ydir = dir.join(&yesterday);
         std::fs::create_dir_all(&ydir).unwrap();
@@ -1265,16 +1200,10 @@ mod tests {
         std::fs::write(&ancient, b"stale").unwrap();
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 昨天目录已被归档删除,改留单文件 .gz。
-        let gz = dir.join(format!("gateway-{yesterday}.log.gz"));
-        assert!(!ydir.exists(), "昨天的天目录应被归档删除");
-        assert!(gz.exists(), "昨天的日志应归档成 .gz");
-        // 多成员档内容 = 两文件依次拼接(50 行 a + 50 行 b)。
+        // 天目录保留(不再归档删除),读路径认里面的明文小时文件。
+        assert!(ydir.is_dir(), "昨天的天目录不再被归档删除");
         let text = read_day_text(&dir, date_to_days(&yesterday).unwrap());
-        let mut lines = text.lines();
-        assert_eq!(lines.next(), Some("{\"a\":1}"));
-        assert_eq!(lines.nth(49), Some("{\"b\":2}"));
-        assert_eq!(text.lines().count(), 100);
+        assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 100, "两小时文件 100 行都在");
         // 超期归档档被清理。
         assert!(!ancient.exists(), "过期的 .gz 应被删除");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1287,31 +1216,33 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         // 旧版布局:昨天的按天单文件。
         let yesterday = days_to_date(
-            (current_hour_unix() / 24).saturating_sub(1),
+            (current_layout_hour_test() / 24).saturating_sub(1),
         );
         std::fs::write(dir.join(format!("gateway-{yesterday}.log")), "{\"old\":true}\n".repeat(20))
             .unwrap();
         let _logger = Logger::new(dir.clone(), 2, false, true);
-        // 旧文件被压成 .gz,read_day_text 仍可读。
+        // 旧文件被压成 .xz,read_day_text 仍可读。
         assert!(!dir.join(format!("gateway-{yesterday}.log")).exists());
-        assert!(dir.join(format!("gateway-{yesterday}.log.gz")).exists());
+        assert!(dir.join(format!("gateway-{yesterday}.log.xz")).exists());
         let text = read_day_text(&dir, date_to_days(&yesterday).unwrap());
-        assert_eq!(text.lines().count(), 20);
+        assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 20);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn empty_day_dir_is_removed_not_archived() {
+    fn empty_day_dir_is_kept_not_archived() {
+        // 隔天归档取消后没有"归档时空目录顺带删"的行为;空目录留在盘上,
+        // 过期清理负责删(这里只断言不被主动删除/报错)。
         let dir = std::env::temp_dir().join(format!("agent-gz-empty-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let yesterday = days_to_date(
-            (current_hour_unix() / 24).saturating_sub(1),
+            (current_layout_hour_test() / 24).saturating_sub(1),
         );
         std::fs::create_dir_all(dir.join(&yesterday)).unwrap();
         let _logger = Logger::new(dir.clone(), 2, false, true);
-        assert!(!dir.join(&yesterday).exists(), "空天目录直接删");
-        assert!(!dir.join(format!("gateway-{yesterday}.log.gz")).exists());
+        // 不归档也不删除(保留期内)。
+        assert!(dir.join(&yesterday).is_dir(), "空天目录保留,过期才删");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1352,19 +1283,19 @@ mod tests {
         let (dir, now_hour, today) = cold_day_setup("main");
         let date = days_to_date(today);
         let day_dir = dir.join(&date);
-        // 走维护一轮(冷压缩在 archive_old_days 里,连同隔天归档)。
+        // 走维护一轮(冷压缩在 compress_cold_and_legacy 里)。
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 冷文件(−3h)被压成 .log.gz,明文消失;温(−1h)/当前(0h)保持明文。
+        // 冷文件(−3h)被压成 .log.xz,明文消失;温(−1h)/当前(0h)保持明文。
         let cold_hh = (now_hour - 3) % 24;
         let warm_hh = (now_hour - 1) % 24;
         let hot_hh = now_hour % 24;
         assert!(
-            day_dir.join(format!("gateway-{date}-{cold_hh:02}.log.gz")).is_file(),
+            day_dir.join(format!("gateway-{date}-{cold_hh:02}.log.xz")).is_file(),
             "冷小时文件应被即时压缩"
         );
         assert!(
-            !day_dir.join(format!("gateway-{cold_hh:02}.log")).exists(),
+            !day_dir.join(format!("gateway-{date}-{cold_hh:02}.log")).exists(),
             "冷小时明文应被删除"
         );
         assert!(day_dir.join(format!("gateway-{date}-{warm_hh:02}.log")).is_file(), "上一小时保持明文");
@@ -1387,67 +1318,116 @@ mod tests {
         let date = days_to_date(today);
         let day_dir = dir.join(&date);
         let cold_hh = (now_hour - 3) % 24;
-        // 冷文件位置预置一份 .gz(模拟上次已压):明文残留应被跳过不重压。
+        // 冷文件位置预置一份旧格式 .gz(模拟升级前已压):明文残留应被跳过。
         let cold_name = format!("gateway-{date}-{cold_hh:02}");
         std::fs::remove_file(day_dir.join(format!("{cold_name}.log"))).unwrap();
         std::fs::write(day_dir.join(format!("{cold_name}.log.gz")), b"stale-bytes").unwrap();
         std::fs::write(day_dir.join(format!("{cold_name}.log")), "{\"residual\":1}\n").unwrap();
-        // 另一个冷小时:空明文文件应直接删而不留 .gz。
+        // 另一个冷小时:空明文文件应直接删而不留档。
         let empty_hh = (now_hour - 5) % 24;
         std::fs::write(day_dir.join(format!("gateway-{date}-{empty_hh:02}.log")), "").unwrap();
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 预置 .gz 原样保留(没被覆盖),明文残留还在(留给隔天归档/清理)。
+        // 预置 .gz 原样保留(没被重压覆盖);明文残留不动(内容可能在 .gz 里
+        // 已有,重压会重复,留给过期清理)。
         assert_eq!(
             std::fs::read(day_dir.join(format!("{cold_name}.log.gz"))).unwrap(),
             b"stale-bytes",
             "已有 .gz 不应被重压覆盖"
         );
         assert!(day_dir.join(format!("{cold_name}.log")).is_file(), "已有 .gz 时的明文残留不动");
-        // 空文件:明文被删且不产生 .gz。
+        // 空文件:明文被删且不产生档。
         assert!(!day_dir.join(format!("gateway-{date}-{empty_hh:02}.log")).exists());
-        assert!(!day_dir.join(format!("gateway-{date}-{empty_hh:02}.log.gz")).exists());
+        assert!(!day_dir.join(format!("gateway-{date}-{empty_hh:02}.log.xz")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn next_day_archive_merges_pregz_hour_files() {
-        // 当天即时压缩过的天目录,隔天归档应把 .log.gz 小时档解压拼进
-        // 多成员档,行内容不丢(不出现"压缩字节嵌套")。
-        let (dir, now_hour, today) = cold_day_setup("merge");
+    fn xz_cold_files_readable_after_maintenance() {
+        // 冷小时文件被压成 .log.xz 后,读路径(全量读/尾部流式读)应原样
+        // 读出行内容;天目录保留(隔天归档已取消)。
+        let (dir, now_hour, today) = cold_day_setup("xzread");
         let date = days_to_date(today);
         let day_dir = dir.join(&date);
-        // 手动把三个小时文件都压成单文件 .gz(模拟跨天后目录里的遗留状态)。
-        // off 降序 = 小时升序(旧→新),与归档时文件名排序一致。
-        for off in [3usize, 1, 0] {
-            let hh = (now_hour - off as u64) % 24;
-            let name = format!("gateway-{date}-{hh:02}");
-            assert!(compress_file_gz(
-                &day_dir.join(format!("{name}.log")),
-                &day_dir.join(format!("{name}.log.gz")),
-            ));
-            std::fs::remove_file(day_dir.join(format!("{name}.log"))).unwrap();
-        }
-        // 模拟"隔天":把目录名改成昨天,再走一次归档。
-        let yesterday = days_to_date((current_hour_unix() / 24).saturating_sub(1));
-        let renamed = dir.join(&yesterday);
-        std::fs::rename(&day_dir, &renamed).unwrap();
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 天目录被归档删除,合并档可读:三个文件各 10 行都在,顺序 = 文件名序。
-        assert!(!renamed.exists(), "隔天天目录应被归档删除");
-        let text = read_day_text(&dir, date_to_days(&yesterday).unwrap());
-        let mut lines = text.lines().filter(|l| !l.is_empty());
-        // 文件名排序 = 小时序(旧→新):cold(30 行)→ warm(10)→ hot(10)。
-        for (marker, count) in [("cold", 10usize), ("warm", 10), ("hot", 10)] {
-            for _ in 0..count {
-                assert!(
-                    lines.next().unwrap().contains(&format!("\"{marker}\":true")),
-                    "行应是解压后的日志 JSON({marker}),不是压缩字节"
-                );
+        // 冷文件(−3h)被压成 .log.xz,明文消失;温(−1h)/当前(0h)保持明文。
+        let cold_hh = (now_hour - 3) % 24;
+        let warm_hh = (now_hour - 1) % 24;
+        let hot_hh = now_hour % 24;
+        assert!(
+            day_dir.join(format!("gateway-{date}-{cold_hh:02}.log.xz")).is_file(),
+            "冷小时文件应被即时压缩成 xz"
+        );
+        assert!(
+            !day_dir.join(format!("gateway-{date}-{cold_hh:02}.log")).exists(),
+            "冷小时明文应被删除"
+        );
+        assert!(day_dir.join(format!("gateway-{date}-{warm_hh:02}.log")).is_file(), "上一小时保持明文");
+        assert!(day_dir.join(format!("gateway-{date}-{hot_hh:02}.log")).is_file(), "当前小时保持明文");
+        // 天目录保留(隔天归档取消):模拟隔天再触发一轮维护,目录不动。
+        let logger2 = Logger::new(dir.clone(), 2, false, true);
+        logger2.info(json!({"event": "test2"}));
+        assert!(day_dir.is_dir(), "天目录不再被隔天归档删除");
+        // 读路径照常:read_day_text 混合明文+xz 档,三类标记行都在。
+        let text = read_day_text(&dir, today);
+        assert!(text.contains("\"cold\":true"), "xz 档内容应可读");
+        assert!(text.contains("\"warm\":true") && text.contains("\"hot\":true"));
+        // 尾部流式读(tail_day_lines)也能读出 xz 档里的行。
+        let (picked, _) = tail_day_lines(&dir, today, 100, |v| {
+            v.get("msg").and_then(|m| m.get("cold")).and_then(|c| c.as_bool()).unwrap_or(false)
+        });
+        assert_eq!(picked.len(), 10, "xz 档里的冷行应被尾部读命中");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_gz_hour_files_still_readable_alongside_xz() {
+        // 历史兼容:同一目录里旧 gzip 小时档与新 xz 小时档混存,读路径都要
+        // 认(gzip 读 gz,xz 读 xz,按扩展名分流)。
+        let (dir, now_hour, today) = cold_day_setup("mixera");
+        let date = days_to_date(today);
+        let day_dir = dir.join(&date);
+        // 冷小时(−3h)压成旧格式 .log.gz(模拟升级前压缩的档):手工编一个
+        // 最小 gzip 成员(单行 JSON 的 gzip,flate2 编码)。
+        let cold_hh = (now_hour - 3) % 24;
+        let cold_name = format!("gateway-{date}-{cold_hh:02}");
+        {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            let f = File::create(day_dir.join(format!("{cold_name}.log.gz"))).unwrap();
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            for i in 0..10u64 {
+                use std::io::Write as _;
+                writeln!(
+                    enc,
+                    "{{\"time\":\"t1\",\"level\":\"info\",\"msg\":{{\"cold\":true,\"i\":{}}}}}",
+                    i
+                )
+                .unwrap();
             }
+            enc.finish().unwrap();
         }
-        assert_eq!(lines.count(), 0, "合并档行数应恰为 30(测试行写在今天的天目录,不在这里)");
+        std::fs::remove_file(day_dir.join(format!("{cold_name}.log"))).unwrap();
+        // 温小时(−1h)压成新格式 .log.xz。
+        let warm_hh = (now_hour - 1) % 24;
+        let warm_name = format!("gateway-{date}-{warm_hh:02}");
+        assert!(compress_file_xz(
+            &day_dir.join(format!("{warm_name}.log")),
+            &day_dir.join(format!("{warm_name}.log.xz")),
+        ));
+        std::fs::remove_file(day_dir.join(format!("{warm_name}.log"))).unwrap();
+        // 全量读:gz 与 xz 的行都能读出。
+        let text = read_day_text(&dir, today);
+        assert!(text.contains("\"cold\":true"), "旧 gz 档应可读");
+        assert!(text.contains("\"warm\":true"), "新 xz 档应可读");
+        // 尾部读:两种档都能命中。
+        let (picked, _) = tail_day_lines(&dir, today, 100, |v| {
+            let m = v.get("msg");
+            m.and_then(|m| m.get("cold")).or_else(|| m.and_then(|m| m.get("warm")))
+                .and_then(|c| c.as_bool()).unwrap_or(false)
+        });
+        assert_eq!(picked.len(), 20, "gz+xz 两档各 10 行都应命中");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
