@@ -4590,6 +4590,9 @@ function logMatchSnippet(entry, kw) {
 // 命中/判定日志也带 route)∪ 日志里实际流经过的路由(route_hit 事件,配置可能
 // 已删但历史日志还在)。每次 refreshLogs 重建选项但**保留当前选中值**(值不在
 // 候选里时——如配置删除后清空日志——回退到「全部路由」)。
+// 3 秒轮询的增量路径每轮都调这里:候选拼签名,**没变就不重建**(重建一个
+// 正被用户点开的 <select> 还会把它收起,滚动中的重绘纯属打断)。
+let routeFilterSig = null;
 function syncRouteFilterOptions(logs) {
   const sel = document.getElementById("logsRouteFilter");
   if (!sel) return;
@@ -4605,6 +4608,10 @@ function syncRouteFilterOptions(logs) {
   (Array.isArray(logs) ? logs : []).forEach((e) => {
     if (e && e.event === "route_hit" && e.route) push(e.route);
   });
+  // 签名 = 候选序列 + 当前选中值(选中项不在候选里要回退,也得重建)。
+  const sig = names.join("\u0000") + "\u0000#" + keep;
+  if (sig === routeFilterSig) return;
+  routeFilterSig = sig;
   sel.innerHTML = "";
   const all = el("option", null, t("log_route_filter_all"));
   all.value = "";
@@ -5525,11 +5532,11 @@ function main() {
   });
 
   loadAll();
-  // 日志页签定时刷新(含用量统计)。
+  // 日志页签定时刷新(含用量统计)。renderHourlyUsage 已在 refreshLogs 里
+  // 调用(两边都有 10s 后端缓存 + 前端签名去重,这里不再重复调,省一次 IPC)。
   logTimer = setInterval(() => {
     if (document.querySelector(".side-item.active")?.dataset.tab === "logs") {
       refreshLogs();
-      renderHourlyUsage();
     }
   }, 3000);
 }

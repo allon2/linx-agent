@@ -1621,7 +1621,10 @@ svg.flow-links {
 
 .log-table {
   width: 100%;
-  border-collapse: collapse;
+  /* separate(默认 border-spacing:0):collapsed border 的大表在 Chromium
+     滚动时逐格合并重算,绘制成本明显更高;每格只有下边框,视觉无差。 */
+  border-collapse: separate;
+  border-spacing: 0;
 }
 
 /* 「加载更多」行(日志列表底部,文件日志按需分页入口)。 */
@@ -1637,6 +1640,13 @@ svg.flow-links {
   padding: 4px 8px;
   border-bottom: 1px solid var(--border);
   white-space: nowrap;
+}
+
+/* 视口外的日志行跳过布局与绘制(500 行表格滚动减负);contain-intrinsic
+   给占位高度,行高稳定 = 滚动条不跳。 */
+.log-table tbody tr {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 31px;
 }
 
 .log-table th {
