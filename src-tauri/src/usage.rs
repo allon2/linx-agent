@@ -90,8 +90,7 @@ impl UsageRecord {
         })
     }
 
-    /// 从 JSON 行还原(测试与后续诊断用;统计只读内存环)。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// 从 JSON 行还原(落盘文件回读——`stats_since` 文件优先的数据源)。
     pub fn from_json(v: &Value) -> Option<UsageRecord> {
         Some(UsageRecord {
             time: v.get("time")?.as_u64()?,
@@ -202,10 +201,45 @@ impl UsageStore {
     ///
     /// `since` 由前端给(本地「今天 00:00」)——本机进程,前端时钟即本机时区,
     /// 不用后端再猜时区。返回与 [`UsageStore::stats`] 的 `total` 同构的 JSON。
+    ///
+    /// **数据源 = 落盘文件优先**(2026-12-23):`record` 先落盘再进内存环,
+    /// 文件是超集——直接读 [since, now] 覆盖的 UTC 天文件逐条过滤,重启后
+    /// 托盘卡仍显示重启前的累计(此前只读内存环,重启清零,表现为"重启后
+    /// 今天的量从 0 重新开始");文件不可用(dir=None 的测试场景)回退内存环。
     pub fn stats_since(&self, since: u64) -> Value {
         let mut total = Agg::default();
-        for r in self.snapshot().iter().filter(|r| r.time >= since) {
-            total.add(r);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(since);
+        let mut used_file = false;
+        if let Some(file) = &self.file {
+            used_file = true;
+            let first_day = since / 86400;
+            let last_day = now / 86400;
+            for day in first_day..=last_day {
+                let path = file.dir.join(format!("usage-{}.jsonl", days_to_date(day)));
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in text.lines() {
+                    let Ok(v) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let t = v.get("time").and_then(Value::as_u64).unwrap_or(0);
+                    if t < since || t > now {
+                        continue;
+                    }
+                    if let Some(r) = UsageRecord::from_json(&v) {
+                        total.add(&r);
+                    }
+                }
+            }
+        }
+        if !used_file {
+            for r in self.snapshot().iter().filter(|r| r.time >= since) {
+                total.add(r);
+            }
         }
         total.to_json(json!("since"))
     }
@@ -600,6 +634,30 @@ mod tests {
         assert_eq!(s["output_tokens"], 2_000);
         // since=0 = 全量。
         assert_eq!(store.stats_since(0)["requests"], 2);
+    }
+
+    #[test]
+    fn stats_since_reads_disk_after_restart() {
+        // 托盘卡"今天"重启不丢:record 先落盘再进环,stats_since 读文件——
+        // 新 store(内存环空,模拟刚重启)也能看到已落盘的量。
+        let dir = std::env::temp_dir().join(format!("agent-usage-since-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        {
+            let store = UsageStore::new(Some(dir.clone()), 10);
+            let mut a = rec("gpt-4o", 200, 100, 50);
+            a.time = now - 600;
+            store.record(a);
+        } // store 释放 = 模拟重启(内存环没了,文件还在)。
+        let fresh = UsageStore::new(Some(dir.clone()), 10);
+        let s = fresh.stats_since(now - 3600);
+        assert_eq!(s["requests"], 1, "重启后应从落盘文件看到重启前的记录");
+        assert_eq!(s["input_tokens"], 100);
+        assert_eq!(s["output_tokens"], 50);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

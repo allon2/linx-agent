@@ -13,20 +13,27 @@
 //!   与纯图片行不算)。
 //! - 费用估算 = 各 token 类别 × 内置单价表(按转录里的模型名;查不到价
 //!   的模型不计入,费用显示为「—」)。
+//!
+//! **落盘缓存**(2026-12-23):扫描结果按「项目 × 本地天」分桶存到数据目录
+//! `claude-usage-days.json`。重启后先读缓存立即显示(转录扫一遍是秒级,
+//! 但转录可能被 Claude Code 清理/会话太多变慢,缓存让历史不丢、秒开)。
+//! 扫描覆盖合并:本次扫到的 (项目,天) 覆盖缓存对应桶,转录里已清掉的天
+//! 保留缓存值——历史累计不缩水。天键 = **本地日期**(前端传运行时 tz 偏移,
+//! 后端不猜时区,与图表 day_start 同一模式)。
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
-/// 单个项目的用量聚合。
+/// 单个项目的用量聚合(范围求和后的展示行)。
 #[derive(Default, Clone, serde::Serialize)]
 pub struct ProjectUsage {
     /// 项目显示名 = cwd 最后一段(如 `notes-web`);cwd 缺失时回退目录名。
     pub project: String,
     /// 项目根目录(完整路径,用于展示与区分同名)。
     pub cwd: String,
-    /// 会话数(去重 sessionId)。
+    /// 会话数(转录文件数,按范围过滤)。
     pub sessions: u64,
     /// 用户发言条数。
     pub user_turns: u64,
@@ -40,11 +47,57 @@ pub struct ProjectUsage {
     pub cost_usd: Option<f64>,
 }
 
+/// 单天聚合(缓存分桶的最小单位)。
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DayAgg {
+    pub sessions: u64,
+    pub user_turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub thinking_tokens: u64,
+    /// None = 该天所有行都查不到单价(展示「—」);部分查得到 = 已计的部分和。
+    pub cost_usd: Option<f64>,
+    /// 该天「查不到单价」的 assistant 行数:> 0 表示费用可能低估
+    /// (缓存读 +1 的行覆盖合并时用于决定是否回退 None)。
+    pub unpriced_rows: u64,
+}
+
+/// 单项目的按天分桶(缓存条目)。
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ProjectDays {
+    pub project: String,
+    pub cwd: String,
+    /// 本地日期("yyyy-mm-dd")→ 当天聚合。
+    pub days: BTreeMap<String, DayAgg>,
+}
+
+/// 缓存文件根:{"updated": unix秒, "tz_offset": 秒, "projects": {key: ProjectDays}}
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct UsageCache {
+    pub updated: u64,
+    #[serde(default)]
+    pub tz_offset: i64,
+    #[serde(default)]
+    pub projects: BTreeMap<String, ProjectDays>,
+}
+
+/// 缓存更新时间(unix 秒;无缓存 = 0)。
+pub fn cache_updated() -> u64 {
+    load_cache().map(|c| c.updated).unwrap_or(0)
+}
+
 /// 转录目录:`~/.claude/projects/`。找不到(未装 Claude Code)返回 None。
 fn projects_root() -> Option<PathBuf> {
     let home = crate::config::legacy_home_dir();
     let p = home.join(".claude").join("projects");
     p.is_dir().then_some(p)
+}
+
+/// 缓存文件路径:数据目录下 `claude-usage-days.json`。
+fn cache_path() -> PathBuf {
+    crate::config::data_home_dir().join("claude-usage-days.json")
 }
 
 /// 项目显示名:cwd 最后一段;空回退目录名。
@@ -63,8 +116,6 @@ fn project_display(cwd: &str, fallback_dir: &str) -> (String, String) {
 }
 
 /// ISO8601 时间戳(`2026-11-26T04:53:15.319Z`)→ UNIX 秒(忽略亚秒)。
-/// 解析失败返回 None(该行跳过时间过滤……不,无时间的行按"在范围内"处理,
-/// 避免历史格式变化丢数据)。
 fn iso_to_unix(ts: &str) -> Option<u64> {
     // 手写解析:YYYY-MM-DDTHH:MM:SS(.fff)?(Z|±HH:MM)?
     let b = ts.as_bytes();
@@ -96,6 +147,25 @@ fn iso_to_unix(ts: &str) -> Option<u64> {
         secs += sign * (oh * 3600 + om * 60);
     }
     u64::try_from(secs).ok()
+}
+
+/// UNIX 秒 → 本地日期串("yyyy-mm-dd")。`tz_offset` = 本地比 UTC 快的秒数
+/// (前端 `-(new Date().getTimezoneOffset()) * 60` 传入,后端不猜时区)。
+fn local_day_key(unix_secs: u64, tz_offset: i64) -> String {
+    let local = unix_secs as i64 + tz_offset;
+    let days = local.div_euclid(86400);
+    // 反推 y-m-d(days_from_civil 的逆:civil_from_days)。
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// 单条转录行的用量抽取结果(内部累加用)。
@@ -143,16 +213,33 @@ fn is_user_turn(m: &Value) -> bool {
     }
 }
 
-/// 扫描转录目录,聚合时间范围 [since, until](unix 秒;None = 不限)内的
-/// 按项目用量。按总 token 降序。**一个 .jsonl 文件 = 一个会话**(文件级计
-/// 会话数;行级 sessionId 全程不变,不必去重)。
-pub fn scan_project_usage(since: Option<u64>, until: Option<u64>) -> Vec<ProjectUsage> {
+/// 估算单行费用。单价口径与 UsageRecord::compute_cost 一致(缓存读按输入
+/// 价 1/10、写按 1.25);thinking 已含在 output 内不另计。
+/// 返回 (费用, 是否计价成功)——失败(模型无单价)由调用方记 unpriced_rows。
+fn estimate_cost(u: &LineUse) -> (f64, bool) {
+    match crate::config::builtin_price(&u.model) {
+        Some((pin, pout)) => (
+            u.input as f64 / 1e6 * pin
+                + u.output as f64 / 1e6 * pout
+                + u.cache_read as f64 / 1e6 * pin * 0.1
+                + u.cache_write as f64 / 1e6 * pin * 1.25,
+            true,
+        ),
+        None => (0.0, false),
+    }
+}
+
+/// 扫描转录目录 → 「项目 × 本地天」分桶(tz_offset = 前端传的本地偏移秒)。
+/// **一个 .jsonl 文件 = 一个会话**(会话数在文件首次有计入行的天 +1——
+/// 跨零点的长会话会算进多天?不:会话数记在**该文件最早有数据的本地天**,
+/// 天级求和时不会重复计)。
+pub fn scan_days(tz_offset: i64) -> BTreeMap<String, ProjectDays> {
     let Some(root) = projects_root() else {
-        return Vec::new();
+        return BTreeMap::new();
     };
-    let mut acc: HashMap<String, ProjectUsage> = HashMap::new();
+    let mut acc: BTreeMap<String, ProjectDays> = BTreeMap::new();
     let Ok(dirs) = std::fs::read_dir(&root) else {
-        return Vec::new();
+        return acc;
     };
     for dir in dirs.flatten() {
         let dir_path = dir.path();
@@ -171,25 +258,16 @@ pub fn scan_project_usage(since: Option<u64>, until: Option<u64>) -> Vec<Project
             let Ok(reader) = std::fs::File::open(&path).map(BufReader::new) else {
                 continue;
             };
-            // 该文件聚合:项目键(取首个 cwd,缺失回退目录名)+ 会话计数 +
-            // 各类 token + 费用。文件读完一次性并入 acc(避免逐行查表)。
             let mut file_cwd = String::new();
-            let mut local = ProjectUsage::default();
-            let mut counted_session = false;
+            let mut first_day: Option<String> = None;
+            // 天桶:文件内逐行归日(跨零点的长会话各天的 token 各归各天;
+            // 会话数只记第一天)。
+            let mut per_day: BTreeMap<String, DayAgg> = BTreeMap::new();
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
                     continue;
                 };
-                if let Some(ts) = v.get("timestamp").and_then(|t| t.as_str()) {
-                    if let Some(sec) = iso_to_unix(ts) {
-                        if since.map(|s| sec < s).unwrap_or(false)
-                            || until.map(|u| sec > u).unwrap_or(false)
-                        {
-                            continue;
-                        }
-                    }
-                }
                 if file_cwd.is_empty() {
                     if let Some(cwd) = v.get("cwd").and_then(|c| c.as_str()) {
                         if !cwd.is_empty() {
@@ -197,22 +275,26 @@ pub fn scan_project_usage(since: Option<u64>, until: Option<u64>) -> Vec<Project
                         }
                     }
                 }
+                // 行时间戳缺失/解析失败:归到"未知"桶键 ""(不参与日期过滤,
+                // 只进「全部」范围)。
+                let day = v
+                    .get("timestamp")
+                    .and_then(|t| t.as_str())
+                    .and_then(iso_to_unix)
+                    .map(|sec| local_day_key(sec, tz_offset))
+                    .unwrap_or_default();
+                if first_day.is_none() && !day.is_empty() {
+                    first_day = Some(day.clone());
+                }
                 let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
                 match typ {
                     "user" => {
-                        if !counted_session {
-                            counted_session = true;
-                            local.sessions += 1;
-                        }
+                        let e = per_day.entry(day).or_default();
                         if is_user_turn(&v) {
-                            local.user_turns += 1;
+                            e.user_turns += 1;
                         }
                     }
                     "assistant" => {
-                        if !counted_session {
-                            counted_session = true;
-                            local.sessions += 1;
-                        }
                         let Some(msg) = v.get("message") else { continue };
                         let Some(mut u) = msg.get("usage").and_then(extract_usage) else {
                             continue;
@@ -222,37 +304,134 @@ pub fn scan_project_usage(since: Option<u64>, until: Option<u64>) -> Vec<Project
                             .and_then(|m| m.as_str())
                             .unwrap_or("")
                             .to_string();
-                        local.input_tokens += u.input;
-                        local.output_tokens += u.output;
-                        local.cache_read_tokens += u.cache_read;
-                        local.cache_write_tokens += u.cache_write;
-                        local.thinking_tokens += u.thinking;
-                        if let Some(cost) = estimate_cost(&u) {
-                            local.cost_usd = Some(local.cost_usd.unwrap_or(0.0) + cost);
+                        let e = per_day.entry(day).or_default();
+                        e.input_tokens += u.input;
+                        e.output_tokens += u.output;
+                        e.cache_read_tokens += u.cache_read;
+                        e.cache_write_tokens += u.cache_write;
+                        e.thinking_tokens += u.thinking;
+                        let (cost, priced) = estimate_cost(&u);
+                        if priced {
+                            e.cost_usd = Some(e.cost_usd.unwrap_or(0.0) + cost);
+                        } else {
+                            e.unpriced_rows += 1;
                         }
                     }
                     _ => {}
                 }
             }
-            // 项目键:文件内 cwd 优先,缺失回退目录名。同键并入 acc。
+            if per_day.is_empty() {
+                continue;
+            }
+            // 项目键:文件内 cwd 优先,缺失回退目录名。
             let key = if file_cwd.is_empty() { dir_name.clone() } else { file_cwd.clone() };
             let e = acc.entry(key).or_insert_with(|| {
                 let (project, cwd) = project_display(&file_cwd, &dir_name);
-                ProjectUsage { project, cwd, ..Default::default() }
+                ProjectDays { project, cwd, days: BTreeMap::new() }
             });
-            e.sessions += local.sessions;
-            e.user_turns += local.user_turns;
-            e.input_tokens += local.input_tokens;
-            e.output_tokens += local.output_tokens;
-            e.cache_read_tokens += local.cache_read_tokens;
-            e.cache_write_tokens += local.cache_write_tokens;
-            e.thinking_tokens += local.thinking_tokens;
-            if let Some(c) = local.cost_usd {
-                e.cost_usd = Some(e.cost_usd.unwrap_or(0.0) + c);
+            // 会话数:记在该文件最早有数据的本地天(跨天会话不重复计)。
+            let first_key = first_day
+                .or_else(|| per_day.keys().next().cloned())
+                .unwrap_or_default();
+            e.days.entry(first_key).or_default().sessions += 1;
+            for (day, agg) in per_day {
+                let dst = e.days.entry(day).or_default();
+                dst.user_turns += agg.user_turns;
+                dst.input_tokens += agg.input_tokens;
+                dst.output_tokens += agg.output_tokens;
+                dst.cache_read_tokens += agg.cache_read_tokens;
+                dst.cache_write_tokens += agg.cache_write_tokens;
+                dst.thinking_tokens += agg.thinking_tokens;
+                dst.unpriced_rows += agg.unpriced_rows;
+                if let Some(c) = agg.cost_usd {
+                    dst.cost_usd = Some(dst.cost_usd.unwrap_or(0.0) + c);
+                }
             }
         }
     }
-    let mut list: Vec<ProjectUsage> = acc.into_values().collect();
+    acc
+}
+
+/// 读缓存文件(不存在/坏 JSON = None)。
+pub fn load_cache() -> Option<UsageCache> {
+    let text = std::fs::read_to_string(cache_path()).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// 扫描 + 覆盖合并落盘:本次扫到的 (项目,天) 覆盖缓存对应桶;缓存里本次
+/// 没扫到的天保留(转录被清理后历史不缩水)。返回合并后的缓存。
+pub fn scan_and_save(tz_offset: i64) -> UsageCache {
+    let fresh = scan_days(tz_offset);
+    let mut cache = load_cache().unwrap_or(UsageCache {
+        updated: 0,
+        tz_offset,
+        projects: BTreeMap::new(),
+    });
+    cache.tz_offset = tz_offset;
+    for (key, pd) in fresh {
+        let entry = cache.projects.entry(key).or_insert_with(|| ProjectDays {
+            project: pd.project.clone(),
+            cwd: pd.cwd.clone(),
+            days: BTreeMap::new(),
+        });
+        entry.project = pd.project.clone();
+        entry.cwd = pd.cwd.clone();
+        for (day, agg) in pd.days {
+            // 覆盖语义:该天直接以本次扫描为准(费用重新计价,内置价表更新
+            // 时旧天也会修正);缓存独有的天原样保留(转录被清理不缩水)。
+            entry.days.insert(day, agg);
+        }
+    }
+    cache.updated = now_unix();
+    if let Ok(json) = serde_json::to_string_pretty(&cache) {
+        let p = cache_path();
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+    cache
+}
+
+/// 读取缓存并按范围求和:[since, until](unix 秒,天键 = 本地日期比较;
+/// None = 不限)。**只读缓存不扫盘**(重启后秒开;重扫由命令触发)。
+pub fn cached_usage(since: Option<u64>, until: Option<u64>, tz_offset: i64) -> Vec<ProjectUsage> {
+    let cache = load_cache().unwrap_or(UsageCache::default());
+    let since_day = since.map(|s| local_day_key(s, tz_offset));
+    let until_day = until.map(|u| local_day_key(u, tz_offset));
+    let mut list: Vec<ProjectUsage> = Vec::new();
+    for pd in cache.projects.values() {
+        let mut row = ProjectUsage {
+            project: pd.project.clone(),
+            cwd: pd.cwd.clone(),
+            ..Default::default()
+        };
+        for (day, agg) in &pd.days {
+            if let Some(sd) = &since_day {
+                if day.is_empty() || day < sd {
+                    continue;
+                }
+            }
+            if let Some(ud) = &until_day {
+                if day.is_empty() || day > ud {
+                    continue;
+                }
+            }
+            row.sessions += agg.sessions;
+            row.user_turns += agg.user_turns;
+            row.input_tokens += agg.input_tokens;
+            row.output_tokens += agg.output_tokens;
+            row.cache_read_tokens += agg.cache_read_tokens;
+            row.cache_write_tokens += agg.cache_write_tokens;
+            row.thinking_tokens += agg.thinking_tokens;
+            if let Some(c) = agg.cost_usd {
+                row.cost_usd = Some(row.cost_usd.unwrap_or(0.0) + c);
+            }
+        }
+        if row.sessions + row.user_turns + row.input_tokens + row.output_tokens > 0 {
+            list.push(row);
+        }
+    }
     list.sort_by(|a, b| {
         let ta = a.input_tokens + a.output_tokens + a.cache_read_tokens + a.cache_write_tokens;
         let tb = b.input_tokens + b.output_tokens + b.cache_read_tokens + b.cache_write_tokens;
@@ -261,17 +440,11 @@ pub fn scan_project_usage(since: Option<u64>, until: Option<u64>) -> Vec<Project
     list
 }
 
-/// 估算单行费用。单价口径与 UsageRecord::compute_cost 一致(缓存读按输入
-/// 价 1/10、写按 1.25);thinking 已含在 output 内不另计。
-fn estimate_cost(u: &LineUse) -> Option<f64> {
-    let meta = crate::config::builtin_price(&u.model)?;
-    let (pin, pout) = meta;
-    Some(
-        u.input as f64 / 1e6 * pin
-            + u.output as f64 / 1e6 * pout
-            + u.cache_read as f64 / 1e6 * pin * 0.1
-            + u.cache_write as f64 / 1e6 * pin * 1.25,
-    )
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -284,6 +457,16 @@ mod tests {
         // +08:00 的同一时刻 = UTC 前一天 20:53:15。
         assert_eq!(iso_to_unix("2026-11-26T12:53:15.000+08:00"), Some(1795668795));
         assert_eq!(iso_to_unix("garbage"), None);
+    }
+
+    #[test]
+    fn local_day_key_roundtrip() {
+        // UTC 2026-11-26T20:53:15 在 +08:00 本地 = 11-27。
+        assert_eq!(local_day_key(1795668795 + 8 * 3600 - 8 * 3600, 0), "2026-11-26");
+        assert_eq!(local_day_key(1795668795, 8 * 3600), "2026-11-26"); // 12:53 本地
+        // UTC 22:00 在 +08:00 = 次日 06:00。
+        let late = 1795668795 + (22 - 4) * 3600; // UTC 22:53:15
+        assert_eq!(local_day_key(late, 8 * 3600), "2026-11-27");
     }
 
     #[test]

@@ -562,7 +562,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage, rescan_claude_project_usage
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -1043,25 +1043,86 @@ fn get_usage_stats(state: tauri::State<'_, AppState>) -> Result<serde_json::Valu
 /// 会话转录(*.jsonl),把 assistant 行的 usage 归到行内 cwd 的项目目录——
 /// 与网关转发无关,统计的是**客户端本机**的用量(Magpie 风格)。
 /// `since`/`until` = unix 秒范围(可空 = 不限)。
+///
+/// **读落盘缓存**(`data/claude-usage-days.json`,按项目×本地天分桶):
+/// 重启后秒开且转录被清理后历史不丢。缓存过期(> 10 分钟)时后台重扫,
+/// 完成后落盘;「重新加载」按钮走 `rescan_claude_project_usage` 同步重扫。
+/// `tz_offset` = 前端运行时本地偏移秒(`-getTimezoneOffset() * 60`),天键
+/// 由它算,后端不猜时区。
 #[tauri::command]
 fn get_claude_project_usage(
+    state: tauri::State<'_, AppState>,
     since: Option<u64>,
     until: Option<u64>,
-) -> Result<Vec<serde_json::Value>, String> {
-    // 大转录目录全量解析在秒级:放 blocking 线程,不占命令池。
-    match tauri::async_runtime::block_on(async {
+    tz_offset: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let tz = tz_offset.unwrap_or(0);
+    let cache = claude_usage::load_cache();
+    let stale = match &cache {
+        Some(c) => {
+            let age = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+                .saturating_sub(c.updated);
+            age > 600
+        }
+        None => true,
+    };
+    // 缓存缺失或过期:后台重扫(扫描秒级,不阻塞本次返回;扫完落盘)。
+    if stale {
+        let gw = state.gateway.clone();
+        tauri::async_runtime::spawn(async move {
+            tauri::async_runtime::spawn_blocking(move || {
+                claude_usage::scan_and_save(tz);
+            })
+            .await
+            .ok();
+            let _ = gw;
+        });
+    }
+    let rows = match cache {
+        Some(_) => claude_usage::cached_usage(since, until, tz),
+        // 完全没有缓存(首次启动):同步扫一次,避免空表闪现。
+        None => {
+            let c = claude_usage::scan_and_save(tz);
+            // scan_and_save 已落盘,cached_usage 从盘读——直接给行,省一次 IO。
+            let _ = c;
+            claude_usage::cached_usage(since, until, tz)
+        }
+    };
+    let updated = claude_usage::cache_updated();
+    Ok(serde_json::json!({
+        "rows": rows.into_iter()
+            .map(|p| serde_json::to_value(p).unwrap_or_default())
+            .collect::<Vec<_>>(),
+        "updated": updated,
+    }))
+}
+
+/// 「用量」页「重新加载」:同步重扫转录 + 落盘,返回合并后的按范围求和行。
+#[tauri::command]
+fn rescan_claude_project_usage(
+    since: Option<u64>,
+    until: Option<u64>,
+    tz_offset: Option<i64>,
+) -> Result<serde_json::Value, String> {
+    let tz = tz_offset.unwrap_or(0);
+    tauri::async_runtime::block_on(async {
         tauri::async_runtime::spawn_blocking(move || {
-            Ok(claude_usage::scan_project_usage(since, until)
-                .into_iter()
-                .map(|p| serde_json::to_value(p).unwrap_or_default())
-                .collect::<Vec<_>>())
+            claude_usage::scan_and_save(tz);
+            let updated = claude_usage::cache_updated();
+            let rows = claude_usage::cached_usage(since, until, tz);
+            Ok(serde_json::json!({
+                "rows": rows.into_iter()
+                    .map(|p| serde_json::to_value(p).unwrap_or_default())
+                    .collect::<Vec<_>>(),
+                "updated": updated,
+            }))
         })
         .await
         .map_err(|e| format!("项目用量扫描失败: {e}"))?
-    }) {
-        Ok(v) => Ok(v),
-        Err(e) => Err(e),
-    }
+    })
 }
 
 /// 托盘悬浮卡片的今日用量:`since` = 前端本地「今天 00:00」(unix 秒)。

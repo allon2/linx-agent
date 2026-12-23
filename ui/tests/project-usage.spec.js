@@ -34,7 +34,8 @@ const MOCK_ROWS = [
 async function loadProjects(page, rows) {
   await loadPage(page, {
     get_status: STATUS,
-    get_claude_project_usage: rows,
+    // 新返回 = {rows, updated};兼容裸数组(mock 简写)。
+    get_claude_project_usage: { rows, updated: Math.floor(Date.now() / 1000) },
   });
   await page.locator('button[data-tab="projects"]').click();
 }

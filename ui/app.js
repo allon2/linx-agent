@@ -3194,24 +3194,18 @@ async function loadAgentClients() {
 }
 
 // ---- 用量页(按项目):本机 Claude Code 会话转录统计 ----
-// 数据源 = 后端 get_claude_project_usage(解析 ~/.claude/projects 的转录),
-// 与网关用量链路无关。token 缩位与用量统计同款(fmtTokens)。
-async function loadProjectUsage() {
+// 数据源 = 后端 get_claude_project_usage(读落盘缓存 data/claude-usage-days.json,
+// 过期后台重扫),与网关用量链路无关。token 缩位与用量统计同款(fmtTokens)。
+// 「重新加载」走 rescan_claude_project_usage(同步重扫 + 落盘)。
+function localTzOffsetSecs() {
+  return -new Date().getTimezoneOffset() * 60;
+}
+
+function renderProjectUsageRows(rows) {
   const box = document.getElementById("projectsUsage");
   const hint = document.getElementById("projectUsageHint");
   if (!box) return;
-  const days = Number(document.getElementById("projectRange")?.value || "0");
-  let since = null;
-  if (days > 0) since = Math.floor(Date.now() / 1000) - days * 86400;
-  let rows = [];
-  try {
-    rows = (await invoke("get_claude_project_usage", { since, until: null })) || [];
-  } catch (e) {
-    box.innerHTML = "";
-    box.append(el("div", "hint", String(e)));
-    return;
-  }
-  if (!rows.length) {
+  if (!rows || !rows.length) {
     box.innerHTML = "";
     box.append(el("div", "hint", t("projects_none")));
     if (hint) hint.textContent = "";
@@ -3220,7 +3214,6 @@ async function loadProjectUsage() {
   const totalIn = rows.reduce((s, r) => s + (r.input_tokens || 0), 0);
   const totalOut = rows.reduce((s, r) => s + (r.output_tokens || 0), 0);
   const totalCache = rows.reduce((s, r) => s + (r.cache_read_tokens || 0) + (r.cache_write_tokens || 0), 0);
-  const totalThink = rows.reduce((s, r) => s + (r.thinking_tokens || 0), 0);
   const totalCost = rows.reduce((s, r) => s + (r.cost_usd || 0), 0);
   if (hint) {
     hint.textContent = `${rows.length} ${t("proj_col_project")} · ${fmtTokens(totalIn + totalOut + totalCache)}` +
@@ -3253,6 +3246,41 @@ async function loadProjectUsage() {
   }
   table.append(tbody);
   box.append(table);
+}
+
+function projectUsageParams() {
+  const days = Number(document.getElementById("projectRange")?.value || "0");
+  let since = null;
+  if (days > 0) since = Math.floor(Date.now() / 1000) - days * 86400;
+  return { since, until: null, tzOffset: localTzOffsetSecs() };
+}
+
+async function loadProjectUsage() {
+  const box = document.getElementById("projectsUsage");
+  if (!box) return;
+  try {
+    const { since, until, tzOffset } = projectUsageParams();
+    // 兼容两种返回:新 {rows, updated} / 旧裸数组(mock)。
+    const res = await invoke("get_claude_project_usage", { since, until, tzOffset });
+    renderProjectUsageRows(Array.isArray(res) ? res : res && res.rows);
+  } catch (e) {
+    box.innerHTML = "";
+    box.append(el("div", "hint", String(e)));
+  }
+}
+
+// 「重新加载」:同步重扫转录 + 落盘(重启/历史都走缓存,这个按钮强制最新)。
+async function rescanProjectUsage() {
+  const box = document.getElementById("projectsUsage");
+  if (!box) return;
+  try {
+    const { since, until, tzOffset } = projectUsageParams();
+    const res = await invoke("rescan_claude_project_usage", { since, until, tzOffset });
+    renderProjectUsageRows(Array.isArray(res) ? res : res && res.rows);
+  } catch (e) {
+    box.innerHTML = "";
+    box.append(el("div", "hint", String(e)));
+  }
 }
 
 function renderAgents() {
@@ -5365,11 +5393,11 @@ function main() {
   });
   // Agent 面板:重新读取各客户端配置状态。
   document.getElementById("reloadAgents").addEventListener("click", loadAgentClients);
-  // 用量页(按项目):时间范围切换/重新加载都重扫。
+  // 用量页(按项目):时间范围切换/重新加载都重读(重新加载 = 强制重扫落盘)。
   const projRange = document.getElementById("projectRange");
   if (projRange) projRange.addEventListener("change", loadProjectUsage);
   const reloadProjects = document.getElementById("reloadProjects");
-  if (reloadProjects) reloadProjects.addEventListener("click", loadProjectUsage);
+  if (reloadProjects) reloadProjects.addEventListener("click", rescanProjectUsage);
 
   document.getElementById("clearSensitiveBtn").addEventListener("click", async () => {
     if (!confirm(t("confirm_delete_all_sensitive"))) return;
