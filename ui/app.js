@@ -215,6 +215,7 @@ function setupTabs() {
         renderHourlyUsage();
       }
       if (tab.dataset.tab === "agents") loadAgentClients();
+      if (tab.dataset.tab === "projects") loadProjectUsage();
       if (tab.dataset.tab === "update") refreshUpdatePanel();
       // 语言切换后更新页输入框的 placeholder 跟随刷新(绑定只做一次)。
       if (tab.dataset.tab === "update" && cfg) renderUpdateSources();
@@ -3192,6 +3193,68 @@ async function loadAgentClients() {
   renderAgents();
 }
 
+// ---- 用量页(按项目):本机 Claude Code 会话转录统计 ----
+// 数据源 = 后端 get_claude_project_usage(解析 ~/.claude/projects 的转录),
+// 与网关用量链路无关。token 缩位与用量统计同款(fmtTokens)。
+async function loadProjectUsage() {
+  const box = document.getElementById("projectsUsage");
+  const hint = document.getElementById("projectUsageHint");
+  if (!box) return;
+  const days = Number(document.getElementById("projectRange")?.value || "0");
+  let since = null;
+  if (days > 0) since = Math.floor(Date.now() / 1000) - days * 86400;
+  let rows = [];
+  try {
+    rows = (await invoke("get_claude_project_usage", { since, until: null })) || [];
+  } catch (e) {
+    box.innerHTML = "";
+    box.append(el("div", "hint", String(e)));
+    return;
+  }
+  if (!rows.length) {
+    box.innerHTML = "";
+    box.append(el("div", "hint", t("projects_none")));
+    if (hint) hint.textContent = "";
+    return;
+  }
+  const totalIn = rows.reduce((s, r) => s + (r.input_tokens || 0), 0);
+  const totalOut = rows.reduce((s, r) => s + (r.output_tokens || 0), 0);
+  const totalCache = rows.reduce((s, r) => s + (r.cache_read_tokens || 0) + (r.cache_write_tokens || 0), 0);
+  const totalThink = rows.reduce((s, r) => s + (r.thinking_tokens || 0), 0);
+  const totalCost = rows.reduce((s, r) => s + (r.cost_usd || 0), 0);
+  if (hint) {
+    hint.textContent = `${rows.length} ${t("proj_col_project")} · ${fmtTokens(totalIn + totalOut + totalCache)}` +
+      (totalCost > 0 ? ` · ≈$${totalCost.toFixed(2)}` : "");
+  }
+  box.innerHTML = "";
+  const table = el("table", "log-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  ["proj_col_project", "proj_col_sessions", "proj_col_turns", "proj_col_input", "proj_col_output", "proj_col_cache", "proj_col_thinking", "proj_col_cost"].forEach((k) =>
+    htr.append(el("th", null, t(k)))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  for (const r of rows) {
+    const tr = el("tr");
+    // 项目名 + 完整路径(title 悬浮可看)。
+    const nameTd = el("td", null, r.project || "—");
+    nameTd.title = r.cwd || r.project || "";
+    tr.append(nameTd);
+    tr.append(el("td", null, String(r.sessions || 0)));
+    tr.append(el("td", null, String(r.user_turns || 0)));
+    tr.append(el("td", null, fmtTokens(r.input_tokens || 0)));
+    tr.append(el("td", null, fmtTokens(r.output_tokens || 0)));
+    tr.append(el("td", null, fmtTokens((r.cache_read_tokens || 0) + (r.cache_write_tokens || 0))));
+    tr.append(el("td", null, fmtTokens(r.thinking_tokens || 0)));
+    tr.append(el("td", null, r.cost_usd != null ? "$" + r.cost_usd.toFixed(2) : "—"));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  box.append(table);
+}
+
 function renderAgents() {
   const list = document.getElementById("agentsList");
   if (!list) return;
@@ -5210,6 +5273,10 @@ function onLangChanged() {
   lastLogsRenderSig = null;
   lastUsageSig = null;
   lastHourlySig = null;
+  // 用量页在当前页签时:表头/提示是 JS 填的,重扫一次换语言。
+  if (document.querySelector(".side-item.active")?.dataset.tab === "projects") {
+    loadProjectUsage();
+  }
   // 更新页「已下载」行:版本文本是 JS 填的(不在 data-i18n 表里),
   // 切语言后重填一次占位由 applyI18n 管,这里补已下载态。
   if (document.getElementById("downloadedVersion")?.classList.contains("hidden") === false) {
@@ -5298,6 +5365,11 @@ function main() {
   });
   // Agent 面板:重新读取各客户端配置状态。
   document.getElementById("reloadAgents").addEventListener("click", loadAgentClients);
+  // 用量页(按项目):时间范围切换/重新加载都重扫。
+  const projRange = document.getElementById("projectRange");
+  if (projRange) projRange.addEventListener("change", loadProjectUsage);
+  const reloadProjects = document.getElementById("reloadProjects");
+  if (reloadProjects) reloadProjects.addEventListener("click", loadProjectUsage);
 
   document.getElementById("clearSensitiveBtn").addEventListener("click", async () => {
     if (!confirm(t("confirm_delete_all_sensitive"))) return;

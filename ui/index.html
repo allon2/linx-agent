@@ -20,6 +20,7 @@
           <button class="side-item" data-tab="sensitive" data-i18n="tab_sensitive">敏感信息</button>
           <button class="side-item" data-tab="plugins" data-i18n="tab_plugins">插件</button>
           <button class="side-item" data-tab="agents" data-i18n="tab_agents">Agent</button>
+          <button class="side-item" data-tab="projects" data-i18n="tab_projects">用量</button>
           <button class="side-item" data-tab="logs" data-i18n="tab_logs">日志</button>
           <button class="side-item" data-tab="settings" data-i18n="tab_settings">设置</button>
           <button class="side-item" data-tab="update" data-i18n="tab_update">更新</button>
@@ -86,6 +87,23 @@
               <button class="btn small" id="reloadAgents" data-i18n="btn_reload">重新加载</button>
             </div>
             <div id="agentsList"></div>
+          </section>
+
+          <!-- 用量(按项目):本机 Claude Code 会话转录解析 -->
+          <section class="panel hidden" id="panel-projects">
+            <div class="panel-head">
+              <h2 data-i18n="tab_projects">用量</h2>
+              <span class="hint" id="projectUsageHint"></span>
+              <span class="spacer"></span>
+              <select id="projectRange" class="input" style="width:auto">
+                <option value="7" data-i18n="proj_range_7d">近 7 天</option>
+                <option value="30" data-i18n="proj_range_30d">近 30 天</option>
+                <option value="0" data-i18n="proj_range_all">全部</option>
+              </select>
+              <button class="btn small" id="reloadProjects" data-i18n="btn_reload">重新加载</button>
+            </div>
+            <div class="hint" id="projectsNote" data-i18n="projects_note"></div>
+            <div id="projectsUsage"></div>
           </section>
 
           <!-- 日志 -->

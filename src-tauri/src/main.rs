@@ -10,6 +10,7 @@
 use tauri::Manager;
 
 mod clientcfg;
+mod claude_usage;
 mod compact;
 mod config;
 mod logfile;
@@ -561,7 +562,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -1036,6 +1037,31 @@ fn get_sensitive_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_jso
 #[tauri::command]
 fn get_usage_stats(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     Ok(state.gateway.usage.stats())
+}
+
+/// Claude Code 本机会话用量(按项目):事后解析 `~/.claude/projects/` 下的
+/// 会话转录(*.jsonl),把 assistant 行的 usage 归到行内 cwd 的项目目录——
+/// 与网关转发无关,统计的是**客户端本机**的用量(Magpie 风格)。
+/// `since`/`until` = unix 秒范围(可空 = 不限)。
+#[tauri::command]
+fn get_claude_project_usage(
+    since: Option<u64>,
+    until: Option<u64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    // 大转录目录全量解析在秒级:放 blocking 线程,不占命令池。
+    match tauri::async_runtime::block_on(async {
+        tauri::async_runtime::spawn_blocking(move || {
+            Ok(claude_usage::scan_project_usage(since, until)
+                .into_iter()
+                .map(|p| serde_json::to_value(p).unwrap_or_default())
+                .collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|e| format!("项目用量扫描失败: {e}"))?
+    }) {
+        Ok(v) => Ok(v),
+        Err(e) => Err(e),
+    }
 }
 
 /// 托盘悬浮卡片的今日用量:`since` = 前端本地「今天 00:00」(unix 秒)。
