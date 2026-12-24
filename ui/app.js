@@ -213,6 +213,9 @@ function setupTabs() {
         refreshLogs();
         // 每小时用量图:独立数据源(文件日志聚合),get_logs 失败也照画。
         renderHourlyUsage();
+        // 切进日志页:显示窗口重置为默认(最新 10 条)。
+        logsDisplayCap = LOGS_DISPLAY_DEFAULT;
+        logsPendingRebuild = true;
       }
       if (tab.dataset.tab === "agents") loadAgentClients();
       if (tab.dataset.tab === "projects") loadProjectUsage();
@@ -4626,16 +4629,36 @@ function syncRouteFilterOptions(logs) {
 }
 
 // 「加载更多」(文件日志按需分页):内存日志有限,更早的记录在文件里。
-// 默认只展示内存保留的日志;点「加载更多」每次从文件读 10 条 prepend 到
-// 列表旧端。fileLoadedLogs = 已从文件加载的条目(旧→新),3 秒重建时
-// 与内存日志拼接;全部读完(返回不足 10 条)后按钮收起。
+// 显示窗口:切进日志页默认只渲染最新 10 条(2026-12-24:几百行全量渲染是
+// 切页卡顿的大头,巨行场景尤其明显);「加载更多」把窗口扩大一档并把
+// 更早的历史从文件读进来。fileLoadedLogs = 已从文件加载的条目(旧→新),
+// 3 秒重建时与内存日志拼接;全部读完(返回不足一批)后按钮收起。
 // 「清空日志」重置:清空后重新从内存积累,已加载的文件条目也不再显示。
 let fileLoadedLogs = [];
 let fileLogsExhausted = false;
+// 显示窗口:当前渲染的条数上限(只影响渲染,内存/缓存不动)。
+const LOGS_DISPLAY_DEFAULT = 10;
+const LOGS_DISPLAY_STEP = 50; // 「加载更多」每次扩 50 条
+let logsDisplayCap = LOGS_DISPLAY_DEFAULT;
+// 切页后待重建标记:显示窗口重置了但页隐藏,下轮轮询到页时重建一次。
+let logsPendingRebuild = false;
 
-// 把「加载更多」行拼到列表底部。`currentShown` = 当前过滤后的列表
-// (null = 列表为空);文件没有更早记录时收起按钮(只在从未点过时提示)。
+// 把「加载更多」行拼到列表底部。`currentShown` = 当前过滤后的完整列表
+// (null = 列表为空);还有更早内容(窗口没开满或文件没读尽)时显示按钮。
 function appendLoadMoreRow(list, currentShown) {
+  // 窗口还没开满(shown 被截断):按钮只是就地扩窗口,不碰文件。
+  if (currentShown && currentShown.length > logsDisplayCap) {
+    const row = el("div", "logs-load-more");
+    const btn = el("button", "btn small ghost", t("logs_load_more"));
+    btn.addEventListener("click", () => {
+      logsDisplayCap += LOGS_DISPLAY_STEP;
+      captureLogAnchorAndRerender();
+    });
+    row.append(btn);
+    list.append(row);
+    return;
+  }
+  // 窗口内已全部显示:继续从文件读更早的历史(每批 50)。
   if (fileLogsExhausted) return;
   const row = el("div", "logs-load-more");
   const btn = el("button", "btn small ghost", t("logs_load_more"));
@@ -4644,10 +4667,20 @@ function appendLoadMoreRow(list, currentShown) {
   list.append(row);
 }
 
-// 点「加载更多」:以当前最旧一条的 time 为界,从文件日志再读 10 条更早的,
-// prepend 进 fileLoadedLogs 并立即重建列表。返回不足 10 条 = 文件读尽,
-// 收起按钮。
+// 就地扩窗口后的重建(保留当前滚动锚,防止点按钮后视口跳顶)。
+function captureLogAnchorAndRerender() {
+  const list = document.getElementById("logsList");
+  const scroller = scrollAncestorOf(list);
+  const anchor = captureLogAnchor(scroller, list);
+  renderLogsFull(fileLoadedLogs.concat(logsCache ? logsCache.entries : []), anchor);
+}
+
+// 点「加载更多」(窗口已开满,文件还有更早的):以当前最旧一条的 time 为界,
+// 从文件日志再读一批更早的,prepend 进 fileLoadedLogs 并立即重建列表。
+// 返回不足一批 = 文件读尽,收起按钮。
 async function loadMoreFileLogs(currentShown) {
+  // 先扩一档窗口(让本批读进来的历史可见),再读文件。
+  logsDisplayCap += LOGS_DISPLAY_STEP;
   const oldest = currentShown && currentShown.length ? currentShown[0] : null;
   const before = logTimeSecs(oldest && oldest.time) || 0;
   // 点击即给反馈(2026-12-18):后端扫描可能要几秒(小时文件很大),按钮
@@ -4660,7 +4693,7 @@ async function loadMoreFileLogs(currentShown) {
     btn.disabled = true;
   }
   try {
-    const batch = await invoke("get_file_logs_before", { before, count: 10 });
+    const batch = await invoke("get_file_logs_before", { before, count: 50 });
     if (!Array.isArray(batch) || batch.length === 0) {
       fileLogsExhausted = true;
       // 按钮读尽后消失,给出原因(不然看起来像按钮坏了——2026-12-18 用户反馈
@@ -4670,7 +4703,7 @@ async function loadMoreFileLogs(currentShown) {
       // 后端返回新→旧(本批内);fileLoadedLogs 维持**旧→新**总序:新一批
       // (比已加载的更旧)反转后 prepend 到头部。
       fileLoadedLogs = batch.slice().reverse().concat(fileLoadedLogs);
-      if (batch.length < 10) {
+      if (batch.length < 50) {
         fileLogsExhausted = true;
         setStatus(t("logs_load_more_end"), false);
       }
@@ -4733,11 +4766,11 @@ function renderLogsFull(all, anchor) {
   const routeSel = document.getElementById("logsRouteFilter");
   const routePick = routeSel ? routeSel.value || "" : "";
   const routeOk = (e) => !routePick || (e && e.route === routePick);
-  const shown = (kw || routePick)
+  const matched = (kw || routePick)
     ? all.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
     : all.filter(Boolean);
   document.getElementById("logCount").textContent = (kw || routePick)
-    ? t("log_count_filtered").replace("{n}", String(shown.length)).replace("{m}", String(all.length))
+    ? t("log_count_filtered").replace("{n}", String(matched.length)).replace("{m}", String(all.length))
     : all.length + " 条";
   // 日志列表头(流转图下方)的左侧标题。
   document.getElementById("logsListTitle").textContent = t("logs_list_title");
@@ -4747,11 +4780,15 @@ function renderLogsFull(all, anchor) {
     appendLoadMoreRow(list, null);
     return;
   }
-  if (!shown.length) {
+  if (!matched.length) {
     list.innerHTML = "";
     list.append(el("div", "hint", t("log_filter_none")));
     return;
   }
+  // 显示窗口:只渲染最新 logsDisplayCap 条(切进页面默认 10,「加载更多」
+  // 每次扩 50)。截断在**新端**生效——列表是最新在上,旧端留给「加载更多」。
+  // 增量轮询的新条目始终立即可见(它们在窗口内)。
+  const shown = matched.length > logsDisplayCap ? matched.slice(matched.length - logsDisplayCap) : matched;
   const table = el("table", "log-table");
   const thead = el("thead");
   const htr = el("tr");
@@ -4771,8 +4808,8 @@ function renderLogsFull(all, anchor) {
   table.append(tbody);
   list.innerHTML = "";
   list.append(table);
-  // 「加载更多」按钮行:表格底部(旧端)。文件日志按需分页从这里点。
-  appendLoadMoreRow(list, shown);
+  // 「加载更多」按钮行:表格底部(旧端)。窗口未开满就地扩,开满后读文件。
+  appendLoadMoreRow(list, matched);
   // 重建完成:把重建前视口顶部的行滚回原视口位置,滚动不跳动。
   // 行数变少(日志被清)时锚行不存在,自然保持顶部,不强行恢复。
   if (anchor) {
@@ -4874,11 +4911,17 @@ async function refreshLogs() {
       if (logsCache) {
         const kw = (document.getElementById("logsFilter")?.value || "").trim().toLowerCase();
         const routePick = document.getElementById("logsRouteFilter")?.value || "";
+        // 切页重置了显示窗口(logsPendingRebuild):下一轮轮询强制重建一次,
+        // 把窗口截断应用上;之后签名机制照常省渲染。
+        if (logsPendingRebuild) {
+          logsPendingRebuild = false;
+          lastLogsRenderSig = ""; // 强制下面两条路径重建。
+        }
         if (kw || routePick || fileLoadedLogs.length) {
           // 过滤中/有文件日志:整表重建(**仅当有新条目或过滤条件变化**——
           // 此前每 3 秒无条件重建几百行的表 + 流转图,是日志页"未响应"的
           // 大头;空转轮询现在直接跳过渲染)。
-          const sig = `${kw}\u0000${routePick}\u0000${fileLoadedLogs.length}\u0000${logsCache.entries.length}`;
+          const sig = `${kw}\u0000${routePick}\u0000${fileLoadedLogs.length}\u0000${logsCache.entries.length}\u0000${logsDisplayCap}`;
           if (sig !== lastLogsRenderSig) {
             lastLogsRenderSig = sig;
             const scroller = scrollAncestorOf(list);
@@ -4894,15 +4937,18 @@ async function refreshLogs() {
               if (!entry) continue;
               tbody.prepend(buildLogRow(entry, ""));
             }
-            // 行数超容量时从表尾(最旧)摘行,与后端环对齐。
-            const cap = 500;
-            while (tbody.children.length > cap) {
+            // 行数超显示窗口时从表尾(最旧)摘行。窗口语义与 renderLogsFull
+            // 一致:切进页面默认 10 条,「加载更多」扩窗。窗口比后端环容量
+            // (500)小时这里就是真正的截断点;用户扩到 500+ 后与环对齐。
+            while (tbody.children.length > logsDisplayCap) {
               tbody.removeChild(tbody.lastElementChild);
             }
             const cnt = document.getElementById("logCount");
-            if (cnt) cnt.textContent = logsCache.entries.length + " 条";
+            if (cnt) cnt.textContent = (fileLoadedLogs.length + logsCache.entries.length) + " 条";
             syncRouteFilterOptions(logsCache.entries);
             updateRouteHitsIncremental(inc.entries);
+            // 「加载更多」行是 tbody 的兄弟节点,摘行不影响它;窗口未开满时
+            // 它的语义由 appendLoadMoreRow 在全量重建时决定,增量路径不重建。
           } else {
             // 列表还是空态(此前无日志):转全量渲染。
             const scroller = scrollAncestorOf(list);
@@ -4944,7 +4990,8 @@ async function refreshLogs() {
     const anchor = captureLogAnchor(scroller, list);
     // 全量渲染后同步内容签名:这样下一轮增量轮询在无新条目时不会再来一遍
     // 全量重建(签名含条目数,新日志进来会变化,照常触发渲染)。
-    lastLogsRenderSig = `${(document.getElementById("logsFilter")?.value || "").trim().toLowerCase()}\u0000${document.getElementById("logsRouteFilter")?.value || ""}\u0000${fileLoadedLogs.length}\u0000${all.length}`;
+    lastLogsRenderSig = `${(document.getElementById("logsFilter")?.value || "").trim().toLowerCase()}\u0000${document.getElementById("logsRouteFilter")?.value || ""}\u0000${fileLoadedLogs.length}\u0000${all.length}\u0000${logsDisplayCap}`;
+    logsPendingRebuild = false;
     renderLogsFull(all, anchor);
   } catch (e) {
     setStatus(String(e), true);
@@ -5390,6 +5437,8 @@ function main() {
       // 「加载更多」状态一并重置:已从文件加载的条目不再显示,可重新加载。
       fileLoadedLogs = [];
       fileLogsExhausted = false;
+      // 显示窗口回到默认:清空后从最新 10 条重新看起。
+      logsDisplayCap = LOGS_DISPLAY_DEFAULT;
       // 增量缓存作废:后端序号清零重新计数,必须全量重拉。
       logsCache = null;
       await refreshLogs();
