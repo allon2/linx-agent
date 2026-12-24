@@ -263,6 +263,13 @@ impl Logger {
     fn compress_cold_and_legacy(&self) {
         let now_layout = self.current_layout_hour();
         self.compress_cold_hour_files(now_layout);
+        // **昨天目录也要扫**(2026-12-24 用户报告:昨天 22/23 点的明文文件
+        // 次日 16:00 还没压):compress_cold_hour_files 只看"今天"目录,
+        // 进程若跨天未重启,轮转把今天推走后,昨天的明文小时文件**永远
+        // 不会再被任何一轮扫到**(新一天的 today 不再包含它)。昨天整天的
+        // 文件停写 ≥ 1 小时天然成立,全部可压。
+        let (yesterday, _) = split_hour(now_layout.saturating_sub(24));
+        self.compress_day_dir_files(yesterday, now_layout);
         // 旧版按天单文件(2026-12-17 之前的布局):今天之外的明文 .log 压 .xz。
         let today = days_to_date(now_layout / 24);
         compress_legacy_day_files(&self.dir, &today);
@@ -282,7 +289,17 @@ impl Logger {
     /// 空文件直接删,不值得留档。单文件单档 xz。
     fn compress_cold_hour_files(&self, now_layout_hour: u64) {
         let (today, _) = split_hour(now_layout_hour);
-        let date = days_to_date(today);
+        self.compress_day_dir_files(today, now_layout_hour);
+    }
+
+    /// 压缩**指定天目录**里停写 ≥ 2 小时的明文小时文件(compress_cold_hour_files
+    /// 与昨天目录扫描的公共体,2026-12-24 拆出)。`day` = 文件所在的本机布局天。
+    ///
+    /// 已有同名 `.xz` 时跳过(压过;明文是残留,留给过期清理)。旧布局的
+    /// `.log.gz` 同名残留同理(旧版压过,内容等价,不重压)。
+    /// 空文件直接删,不值得留档。单文件单档 xz。
+    fn compress_day_dir_files(&self, day: u64, now_layout_hour: u64) {
+        let date = days_to_date(day);
         let day_dir = self.dir.join(&date);
         let Ok(rd) = std::fs::read_dir(&day_dir) else {
             return;
@@ -301,7 +318,7 @@ impl Logger {
                 .strip_suffix(".log")
                 .and_then(|s| s.rsplit('-').next())
                 .and_then(|hh| hh.parse::<u64>().ok())
-                .map(|hh| today * 24 + hh)
+                .map(|hh| day * 24 + hh)
             else {
                 continue;
             };
