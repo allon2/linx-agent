@@ -509,23 +509,26 @@ impl GatewayState {
         let stats_today = crate::logfile::read_day_stats(&dir, today);
         let stats_yesterday = crate::logfile::read_day_stats(&dir, today.saturating_sub(1));
         if stats_today.is_some() || stats_yesterday.is_some() {
-            for stats in [stats_yesterday, stats_today] {
+            for (day_no, stats) in [(today.saturating_sub(1), stats_yesterday), (today, stats_today)] {
                 let Some(stats) = stats else { continue };
                 for (hour_key, count) in stats.iter() {
-                    // 小时键两种口径(旧 UTC / 新本机布局)两个候选都试:
-                    // 落进本地天窗口的那个计入(见 hour_key_candidates)。
-                    let (t_utc, t_local) = hour_key_candidates(*hour_key, now);
+                    // 小时键两种口径(2026-12-23 前旧 UTC 键 / 之后本机布局键)
+                    // 数值上不可区分。旧修法"双候选落窗即取"有歧义:昨天布局
+                    // 键 hh(如 19-23 点)的 UTC 候选 = 今天本地凌晨 3-7 点,
+                    // 恰好也落进今天的图表窗口 → 昨天深夜的量被画到今天早上
+                    // (2026-12-24 用户所见"没开机却有请求")。
+                    // 正解:键属于哪天,day 目录就是准星——布局键的"天"部分
+                    // (key/24)必须等于本文件的天号;对不上即旧 UTC 键,按
+                    // UTC 口径解。两种口径各自的解是精确的,无需猜。
+                    let t0 = hour_key_to_unix(*hour_key, day_no, now);
                     let ds = day_start as i64;
-                    for t0 in [t_utc, t_local] {
-                        if t0 + 3600 <= ds || t0 > now as i64 {
-                            continue;
-                        }
-                        let idx = ((t0 - ds) / 3600) as usize;
-                        if idx < hours {
-                            buckets[idx] += count;
-                            total += count;
-                        }
-                        break; // 落进窗口即取该口径,不再试另一个。
+                    if t0 + 3600 <= ds || t0 > now as i64 {
+                        continue;
+                    }
+                    let idx = ((t0 - ds) / 3600) as usize;
+                    if idx < hours {
+                        buckets[idx] += count;
+                        total += count;
                     }
                 }
             }
@@ -3172,31 +3175,95 @@ mod tests {
     }
 
     #[test]
-    fn hour_key_candidates_align_both_eras_to_local_bucket() {
-        // 不变量:同一时刻的两种口径小时键(旧 UTC 键 / 新布局键)各自经
-        // **属于自己的候选**(UTC 键 → utc 候选,布局键 → local 候选)还原,
-        // 得到的是**同一个**小时起点(= 该时刻所在真实小时的起始 unix 秒)。
-        // hourly_requests 的双候选循环靠窗口判定自动选中正确的那个,两种
-        // 键最终都落进与真实时刻相同的本地小时桶。
+    fn hour_key_to_unix_resolves_both_eras_with_day_anchor() {
+        // 不变量:同一时刻的两种口径小时键(旧 UTC 键 / 新布局键),各自的
+        // 键配**各自文件的天号**还原,得到同一个真实小时起点。
+        // 天号锚定是口径判定的唯一依据:布局键的 key/24 必须等于文件天号,
+        // 否则按旧 UTC 口径解(2026-12-24 修复"昨夜请求画到今早"的跨天泄漏)。
         let now = now_unix();
         let (day, hh) = crate::logfile::local_layout_public(now);
         let layout_key = day * 24 + hh as u64;
-        let utc_key = now / 3600;
-        let (utc_from_utc_key, _) = hour_key_candidates(utc_key, now);
-        let (_, local_from_layout_key) = hour_key_candidates(layout_key, now);
-        // 两个还原结果都是"当前真实小时"的起点:与 now 减去秒内偏移相等。
         let real_hour_start = (now / 3600 * 3600) as i64;
-        assert_eq!(utc_from_utc_key, real_hour_start, "UTC 键按 utc 候选还原 = 真实小时起点");
+        // 布局键放进**今天**的文件(天号吻合)→ 布局口径,还原精确。
         assert_eq!(
-            local_from_layout_key, real_hour_start,
-            "布局键按 local 候选还原 = 同一真实小时起点(偏移精确反解)"
+            hour_key_to_unix(layout_key, day, now),
+            real_hour_start,
+            "布局键 + 今天天号 → 真实小时起点"
         );
-        // 布局键与 UTC 键数值差 = 偏移小时数(反解后两键归一,上面已证)。
+        // UTC 键:构造一个 key/24 ≠ day 的(UTC 天与布局天错开即成立)——
+        // 取 now − 48h 的 UTC 键,其 UTC 天号必然 < 布局天。
+        let utc_key = (now - 48 * 3600) / 3600;
+        assert_ne!(utc_key / 24, day, "测试前提:UTC 键天号与布局天错开");
         assert_eq!(
-            layout_key as i64 - utc_key as i64,
-            crate::logfile::local_utc_offset_secs() / 3600,
-            "两种键的差 = 时区偏移(小时)"
+            hour_key_to_unix(utc_key, day, now),
+            ((utc_key * 3600) as i64),
+            "UTC 键(天号不吻合)→ 按 UTC 口径原样解"
         );
+    }
+
+    #[test]
+    fn yesterday_night_layout_key_no_longer_leaks_into_today_morning() {
+        // 回归(2026-12-24 用户报告"9 点前没启动却有请求"):
+        // 昨天(布局天 D)hh19-23 的布局键,其 UTC 候选 = 今天(D+1)本地
+        // 03:00-07:00——旧双候选"落窗即取"把它们画进今天凌晨。
+        // 新逻辑:这些键配**昨天**的天号(D),key/24 == D → 布局口径 →
+        // 还原到昨天 19:00(本地),不落今天的图表窗口。
+        let now = now_unix();
+        let (today, _) = crate::logfile::local_layout_public(now);
+        let yesterday = today.saturating_sub(1);
+        let offset = crate::logfile::local_utc_offset_secs();
+        let today_midnight = (today as i64) * 86_400 - offset;
+        for hh in [19u64, 20, 21, 22, 23] {
+            let key = yesterday * 24 + hh;
+            let t = hour_key_to_unix(key, yesterday, now);
+            assert_eq!(
+                t,
+                (yesterday as i64) * 86_400 - offset + (hh as i64) * 3600,
+                "hh{hh} 布局键按昨天天号精确还原"
+            );
+            // 昨夜 20:00-24:00 的起点 + 1h 必然 ≤ 今天 00:00 → 图表窗口
+            // 判定(t0+3600 <= day_start → skip)全部过滤,不再画进今天。
+            assert!(
+                t + 3600 <= today_midnight,
+                "hh{hh} 完整落在昨天,今天窗口外(修复:旧双候选误画进今天凌晨)"
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_legacy_utc_keys_in_transition_day_file_land_outside_today_window() {
+        // 2026-12-23 切换日:同一天 stats.json 里 UTC 键(16:00 本地前)与
+        // 布局键(之后)混合。UTC 键 key/24 == 布局天号(23 日)→ 天号锚定
+        // 误判为布局 → 位置 = 23 日 01:00-15:00(本地)。今天(24 日)图表
+        // 窗口 = [24日00:00, now]:这些误判位置全部 < 窗口起点 → 被窗口
+        // 判定过滤,**不会画错**(反而比旧双候选更稳——旧 UTC 候选会落进
+        // 今天凌晨)。
+        // 用真实边界构造:布局天 20810 = 2026-12-23(本地)。
+        let now = now_unix();
+        let (today, _) = crate::logfile::local_layout_public(now);
+        let _ = today; // 窗口起点由调用方算,这里只验还原位置的上界。
+        let offset = crate::logfile::local_utc_offset_secs();
+        let transition_day = 20810u64; // 2026-12-23(本机 UTC+8)
+        let max_utc_key_that_day = (transition_day as i64 * 86400 + offset) as u64 / 3600;
+        // 该天文件里可能出现的最大 UTC 键(23 日 23:59 UTC 不可能,切换
+        // 时刻 16:00 本地 = 08:00 UTC 后即布局键;取整天边界仍是安全上界):
+        let key = max_utc_key_that_day;
+        let t = hour_key_to_unix(key, transition_day, now);
+        // 误判为布局:位置 = 23 日 (key%24) 点本地。上界 = 23 日 24:00 本地
+        // = 24 日 00:00 本地 = 今天窗口起点。窗口判定 t0+3600 <= ds:
+        // 起点 + 1h > ds 的只有 hh=23 的最后一格——而切换日 16:00 后无
+        // UTC 键,hh≥16 的 UTC 键不存在。逐点验证 0..=15 点全在窗口外。
+        for hh in 0..=15u64 {
+            let k = transition_day * 24 + hh;
+            // 天号吻合(20810 == 20810)→ 布局分支;位置 = 23 日 hh 点本地。
+            let t = hour_key_to_unix(k, transition_day, now);
+            let local_midnight = (transition_day as i64) * 86_400 - offset;
+            assert_eq!(
+                t,
+                local_midnight + (hh as i64) * 3600,
+                "UTC 键 hh{hh} 误判布局,落在 23 日 hh 点(而非 UTC 位置)"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3674,17 +3741,29 @@ fn now_iso() -> String {
     format!("t{}", now_unix())
 }
 
-/// stats.json 小时键的两个候选起点(unix 秒):`(utc 口径, 布局口径)`。
+/// stats.json 小时键 → 该小时起点(unix 秒)。
 ///
-/// 键有两种口径(见 logfile 模块注释):2026-12-23 前是 **UTC 小时**(起点
-/// = 键*3600),之后是**布局小时**(本机天*24+本机小时,起点 = 键*3600 −
-/// 本机偏移)。两种数值不可区分,好在本地图表窗口(day_start..now)判定
-/// 天然筛掉错的那个:同一时刻两种键差固定时区偏移,两个候选最多一个落
-/// 进窗口,调用方两个都试、落桶的计入即可。
-fn hour_key_candidates(key: u64, _now: u64) -> (i64, i64) {
-    let offset = crate::logfile::local_utc_offset_secs();
-    let as_utc = (key * 3600) as i64;
-    (as_utc, as_utc - offset)
+/// 键有两种口径(2026-12-23 前 UTC 小时 / 之后本机布局小时),数值上不可
+/// 区分——但**读键时的 day 目录天号是准星**:布局键的"天"部分(key/24)
+/// 等于文件所在天 → 布局口径(key%24 小时,起点 = 当天 0 点 + hh);不等于
+/// → 旧 UTC 口径(起点 = 键*3600;仅当天号与 key/24 恰好一致的数值巧合时
+/// 会误判布局,概率随时间归零——2026-12-23 的布局天 20810 vs 同刻 UTC 天
+/// 20809,天然错开)。
+///
+/// 旧版双候选"落窗即取"已被替换:昨天布局键的 UTC 候选恰好 = 今天本地凌晨
+/// (hh19 布局 = 本地 +8 的 03:00),总能落进今天的窗口,把昨夜请求画到今早
+/// (2026-12-24 报告的"9 点前没启动却有请求")。
+fn hour_key_to_unix(key: u64, day: u64, _now: u64) -> i64 {
+    let key_day = key / 24;
+    if key_day == day {
+        // 布局键:天部分吻合本文件天号 → 当天 0 点(本机)+ hh 小时。
+        // 当天 0 点(本机)= day*86400 − 偏移。
+        let offset = crate::logfile::local_utc_offset_secs();
+        (day as i64) * 86_400 - offset + ((key % 24) as i64) * 3600
+    } else {
+        // 旧 UTC 键:天部分与本文件天号对不上 → 直接按 UTC 小时解。
+        ((key * 3600) as i64)
+    }
 }
 
 fn now_unix() -> u64 {
