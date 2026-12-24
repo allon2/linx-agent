@@ -4735,6 +4735,11 @@ let logsCache = null;
 // 没变)就不重建——日志页 3 秒轮询在此场景此前每轮全量重建几百行表格 +
 // 流转图连线,连点几分钟窗口就"未响应"。全量路径渲染后也更新它。
 let lastLogsRenderSig = null;
+// 大字段关键词匹配缓存(get_log_matches 的结果):键 = 关键词 + 路由 +
+// 条目数(新日志进来即作废,防旧结果误配新条目)。bigMatchTimer = 查询
+// 防抖句柄(在跑时不再重复发)。
+let bigMatchCache = { kw: null, route: null, count: -1, hits: null };
+let bigMatchTimer = null;
 // 每小时用量图/用量统计的"数据签名":数据没变就不重建 DOM(3 秒轮询的
 // 两个常驻 invoke,数据不变时重建纯属浪费)。
 let lastHourlySig = null;
@@ -4764,17 +4769,41 @@ function renderLogsFull(all, anchor) {
   syncRouteFilterOptions(all);
   // 筛选:关键词为空显示全部;有关键词时只留命中行,计数显示匹配数。
   // 路由下拉选中时叠加「route 字段 = 选中路由」过滤(请求行与事件行都带 route)。
+  // 骨架模式(2026-12-24 晚):input/output/body 不在前端,关键词对这些
+  // 大字段的匹配走后端 get_log_matches(返回命中的 seq 集合,结果按
+  // 关键词缓存,轮询期间复用);骨架字段(matched/msg/摘要列)仍本地过滤。
   const filterInput = document.getElementById("logsFilter");
   const kw = (filterInput ? filterInput.value : "").trim().toLowerCase();
   const routeSel = document.getElementById("logsRouteFilter");
   const routePick = routeSel ? routeSel.value || "" : "";
   const routeOk = (e) => !routePick || (e && e.route === routePick);
-  const matched = (kw || routePick)
-    ? all.filter((e) => e && routeOk(e) && (!kw || logEntryHit(e, kw)))
-    : all.filter(Boolean);
+  // 大字段命中集合(异步补):首帧先按骨架字段过滤,后端结果回来后重渲。
+  // 缓存键 = kw + route_pick;条目数变化(新日志)时缓存作废。
+  let bigHits = bigMatchCache.kw === kw && bigMatchCache.route === routePick && bigMatchCache.count === all.length
+    ? bigMatchCache.hits
+    : null;
+  const localHit = (e) => !kw || logEntryHit(e, kw);
+  // bigHits 已有:骨架字段没命中的条目,seq 在集合里也算命中。
+  // bigHits 未有(首帧/缓存作废):先只按骨架过滤,同时后台查询。
+  const hitFn = (e) => routeOk(e) && (localHit(e) || (bigHits && bigHits.has(e && e.seq)));
+  const matched = (kw || routePick) ? all.filter((e) => e && hitFn(e)) : all.filter(Boolean);
   document.getElementById("logCount").textContent = (kw || routePick)
     ? t("log_count_filtered").replace("{n}", String(matched.length)).replace("{m}", String(all.length))
     : all.length + " 条";
+  if (kw && !bigHits && bigMatchTimer === null) {
+    // 启动后端大字段匹配(防抖:输入停止 300ms 后查一次)。
+    bigMatchTimer = setTimeout(async () => {
+      bigMatchTimer = null;
+      try {
+        const seqs = await invoke("get_log_matches", { keyword: kw, routePick: routePick || null });
+        bigMatchCache = { kw, route: routePick, count: all.length, hits: new Set(seqs || []) };
+      } catch {
+        bigMatchCache = { kw, route: routePick, count: all.length, hits: new Set() };
+      }
+      // 结果回来重渲一次(命中数会上升)。
+      if (document.querySelector(".side-item.active")?.dataset.tab === "logs") refreshLogs();
+    }, 300);
+  }
   // 日志列表头(流转图下方)的左侧标题。
   document.getElementById("logsListTitle").textContent = t("logs_list_title");
   if (!all.length) {
@@ -4806,7 +4835,7 @@ function renderLogsFull(all, anchor) {
     .slice()
     .reverse()
     .forEach((entry) => {
-      tbody.append(buildLogRow(entry, activeKw));
+      tbody.append(buildLogRow(entry, activeKw, bigHits));
     });
   table.append(tbody);
   list.innerHTML = "";
@@ -4832,7 +4861,7 @@ function renderLogsFull(all, anchor) {
 }
 
 // 构造一行日志的 <tr>(全量重建与增量插入共用,保证两种路径渲染一致)。
-function buildLogRow(entry, kw) {
+function buildLogRow(entry, kw, bigHits) {
   const tr = el("tr");
   tr.append(el("td", null, formatTime(entry.time)));
   // 事件类日志(route_hit / upstream_failover / classifier_hit 等):
@@ -4857,16 +4886,24 @@ function buildLogRow(entry, kw) {
     tr.append(st);
     tr.append(el("td", null, entry.mode || ""));
   }
-  // 详情列:有输入/返回文本的条目显示「详情」按钮,弹窗查看;
-  // 筛选命中详情内容时,在详情列上方给出命中片段,方便确认是哪次请求。
+  // 详情列:骨架模式下所有请求条目都显示「详情」按钮——点击时按需拉
+  // 完整条目(get_log_entry,单条几 ms);有大字段明文的(详情拉过/
+  // 旧 mock)直接弹。筛选命中详情内容时,在详情列上方给出命中片段。
   const tdD = el("td", "log-detail-cell");
+  // 命中片段:骨架模式下大字段不在前端——骨架字段命中(或无关键词)时
+  // 照常显示片段;仅大字段命中(本地 logEntryHit 不中、seq 在后端结果里)
+  // 时显示「命中详情」徽标,点详情看内容。
   const snippet = kw ? logMatchSnippet(entry, kw) : "";
   if (snippet) {
     const sp = el("pre", "log-match-snippet", snippet);
     sp.title = snippet;
     tdD.append(sp);
+  } else if (kw && bigHits && bigHits.has(entry && entry.seq) && !logEntryHit(entry, kw)) {
+    tdD.append(el("span", "log-hit-badge", "⟐ " + t("log_detail_btn")));
   }
-  if (entry.input || entry.output || entry.body) {
+  // route_hit 等事件行没有详情可看,不显示按钮(与旧版有明文才显示一致)。
+  const isRequestRow = entry.event !== "route_hit";
+  if (isRequestRow) {
     const btnD = el("button", "btn small ghost", t("log_detail_btn"));
     btnD.addEventListener("click", () => openLogDetail(entry));
     tdD.append(btnD);
@@ -4931,8 +4968,9 @@ async function refreshLogs() {
         if (kw || routePick || fileLoadedLogs.length) {
           // 过滤中/有文件日志:整表重建(**仅当有新条目或过滤条件变化**——
           // 此前每 3 秒无条件重建几百行的表 + 流转图,是日志页"未响应"的
-          // 大头;空转轮询现在直接跳过渲染)。
-          const sig = `${kw}\u0000${routePick}\u0000${fileLoadedLogs.length}\u0000${logsCache.entries.length}\u0000${logsDisplayCap}`;
+          // 大头;空转轮询现在直接跳过渲染)。签名含大字段命中缓存状态:
+          // get_log_matches 回来后(bigMatchCache 变化)也要重渲一次。
+          const sig = `${kw}\u0000${routePick}\u0000${fileLoadedLogs.length}\u0000${logsCache.entries.length}\u0000${logsDisplayCap}\u0000${bigMatchCache.kw === kw && bigMatchCache.route === routePick ? bigMatchCache.hits.size : -1}`;
           if (sig !== lastLogsRenderSig) {
             lastLogsRenderSig = sig;
             const scroller = scrollAncestorOf(list);
@@ -4946,7 +4984,10 @@ async function refreshLogs() {
           if (tbody) {
             for (const entry of inc.entries) {
               if (!entry) continue;
-              tbody.prepend(buildLogRow(entry, ""));
+              // 增量插入时无大字段命中集合(过滤路径下轮询走整表重建,
+              // 不会到这里);kw 读当前输入框——保持与全量渲染一致。
+              const curKw = (document.getElementById("logsFilter")?.value || "").trim().toLowerCase();
+              tbody.prepend(buildLogRow(entry, curKw, null));
             }
             // 行数超显示窗口时从表尾(最旧)摘行。窗口语义与 renderLogsFull
             // 一致:切进页面默认 10 条,「加载更多」扩窗。窗口比后端环容量
@@ -5001,7 +5042,7 @@ async function refreshLogs() {
     const anchor = captureLogAnchor(scroller, list);
     // 全量渲染后同步内容签名:这样下一轮增量轮询在无新条目时不会再来一遍
     // 全量重建(签名含条目数,新日志进来会变化,照常触发渲染)。
-    lastLogsRenderSig = `${(document.getElementById("logsFilter")?.value || "").trim().toLowerCase()}\u0000${document.getElementById("logsRouteFilter")?.value || ""}\u0000${fileLoadedLogs.length}\u0000${all.length}\u0000${logsDisplayCap}`;
+    lastLogsRenderSig = `${(document.getElementById("logsFilter")?.value || "").trim().toLowerCase()}\u0000${document.getElementById("logsRouteFilter")?.value || ""}\u0000${fileLoadedLogs.length}\u0000${all.length}\u0000${logsDisplayCap}\u0000${(() => { const k = (document.getElementById("logsFilter")?.value || "").trim().toLowerCase(); const r = document.getElementById("logsRouteFilter")?.value || ""; return bigMatchCache.kw === k && bigMatchCache.route === r ? bigMatchCache.hits.size : -1; })()}`;
     logsPendingRebuild = false;
     renderLogsFull(all, anchor);
   } catch (e) {
@@ -5244,7 +5285,20 @@ async function renderHourlyUsage() {
 }
 
 // 日志详情弹窗:查看该次请求的输入(用户消息)与模型返回文本。
-function openLogDetail(entry) {
+// 骨架模式(2026-12-24 晚):表格条目只带骨架字段,input/output/body 在
+// 后端——点击「详情」时按条目上的 seq 调 get_log_entry 补全(单条几 ms,
+// 封存条目走后端解析缓存)。已有明文(拉过/事件行)直接渲染。
+async function openLogDetail(entry) {
+  let full = entry;
+  const needFetch = entry.seq != null && entry.input == null && entry.output == null && entry.body == null;
+  if (needFetch) {
+    try {
+      const got = await invoke("get_log_entry", { seq: entry.seq });
+      if (got) full = got;
+    } catch (e) {
+      setStatus(String(e), true); // 拉失败按骨架渲染,不弹空窗。
+    }
+  }
   const overlay = el("div", "modal-overlay");
   const modal = el("div", "modal log-detail-modal");
   const head = el("div", "modal-head");
@@ -5297,10 +5351,10 @@ function openLogDetail(entry) {
     sec.append(pre);
     return sec;
   };
-  body.append(section(t("log_detail_input"), entry.input));
-  body.append(section(t("log_detail_output"), entry.output));
+  body.append(section(t("log_detail_input"), full.input));
+  body.append(section(t("log_detail_output"), full.output));
   // upstream_error 事件的错误体。
-  if (entry.body) body.append(section(t("log_detail_error"), entry.body));
+  if (full.body) body.append(section(t("log_detail_error"), full.body));
   modal.append(body);
 
   const close = () => overlay.remove();

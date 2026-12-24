@@ -550,7 +550,8 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             }
         })
         .invoke_handler(tauri::generate_handler![
-            get_status, save_config, save_upstream, get_logs, get_logs_since, clear_logs, fetch_models,
+            get_status, save_config, save_upstream, get_logs, get_logs_since, get_log_entry,
+            get_log_matches, clear_logs, fetch_models,
             detect_protocol,
             list_wifi_networks, current_wifi_ssid, get_client_configs, gateway_effective_models,
             apply_client_config, restore_client_config, list_client_backups, read_client_backup,
@@ -834,12 +835,21 @@ fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>,
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     match &*logs {
         Some(ring) if !ring.entries.is_empty() => {
-            // 大字段分体存储(2026-12-24):逐条解压回填。解压有单槽缓存
-            // (full_entry 内部),同一块的连续访问只解一次;500 条全量在
-            // 巨行场景 = ~63 块 × 50ms 解压 ≈ 3s(锁内)——可感知但只在
-            // 缓存作废时发生(见 get_logs_since 注释)。
-            Ok((0..ring.entries.len())
-                .filter_map(|i| ring.full_entry(i))
+            // **骨架模式**(2026-12-24 晚):返回骨架 + seq,**不解压大字段**
+            // ——大字段由「详情」按钮按需单条取(get_log_entry),搜索走
+            // get_log_matches(后端过滤)。此前全量返回完整条目:巨行场景
+            // 500 × ~1.6MB = 800MB IPC + JS 堆,WebView 滚动卡顿的主因。
+            // 骨架 clone ~1KB/条,全量 <10ms。
+            Ok(ring
+                .entries
+                .iter()
+                .map(|(seq, entry)| {
+                    let mut v = entry.clone();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("seq".into(), serde_json::json!(*seq));
+                    }
+                    v
+                })
                 .collect())
         }
         _ => Ok(Vec::new()),
@@ -865,20 +875,95 @@ fn get_logs_since(
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     let empty = server::LogRing::default();
     let ring = logs.as_ref().unwrap_or(&empty);
-    // 增量路径(3 秒轮询主力):通常只取 0~3 条新条目。大字段分体存储下
-    // 逐条解压回填——新条目多在热区(明文回填,零解压);落在封存块的
-    // 走单槽缓存(同一块只解一次)。常态零开销(无新条目直接空列表)。
+    // 增量路径(3 秒轮询主力):通常只取 0~3 条新条目。**骨架模式**(与
+    // get_logs 一致,2026-12-24 晚):不带大字段,详情/搜索按需走
+    // get_log_entry / get_log_matches。骨架 clone ~1KB/条,零解压。
     let start = ring
         .entries
         .partition_point(|(s, _)| *s <= after_seq);
-    let entries: Vec<serde_json::Value> = (start..ring.entries.len())
-        .filter_map(|i| ring.full_entry(i))
+    let entries: Vec<serde_json::Value> = ring.entries[start..]
+        .iter()
+        .map(|(seq, entry)| {
+            let mut v = entry.clone();
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("seq".into(), serde_json::json!(*seq));
+            }
+            v
+        })
         .collect();
     Ok(serde_json::json!({
         "entries": entries,
         "last_seq": ring.last_seq(),
         "first_seq": ring.first_seq(),
     }))
+}
+
+/// 单条完整日志(骨架 + 大字段):日志详情弹窗按需取。
+///
+/// 表格/轮询只传骨架(见 get_logs),点「详情」时前端用条目上的 `seq`
+/// 调本命令拿完整条目(input/output/body)。封存条目走解析缓存(每块只
+/// 解压 parse 一次),单条 ~几 ms;条目被挤出/不存在返回 null(详情显示
+/// 骨架里有什么就渲染什么)。
+#[tauri::command]
+fn get_log_entry(
+    state: tauri::State<'_, AppState>,
+    seq: u64,
+) -> Result<Option<serde_json::Value>, String> {
+    let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
+    let empty = server::LogRing::default();
+    let ring = logs.as_ref().unwrap_or(&empty);
+    let idx = ring.entries.partition_point(|(s, _)| *s < seq);
+    Ok(match ring.entries.get(idx) {
+        Some((s, _)) if *s == seq => ring.full_entry(idx),
+        _ => None,
+    })
+}
+
+/// 大字段关键词匹配(日志页搜索的后半部分):骨架模式下前端只有骨架字段,
+/// input/output/body 在后端。返回**命中详情内容的 seq 列表**(骨架命中的
+/// 已由前端自己过滤,不重复返回)。
+///
+/// 巨行场景全量扫 = 解析缓存加持(每块只解一次),首扫 ~3s、命中缓存后
+/// 百 ms 级。`route_pick` 非空时只扫该路由的条目(减少解压面)。
+#[tauri::command]
+fn get_log_matches(
+    state: tauri::State<'_, AppState>,
+    keyword: String,
+    route_pick: Option<String>,
+) -> Result<Vec<u64>, String> {
+    let kw = keyword.to_lowercase();
+    if kw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
+    let empty = server::LogRing::default();
+    let ring = logs.as_ref().unwrap_or(&empty);
+    let mut hits = Vec::new();
+    for (i, (seq, entry)) in ring.entries.iter().enumerate() {
+        if let Some(rp) = &route_pick {
+            if !rp.is_empty() && entry.get("route").and_then(|v| v.as_str()) != Some(rp.as_str()) {
+                continue;
+            }
+        }
+        // 骨架字段前端已查过,这里只看大字段(热区条目 full_entry 走明文
+        // 回填路径,零解压;封存条目走解析缓存)。
+        let has_big = ring.hot_parts.get(i).map_or(false, |p| p.is_some());
+        if !has_big {
+            continue;
+        }
+        if let Some(full) = ring.full_entry(i) {
+            let hit = ["input", "output", "body"].iter().any(|k| {
+                full.get(*k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_lowercase().contains(&kw))
+                    .unwrap_or(false)
+            });
+            if hit {
+                hits.push(*seq);
+            }
+        }
+    }
+    Ok(hits)
 }
 
 /// 清空内存日志(日志页「清空」按钮;只清内存展示,文件日志保留)。

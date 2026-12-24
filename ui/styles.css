@@ -1678,6 +1678,15 @@ svg.flow-links {
   margin: 0 0 4px;
 }
 
+/* 大字段命中徽标(骨架模式:input/output/body 不在前端,后端匹配到时显示;
+   点右侧「详情」按钮看内容) */
+.log-hit-badge {
+  font-size: 11px;
+  color: var(--accent, #b45309);
+  white-space: nowrap;
+  margin: 0 0 4px;
+}
+
 /* 状态栏 */
 .statusbar {
   display: flex;
