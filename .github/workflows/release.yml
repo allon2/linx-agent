@@ -644,12 +644,15 @@ jobs:
   self-heal:
     name: 排队超时自愈(只重跑没成功的 job)
     needs: [build]
-    # 平台取消(排队超时)的矩阵 job 在 needs 上下文里**不触发 failure()**
-    # (failure() 只看 conclusion==failure;cancelled 的 job 让依赖 job
-    # 直接 skip)。2026-12-24 实证:macos-x64 被平台取消、其余 5 平台全绿,
-    # 本 job skipped,发布没发成。聚合结论用 needs.build.result:
-    # 部分 cancelled 时它是 'cancelled';部分 failure 时是 'failure'。
-    if: ${{ failure() || cancelled() || needs.build.result == 'cancelled' || needs.build.result == 'failure' }}
+    # 平台取消(排队超时)的矩阵 job 在 needs 上下文里**不触发 failure()**,
+    # 且 fail-fast: false 下部分 cancelled 时聚合 result 仍是 'success'
+    # (cancelled 不计失败;2026-12-24 两轮实证:macos-x64 被平台取消、
+    # 其余 5 平台全绿,failure()/needs.build.result 两种条件都 skipped,
+    # release 没发成)。任何 if 表达式都探测不到这个组合 → 无条件进来,
+    # 让脚本自己判断有没有 cancelled 的 build job(没有就 exit 0,零成本)。
+    # !cancelled()(= always() 排除用户手动取消整个 run):手动取消时
+    # self-heal 也不该跑(用户明确要停)。
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
