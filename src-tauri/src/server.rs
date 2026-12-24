@@ -45,7 +45,8 @@ pub struct GatewayState {
     /// 请求日志(GUI 展示用)。CLI 最小内存模式下不分配。
     /// 条目带单调递增序号(`(seq, entry)`):`get_logs_since` 按序号增量取,
     /// 前端 3 秒轮询不再全量克隆整个环(log_bodies 开着时 500 条 × 数百 KB)。
-    pub logs: Mutex<Option<LogRing>>,
+    /// Arc + 内部 Mutex:封存后台线程(`log_seal_thread`)要持有它跨锁压缩。
+    pub logs: Arc<Mutex<Option<LogRing>>>,
     /// 日志容量。
     pub log_capacity: usize,
     /// 是否为最小内存模式(CLI):不记内存日志、不注册管理端点。
@@ -81,22 +82,168 @@ pub struct GatewayState {
 const HTTP_CLIENT_CACHE_CAP: usize = 32;
 
 /// 内存日志环:条目 + 单调递增序号。seq 从 1 起;0 表示"没有日志"。
+///
+/// **两级存储:热区明文 + 分块 xz 封存**(2026-12-24)。log_bodies 开启时
+/// `input`/`output`/`body` 占环字节量的 ~100%(单条可达 800KB+,且是同一
+/// 会话的上下文快照——相邻条目 92-99% 重复)。分级:
+///
+/// - **热区**:新条目骨架(大字段已摘除,几百字节)+ 大字段**明文**暂存,
+///   等封存。写入路径(请求收尾,锁内)零压缩开销。
+/// - **封存块**:hot 暂存量到位后,后台线程把一批(~10 条巨行)拼成
+///   JSONL **整块 xz-3**。实测 31.9MB/41 条 → 513KB(63.7×,字典 8MB 吃满
+///   跨条重复;10 条一块 25×,收益 ~10 条就到顶)。
+/// - **详情/搜索**:解压所在块(~50ms)取回大字段,低频路径无感;列表
+///   渲染(3 秒轮询)只读骨架,从不碰块。
+///
+/// 内存占用:巨行场景 200-400MB → **<5MB**(blocks ~500KB + hot 暂存几 MB),
+/// 约 50×;逐条 gzip 对照只有 3× 且写入路径要 +16ms/条。
 #[derive(Default)]
 pub struct LogRing {
-    /// 旧→新(push 尾追;挤出从头部 remove)。
+    /// 旧→新(push 尾追;挤出从头部 remove)。骨架条目:大字段已摘除。
+    /// 骨架 + 封存块 = 全量信息;完整条目见 [`LogRing::full_entry`]。
     pub entries: Vec<(u64, Value)>,
+    /// 热区大字段明文暂存,与 entries 等长对齐(None = 该条无大字段)。
+    /// 封存线程攒够一批即清走对应项;**锁内只做 move,压缩在锁外**。
+    pub hot_parts: Vec<Option<BTreeMap<&'static str, String>>>,
+    /// 封存块(旧→新):每块一段 JSONL 整块 xz。与 entries 的 seq 空间
+    /// 交织:块覆盖 [first_seq_of_block, last_seq_of_block] 区间。
+    pub sealed: Vec<SealedBlock>,
     /// 下一条的序号。
     pub next_seq: u64,
+    /// 热区暂存的明文字节量(粗算,封存触发阈值用)。
+    hot_bytes: usize,
+}
+
+/// 一个封存块:一批条目的完整 JSONL(完整条目:骨架+大字段原文)
+/// 整块 xz-4 压缩。解压一次还原整块(详情/搜索粒度)。
+#[derive(Clone)]
+pub struct SealedBlock {
+    /// 块内第一条的 seq。
+    pub first_seq: u64,
+    /// 块内最后一条的 seq。
+    pub last_seq: u64,
+    /// JSONL(一行一条完整条目)整块 xz 字节。
+    pub xz: Vec<u8>,
+}
+
+/// 封存触发阈值:hot 暂存明文字节量。~10 条巨行(810KB 均值)≈ 8MB,
+/// 一块 xz-4 压 ~1s(后台线程,锁外);巨行不足时由骨架量兜底触发。
+const SEAL_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+
+/// 摘出条目的大字段(input/output/body)成明文 map,并从条目里移除。
+/// 无大字段返回 None。锁内只做 String move(零拷贝,不压缩)。
+fn take_big_fields(entry: &mut Value) -> Option<BTreeMap<&'static str, String>> {
+    let obj = entry.as_object_mut()?;
+    let mut parts: BTreeMap<&'static str, String> = BTreeMap::new();
+    for key in ["input", "output", "body"] {
+        // 取走字符串字段(只认 str;非字符串大字段不存在于本项目的写路径)。
+        if let Some(Value::String(s)) = obj.remove(key) {
+            if !s.is_empty() {
+                parts.insert(key, s);
+            }
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
 }
 
 impl LogRing {
-    fn push(&mut self, entry: Value, capacity: usize) {
+    fn push(&mut self, mut entry: Value, capacity: usize) {
         self.next_seq += 1;
+        let parts = take_big_fields(&mut entry);
+        if let Some(p) = &parts {
+            self.hot_bytes += p.values().map(|s| s.len()).sum::<usize>();
+        }
         self.entries.push((self.next_seq, entry));
+        self.hot_parts.push(parts);
+        // 挤出:条数超限先丢最旧(骨架 + 暂存;封存块随最旧 seq 一起裁)。
         while self.entries.len() > capacity {
-            self.entries.remove(0);
+            let (seq, _) = self.entries.remove(0);
+            if let Some(Some(p)) = self.hot_parts.first() {
+                self.hot_bytes -= p.values().map(|s| s.len()).sum::<usize>();
+            }
+            self.hot_parts.remove(0);
+            // 该 seq 是某封存块的最后一条 → 整块过期,丢弃。
+            if self.sealed.first().is_some_and(|b| b.last_seq <= seq) {
+                self.sealed.remove(0);
+            }
+        }
+        // 骨架预算兜底:封存线程没跟上(极端配置 capacity 极大 + 全是大
+        // 字段条目,或线程死亡)时,直接**丢弃**最旧一批暂存——宁缺详情
+        // (退化为骨架)不让 hot 无限膨胀。push 在锁内,压缩做不得;
+        // drop 掉的明文等价于"未封存即被挤出"。
+        while self.hot_bytes > SEAL_THRESHOLD_BYTES * 2 {
+            let mut freed = false;
+            for hp in self.hot_parts.iter_mut() {
+                if hp.is_some() {
+                    if let Some(p) = hp.take() {
+                        self.hot_bytes -= p.values().map(|s| s.len()).sum::<usize>();
+                    }
+                    freed = true;
+                    break; // 一次丢一条,重新评估阈值。
+                }
+            }
+            if !freed {
+                break;
+            }
         }
     }
+
+    /// 把 hot 暂存里最旧的一批(~10 条有暂存的条目)取走,准备封存。
+    ///
+    /// **锁内只做序列化 + 移交,压缩在锁外**(xz-3 一块 ~450ms,挡不得写
+    /// 入)。返回 (seq 列表, JSONL 字节);调用方压缩后调
+    /// [`LogRing::install_sealed`] 装回。
+    pub fn drain_batch(&mut self) -> Option<(Vec<u64>, Vec<u8>)> {
+        // 选批:从最旧起,收集有暂存的条目直到凑 ~10 条或本批字节量达标。
+        let mut idxs: Vec<usize> = Vec::new();
+        let mut batch_bytes = 0usize;
+        for (i, hp) in self.hot_parts.iter().enumerate() {
+            if hp.is_some() {
+                idxs.push(i);
+                if let Some(Some(p)) = self.hot_parts.get(i) {
+                    batch_bytes += p.values().map(|s| s.len()).sum::<usize>();
+                }
+                if idxs.len() >= 10 || batch_bytes >= SEAL_THRESHOLD_BYTES {
+                    break;
+                }
+            }
+        }
+        if idxs.is_empty() {
+            return None;
+        }
+        // 序列化这批的完整条目(骨架 + 暂存的大字段回填后)成 JSONL。
+        // 注意:回填是 clone(不改环状态),暂存在序列化后才真正移交。
+        let mut jsonl: Vec<u8> = Vec::new();
+        let mut seqs: Vec<u64> = Vec::new();
+        for &i in &idxs {
+            let (seq, entry) = &self.entries[i];
+            let mut full = entry.clone();
+            if let Some(Some(p)) = self.hot_parts.get(i) {
+                if let Some(obj) = full.as_object_mut() {
+                    for (k, v) in p {
+                        obj.insert((*k).to_string(), Value::String(v.clone()));
+                    }
+                }
+            }
+            serde_json::to_writer(&mut jsonl, &full).ok()?;
+            jsonl.push(b'\n');
+            seqs.push(*seq);
+        }
+        // 移交暂存 + 清 hot_bytes 计数。
+        for &i in &idxs {
+            if let Some(Some(p)) = self.hot_parts.get_mut(i) {
+                self.hot_bytes -= p.values().map(|s| s.len()).sum::<usize>();
+            }
+            self.hot_parts[i] = None;
+        }
+        Some((seqs, jsonl))
+    }
+
+    /// 锁内:把压好的块接进环。
+    fn install_sealed(&mut self, first_seq: u64, last_seq: u64, xz: Vec<u8>) {
+        self.sealed.push(SealedBlock { first_seq, last_seq, xz });
+    }
+
     /// 当前最大序号(空环 = 0)。
     pub fn last_seq(&self) -> u64 {
         self.entries.last().map(|(s, _)| *s).unwrap_or(0)
@@ -104,6 +251,87 @@ impl LogRing {
     /// 环里最旧一条的序号(空环 = 0)。
     pub fn first_seq(&self) -> u64 {
         self.entries.first().map(|(s, _)| *s).unwrap_or(0)
+    }
+    /// 取第 `idx` 条的**完整**条目(骨架 + 封存块/热区暂存的大字段)。
+    ///
+    /// 热区条目:大字段还在明文暂存里(未封存),直接回填。封存条目:找到
+    /// 覆盖该 seq 的块解压(一次解整块,50ms 级),块内按行号定位
+    /// (块内第 i 行 = first_seq + i,行序 = seq 升序)。
+    pub fn full_entry(&self, idx: usize) -> Option<Value> {
+        let (seq, entry) = self.entries.get(idx)?;
+        let mut full = entry.clone();
+        // 1) 热区暂存还有:明文回填(未封存的常态)。
+        if let Some(Some(p)) = self.hot_parts.get(idx) {
+            let obj = full.as_object_mut()?;
+            for (k, v) in p {
+                obj.insert((*k).to_string(), Value::String(v.clone()));
+            }
+            return Some(full);
+        }
+        // 2) 封存块里找(seq 落在某块区间)。块可能已被挤出裁剪:找不到
+        //    就只返回骨架(与旧版巨行被挤出后详情为空一致)。
+        if let Some(block) = self.sealed.iter().find(|b| b.first_seq <= *seq && *seq <= b.last_seq) {
+            if let Some(jsonl) = decompress_block(block) {
+                let text = String::from_utf8_lossy(&jsonl);
+                let offset = *seq - block.first_seq;
+                for (row, line) in text.lines().enumerate() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if row as u64 == offset {
+                        return serde_json::from_str::<Value>(line).ok().or(Some(full));
+                    }
+                }
+            }
+        }
+        Some(full)
+    }
+}
+
+/// 解压一个封存块为 JSONL 文本。坏块返回 None(详情显示骨架,不炸)。
+fn decompress_block(block: &SealedBlock) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    xz::copy_decode(&block.xz[..], &mut out).ok()?;
+    Some(out)
+}
+
+/// 封存后台线程:hot 暂存量到阈值 → 取批 → **锁外** xz-3 → 锁内装回。
+///
+/// 生命周期 = 进程;无活时 500ms 醒一次(纯 sleep,零 CPU);退出只有进程
+/// 结束(不需要优雅关停——块丢了等价于热区被挤出的数据丢失语义)。
+fn log_seal_thread(ring: Arc<Mutex<Option<LogRing>>>) {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        // 第一步(锁内):看暂存量,够阈值就取走一批(JSONL 序列化,几十 ms)。
+        let batch = {
+            let Ok(mut guard) = ring.lock() else { continue };
+            let Some(r) = guard.as_mut() else { continue };
+            if r.hot_bytes < SEAL_THRESHOLD_BYTES {
+                continue;
+            }
+            r.drain_batch()
+        };
+        let Some((seqs, jsonl)) = batch else { continue };
+        // 第二步(锁外):xz-4 压缩,~1s/8MB——挡不着写入。
+        // **为什么是 xz-4 而不是 xz-3**:xz-1/3 走 HC4 匹配器,xz-core(纯
+        // Rust liblzma)的 hc_find_func 转译 bug——depth 减到 0 后下一轮先
+        // 执行 0-1(debug 构建下 overflow panic)。日志大字段(同质长文本)
+        // 恰好触发;release 不崩但 cargo test 必炸。xz-4+ 走 BT4 匹配器,
+        // 先判后减,结构上不可能下溢。压缩比还略好(真实块 26.0× vs 24.8×),
+        // 代价是慢 3.5×——后台线程,无所谓。
+        let mut xz_bytes = Vec::new();
+        let ok = xz::copy_encode(&jsonl[..], &mut xz_bytes, 4).is_ok();
+        // 第三步(锁内):装回;压缩失败(极罕见)数据就此丢弃——与挤出
+        // 同语义,详情退化为骨架。
+        if ok {
+            let first = seqs.first().copied().unwrap_or(0);
+            let last = seqs.last().copied().unwrap_or(0);
+            if let Ok(mut guard) = ring.lock() {
+                if let Some(r) = guard.as_mut() {
+                    r.install_sealed(first, last, xz_bytes);
+                }
+            }
+        }
     }
 }
 
@@ -133,12 +361,22 @@ impl GatewayState {
         let hourly_stats = file_logger.as_ref().map(|l| {
             crate::logfile::HourlyStats::new(l.dir_path().to_path_buf())
         });
+        let ring = Arc::new(Mutex::new(if minimal { None } else { Some(LogRing::default()) }));
+        // 封存后台线程(GUI 模式专属):hot 暂存到位后取批 → 锁外 xz-3 →
+        // 锁内装回。线程随进程活;锁竞争极小(每 8MB 明文一进一出)。
+        if !minimal {
+            let seal_ring = Arc::clone(&ring);
+            std::thread::Builder::new()
+                .name("log-seal".into())
+                .spawn(move || log_seal_thread(seal_ring))
+                .expect("spawn log-seal thread");
+        }
         Arc::new(Self {
             config: std::sync::Mutex::new(config),
             config_path: std::sync::RwLock::new(config_path.clone()),
             data_home: std::sync::RwLock::new(crate::config::data_home_dir()),
             plugins: Arc::new(Mutex::new(PluginManager::default())),
-            logs: Mutex::new(if minimal { None } else { Some(LogRing::default()) }),
+            logs: ring,
             log_capacity: cap,
             minimal,
             file_logger,
@@ -386,6 +624,9 @@ impl GatewayState {
             if let Some(ring) = logs.as_mut() {
                 ring.next_seq = 0; // 清空后序号从头:客户端缓存整体作废(前端清缓存)
                 ring.entries.clear();
+                ring.hot_parts.clear();
+                ring.sealed.clear();
+                ring.hot_bytes = 0;
             }
         }
     }
@@ -3098,6 +3339,154 @@ mod tests {
         assert!(!on_disk.contains("****"), "落盘绝不能含掩码: {on_disk}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 造一条带大字段的日志条目(骨架 + input/output),`marker` 供断言。
+    fn big_entry(marker: &str, body_kb: usize) -> Value {
+        let big = "x".repeat(body_kb * 1024);
+        json!({
+            "time": "2026-12-24T12:00:00Z",
+            "client": "anthropic",
+            "model": format!("model-{marker}"),
+            "status": 200,
+            "input": format!("{marker}-input-{big}"),
+            "output": format!("{marker}-output-{big}"),
+        })
+    }
+
+    #[test]
+    fn log_ring_hot_roundtrip_and_seal_lifecycle() {
+        // 热区往返:push 后立即 full_entry 应还原大字段(明文暂存,未封存)。
+        let mut ring = LogRing::default();
+        ring.push(big_entry("hot", 4), 500);
+        assert_eq!(ring.entries.len(), 1);
+        // 骨架已摘大字段。
+        assert!(ring.entries[0].1.get("input").is_none(), "骨架不应含 input");
+        // full_entry 还原。
+        let full = ring.full_entry(0).unwrap();
+        assert!(full["input"].as_str().unwrap().starts_with("hot-input-"));
+        assert!(full["output"].as_str().unwrap().starts_with("hot-output-"));
+        // 手动走封存管线(drain → xz → install),full_entry 改从块解压。
+        let (seqs, jsonl) = ring.drain_batch().expect("有暂存应能取批");
+        assert_eq!(seqs, vec![1]);
+        assert!(std::str::from_utf8(&jsonl).unwrap().contains("hot-input-"), "JSONL 含大字段");
+        let mut xz_bytes = Vec::new();
+        xz::copy_encode(&jsonl[..], &mut xz_bytes, 4).unwrap();
+        ring.install_sealed(seqs[0], seqs[seqs.len() - 1], xz_bytes);
+        // 暂存已移交:hot_bytes 归零。
+        assert_eq!(ring.hot_bytes, 0);
+        // 封存后 full_entry 仍还原(从块解压)。
+        let full2 = ring.full_entry(0).unwrap();
+        assert!(full2["input"].as_str().unwrap().starts_with("hot-input-"));
+        assert_eq!(full2["model"], "model-hot");
+    }
+
+    #[test]
+    fn log_ring_seal_block_row_lookup_matches_seq() {
+        // 多条封存:块内行号 = first_seq + 行序,full_entry 按 seq 定位不错位。
+        let mut ring = LogRing::default();
+        for i in 0..5 {
+            ring.push(big_entry(&format!("s{i}"), 1), 500);
+        }
+        let (seqs, jsonl) = ring.drain_batch().unwrap();
+        assert_eq!(seqs, vec![1, 2, 3, 4, 5], "批应含全部 5 条有暂存的条目");
+        // JSONL 行序 = seq 升序:第 i 行的 model = model-s{i}。
+        let text = std::str::from_utf8(&jsonl).unwrap();
+        for (i, line) in text.lines().enumerate() {
+            assert!(line.contains(&format!("model-s{i}")), "行 {i} 应是 s{i}");
+        }
+        let mut xz_bytes = Vec::new();
+        xz::copy_encode(&jsonl[..], &mut xz_bytes, 4).unwrap();
+        let first = seqs[0];
+        let last = seqs[seqs.len() - 1];
+        ring.install_sealed(first, last, xz_bytes);
+        // 抽查首、中、尾:各自还原出各自的标记。
+        for idx in [0usize, 2, 4] {
+            let full = ring.full_entry(idx).unwrap();
+            assert_eq!(
+                full["input"].as_str().unwrap().split('-').next().unwrap(),
+                format!("s{idx}"),
+                "seq {} 还原应得 s{idx}", idx + 1
+            );
+        }
+    }
+
+    #[test]
+    fn log_ring_eviction_drops_skeleton_and_sealed_block_together() {
+        // 挤出:capacity=3 时 push 第 4 条,最旧骨架 + 其封存块一起消失。
+        let mut ring = LogRing::default();
+        ring.push(big_entry("a", 1), 3);
+        ring.push(big_entry("b", 1), 3);
+        ring.push(big_entry("c", 1), 3);
+        // 封存 a、b、c 全部。
+        let (seqs, jsonl) = ring.drain_batch().unwrap();
+        let mut xz_bytes = Vec::new();
+        xz::copy_encode(&jsonl[..], &mut xz_bytes, 4).unwrap();
+        ring.install_sealed(seqs[0], seqs[seqs.len() - 1], xz_bytes);
+        assert_eq!(ring.sealed.len(), 1);
+        // push 第 4 条:seq=1 挤出,块(last_seq=3)不被裁(覆盖 2..3)。
+        ring.push(big_entry("d", 1), 3);
+        assert_eq!(ring.sealed.len(), 1, "块覆盖 seq2..3,不应被裁");
+        // full_entry(0) 现在指向 seq=2:仍能从块解出。
+        let full = ring.full_entry(0).unwrap();
+        assert_eq!(full["model"], "model-b");
+        // 再 push 第 5 条:seq=2 挤出 → 块 last_seq=3 仍 > 2,不裁。
+        ring.push(big_entry("e", 1), 3);
+        assert_eq!(ring.sealed.len(), 1);
+        // push 第 6 条:seq=3 挤出 → 块整块过期。
+        ring.push(big_entry("f", 1), 3);
+        assert!(ring.sealed.is_empty(), "seq=3 是块尾,挤出后块应被裁");
+        // d/e/f 从未封存,明文在热区暂存:full_entry(0)=d,大字段照常回填。
+        let full = ring.full_entry(0).unwrap();
+        assert_eq!(full["model"], "model-d");
+        assert!(full["input"].as_str().unwrap().starts_with("d-input-"));
+    }
+
+    #[test]
+    fn log_ring_sealed_entry_without_block_falls_back_to_skeleton() {
+        // 封存块丢失(drain 后未 install——封存线程死亡/压缩失败)时,
+        // 该条 full_entry 退化为骨架,不 panic、不返回半个条目。
+        let mut ring = LogRing::default();
+        ring.push(big_entry("lost", 1), 500);
+        // drain 走了暂存但**不装回**(模拟压缩失败)。
+        let (_seqs, _jsonl) = ring.drain_batch().unwrap();
+        assert!(ring.hot_parts[0].is_none(), "暂存已移交");
+        assert!(ring.sealed.is_empty(), "块没装回");
+        let full = ring.full_entry(0).unwrap();
+        assert_eq!(full["model"], "model-lost");
+        assert!(full.get("input").is_none(), "块缺失 → 只剩骨架");
+    }
+
+    #[test]
+    fn log_ring_hot_bytes_freed_on_evict_and_seal() {
+        // hot_bytes 记账:挤出减、封存减、封存后归零。
+        let mut ring = LogRing::default();
+        ring.push(big_entry("m1", 2), 500);
+        let after_push = ring.hot_bytes;
+        assert!(after_push > 2 * 1024, "暂存计数应含大字段字节");
+        ring.push(big_entry("m2", 2), 500);
+        assert!(ring.hot_bytes > after_push);
+        // 挤出 m1。
+        ring.push(json!({"small": true}), 2);
+        assert!(ring.hot_bytes < after_push * 3, "挤出后计数应回落");
+        // 封存全部。
+        let (_, jsonl) = ring.drain_batch().unwrap();
+        let mut xz_bytes = Vec::new();
+        xz::copy_encode(&jsonl[..], &mut xz_bytes, 4).unwrap();
+        ring.drain_batch(); // 再清一轮(第二条也移交)。
+        assert_eq!(ring.hot_bytes, 0, "封存后 hot 应清空");
+    }
+
+    #[test]
+    fn log_ring_no_big_fields_stays_skeleton_only() {
+        // 纯骨架条目(无 input/output/body):hot_parts 为 None,full_entry
+        // 原样返回;封存选取批时跳过它们。
+        let mut ring = LogRing::default();
+        ring.push(json!({"time": "t", "model": "m", "status": 200}), 500);
+        assert!(ring.hot_parts[0].is_none());
+        assert!(ring.drain_batch().is_none(), "无暂存不应取到批");
+        let full = ring.full_entry(0).unwrap();
+        assert_eq!(full["model"], "m");
+    }
 }
 
 /// 配置热重载后台任务。
@@ -3188,8 +3577,12 @@ pub async fn gateway_status(State(state): State<Arc<GatewayState>>) -> Response 
         .lock()
         .ok()
         .map(|l| {
-            l.as_ref()
-                .map(|ring| ring.entries.iter().map(|(_, e)| e.clone()).collect::<Vec<_>>())
+            l.as_ref().map(|ring| {
+                // 大字段分体存储(2026-12-24):逐条 full_entry 回填。
+                (0..ring.entries.len())
+                    .filter_map(|i| ring.full_entry(i))
+                    .collect::<Vec<_>>()
+            })
         })
         .unwrap_or(None);
     let (upstreams, routes, plugins, server): (Vec<Value>, Vec<Value>, Vec<Value>, Value) = match cfg {

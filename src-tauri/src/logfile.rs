@@ -801,9 +801,13 @@ fn compress_legacy_day_files(dir: &Path, today: &str) {
 ///
 /// 先写临时文件 `dst.tmp` 再改名,压缩中途断电不留半截档冒充完整档。
 /// 校验 = 压缩后再解压读一遍(解不出即视为失败,不删原文件)。
-/// 级别 3:实测 23×(47.7MB → 2.1MB)、4s/50MB——字典 8MB 已能吞下日志的
-/// 跨行重复(同一会话 2MB 上下文快照彼此 92% 重复),再高档位耗时陡增
-/// (-6 要 22s)收益有限(-6 为 53×)。
+/// 级别 4(2026-12-24 从 3 升级):**xz-1/3 走 HC4 匹配器,xz-core(c2rust
+/// 转译 liblzma)的 hc_find_func 有 depth 下溢 bug**——depth 耗尽后下一轮
+/// 先执行 0-1,debug 构建直接 panic(release 静默 wrapping,不崩但语义悬)。
+/// 同会话日志正是"同质长文本"形态(2MB 上下文快照 92% 重复),稳态触发。
+/// xz-4+ 走 BT4 匹配器,先判后减,结构上不可能下溢;压缩比还略好
+/// (真实小时文件 147× vs 141×),耗时 4.9s/48MB vs 0.9s(后台维护线程,
+/// 隔天才压,无所谓)。**后台线程 panic 会带崩整个进程,零容忍。**
 ///
 /// 后端 `xz` crate 默认的 `xz-core`:c2rust 转译的纯 Rust liblzma(真实
 /// LZMA 编码器;注意 `lzma-rs` 0.3.0 的 xz 编码器是未实现的存根,只做分块
@@ -816,7 +820,7 @@ fn compress_file_xz(src: &Path, dst: &Path) -> bool {
     let Ok(mut out) = File::create(&tmp) else {
         return false;
     };
-    let ok = xz::copy_encode(BufReader::new(input), &out, 3).is_ok();
+    let ok = xz::copy_encode(BufReader::new(input), &out, 4).is_ok();
     let _ = out.flush();
     drop(out);
     if !ok {

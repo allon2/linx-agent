@@ -834,7 +834,11 @@ fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>,
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     match &*logs {
         Some(ring) if !ring.entries.is_empty() => {
-            Ok(ring.entries.iter().map(|(_, e)| e.clone()).collect())
+            // 大字段分体存储(2026-12-24):逐条解压回填(条目数 = keep_lines
+            // ≤ 500,巨行解压 ~5ms/条;首载一次 <1s,之后 3 秒轮询走增量)。
+            Ok((0..ring.entries.len())
+                .filter_map(|i| ring.full_entry(i))
+                .collect())
         }
         _ => Ok(Vec::new()),
     }
@@ -859,11 +863,13 @@ fn get_logs_since(
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     let empty = server::LogRing::default();
     let ring = logs.as_ref().unwrap_or(&empty);
-    let entries: Vec<serde_json::Value> = ring
+    // 增量路径(3 秒轮询主力):通常只取 0~3 条新条目。大字段分体存储下
+    // 逐条解压回填——新条目是大巨行也就 ~10ms/条,常态零开销(无新条目)。
+    let start = ring
         .entries
-        .iter()
-        .filter(|(s, _)| *s > after_seq)
-        .map(|(_, e)| e.clone())
+        .partition_point(|(s, _)| *s <= after_seq);
+    let entries: Vec<serde_json::Value> = (start..ring.entries.len())
+        .filter_map(|i| ring.full_entry(i))
         .collect();
     Ok(serde_json::json!({
         "entries": entries,
@@ -1190,9 +1196,12 @@ fn search_logs(
     keyword: String,
 ) -> Result<Vec<serde_json::Value>, String> {
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
+    // 大字段分体存储(2026-12-24):搜索要匹配 input/output 全文,逐条
+    // full_entry 解压回填。比旧版全量克隆整个环还快——旧版 clone 500 条巨行
+    // ~4s(Value 树深拷贝),现在骨架克隆几乎零成本,块只解压命中的。
     let list: Vec<Value> = match &*logs {
         Some(ring) if !ring.entries.is_empty() => {
-            ring.entries.iter().map(|(_, e)| e.clone()).collect()
+            (0..ring.entries.len()).filter_map(|i| ring.full_entry(i)).collect()
         }
         _ => {
             // 内存日志为空时回退读文件日志尾部
