@@ -727,12 +727,18 @@ jobs:
             echo "已到 attempt 上限 $MAX_ATTEMPTS,不再自动重跑(人工处理)"
             exit 1
           fi
-          echo "触发 rerun-failed-jobs(只重跑没成功的 job)…"
+          # **不能在这里直接 rerun**:rerun-failed-jobs 只接受 completed 的
+          # run,而本 job 还在跑(run 仍 running)→ GITHUB_TOKEN 永远 403
+          # (2026-12-24 三连实测)。发 repository_dispatch 交给
+          # self-heal.yml 接力——那边收到的 run 已 completed。
+          echo "接力给 self-heal.yml(repository_dispatch release-self-heal)…"
           code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
             -H "Authorization: Bearer ${GH_TOKEN}" \
-            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs")
-          echo "rerun-failed-jobs: HTTP $code"
-          if [ "$code" != "201" ]; then
-            echo "触发失败,人工处理"
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/dispatches" \
+            -d "{\"event_type\":\"release-self-heal\",\"client_payload\":{\"run_id\":${RUN_ID},\"attempt\":${attempt}}}")
+          echo "dispatch: HTTP $code"
+          if [ "$code" != "204" ]; then
+            echo "dispatch 失败,人工处理"
             exit 1
           fi

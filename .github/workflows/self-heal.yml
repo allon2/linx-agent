@@ -1,0 +1,44 @@
+# 自愈接力(2026-12-24):release.yml 的 self-heal job **不能直接 rerun
+# 自己所在的 run**——rerun-failed-jobs 只接受 completed 状态的 run,
+# 而 self-heal 还在跑(run 整体仍 running)→ GITHUB_TOKEN 永远 403
+# (实测三连)。改为:release.yml 的 self-heal 检测到被取消的 build job
+# 后发 repository_dispatch(带 run_id),本 workflow 收到时 release run
+# 已结束(completed)→ 这里的 GITHUB_TOKEN(permissions: actions: write)
+# 执行 rerun-failed-jobs。
+name: self-heal-dispatch
+on:
+  repository_dispatch:
+    types: [release-self-heal]
+permissions:
+  actions: write
+jobs:
+  rerun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 重跑被取消的 release job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.client_payload.run_id }}
+          MAX_ATTEMPTS: 5
+        run: |
+          set -euo pipefail
+          # attempt 上限:release.yml 的 self-heal 在 dispatch payload 里带
+          # run_attempt;上限判断移到这里(只有这里能成功 rerun)。
+          attempt=${{ github.event.client_payload.attempt }}
+          echo "release run $RUN_ID attempt=$attempt"
+          if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+            echo "已到 attempt 上限 $MAX_ATTEMPTS,不再自动重跑(人工处理)"
+            exit 1
+          fi
+          # run 必须 completed(dispatch 到达时通常已结束;偶发竞态等 30s)。
+          for i in $(seq 1 6); do
+            st=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" --jq '.status')
+            [ "$st" = "completed" ] && break
+            echo "run 状态 $st,等 5s…"; sleep 5
+          done
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/rerun-failed-jobs")
+          echo "rerun-failed-jobs: HTTP $code"
+          [ "$code" = "201" ] || { echo "触发失败,人工处理"; exit 1; }
