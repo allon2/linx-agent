@@ -68,6 +68,8 @@ concurrency:
 
 permissions:
   contents: write # 发布 Release 与上传产物(镜像推送用 CNB_TOKEN,不占 GITHUB_TOKEN 权限)
+  actions: write  # 自愈 job 的 rerun-failed-jobs(重跑被平台取消的 build job)——
+                  # rerun 属 actions 范畴,contents: write 不够(2026-12-24 实测 403)
 
 jobs:
   # 预备:算统一版本时间戳(一次),所有平台共用 → 各平台产物版本号一致;
