@@ -837,6 +837,12 @@ function buildUpstreamForm(u) {
     )
   );
   grid.append(field("label_protocol", protoSel));
+  // 代理紧跟在协议后面、模型列表之前(2026-12-24 用户反馈):拉取模型/
+  // 批量测试都走这个代理,字段在弹窗底部(视口外)时用户先点「拉取模型」
+  // 再滚到底填代理,顺序是反的——代理必须先填才对拉取生效。
+  grid.append(
+    field("label_proxy", textInput(u.proxy, (v) => (u.proxy = v || null), "placeholder_proxy"))
+  );
   // 模型列表:表格组件(模型/别名/上下文/多模态/有效/免费/压缩),占满整行。
   const modelsField = el("div", "field full-row");
   modelsField.append(el("label", null, t("label_models")));
@@ -885,9 +891,6 @@ function buildUpstreamForm(u) {
       "label_default_model",
       textInput(u.default_model, (v) => (u.default_model = v || null))
     )
-  );
-  grid.append(
-    field("label_proxy", textInput(u.proxy, (v) => (u.proxy = v || null), "placeholder_proxy"))
   );
   grid.append(field("label_timeout", textInput(u.timeout_secs, (v) => (u.timeout_secs = Number(v) || 0))));
   grid.append(
