@@ -834,8 +834,10 @@ fn get_logs(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>,
     let logs = state.gateway.logs.lock().map_err(|_| "日志锁失败".to_string())?;
     match &*logs {
         Some(ring) if !ring.entries.is_empty() => {
-            // 大字段分体存储(2026-12-24):逐条解压回填(条目数 = keep_lines
-            // ≤ 500,巨行解压 ~5ms/条;首载一次 <1s,之后 3 秒轮询走增量)。
+            // 大字段分体存储(2026-12-24):逐条解压回填。解压有单槽缓存
+            // (full_entry 内部),同一块的连续访问只解一次;500 条全量在
+            // 巨行场景 = ~63 块 × 50ms 解压 ≈ 3s(锁内)——可感知但只在
+            // 缓存作废时发生(见 get_logs_since 注释)。
             Ok((0..ring.entries.len())
                 .filter_map(|i| ring.full_entry(i))
                 .collect())
@@ -864,7 +866,8 @@ fn get_logs_since(
     let empty = server::LogRing::default();
     let ring = logs.as_ref().unwrap_or(&empty);
     // 增量路径(3 秒轮询主力):通常只取 0~3 条新条目。大字段分体存储下
-    // 逐条解压回填——新条目是大巨行也就 ~10ms/条,常态零开销(无新条目)。
+    // 逐条解压回填——新条目多在热区(明文回填,零解压);落在封存块的
+    // 走单槽缓存(同一块只解一次)。常态零开销(无新条目直接空列表)。
     let start = ring
         .entries
         .partition_point(|(s, _)| *s <= after_seq);

@@ -112,6 +112,9 @@ pub struct LogRing {
     pub next_seq: u64,
     /// 热区暂存的明文字节量(粗算,封存触发阈值用)。
     hot_bytes: usize,
+    /// 最近解压的封存块明文缓存(单槽):full_entry 的读路径加速。
+    /// 键 (first_seq, last_seq);挤出/清空不主动失效(键对不上自然不命中)。
+    decompressed: Mutex<Option<(u64, u64, Vec<u8>)>>,
 }
 
 /// 一个封存块:一批条目的完整 JSONL(完整条目:骨架+大字段原文)
@@ -255,8 +258,15 @@ impl LogRing {
     /// 取第 `idx` 条的**完整**条目(骨架 + 封存块/热区暂存的大字段)。
     ///
     /// 热区条目:大字段还在明文暂存里(未封存),直接回填。封存条目:找到
-    /// 覆盖该 seq 的块解压(一次解整块,50ms 级),块内按行号定位
-    /// (块内第 i 行 = first_seq + i,行序 = seq 升序)。
+    /// 覆盖该 seq 的块解压(块解压结果缓存,见 `decompressed`),块内按行号
+    /// 定位(块内第 i 行 = first_seq + i,行序 = seq 升序)。
+    ///
+    /// **解压缓存为什么必须**(2026-12-24 无响应事故):前端增量缓存作废
+    /// 时 get_logs 一次 full_entry 环里全部条目——巨行场景 ~490 条落在封存
+    /// 块,无缓存每条解压整块 8-16MB(JSONL)+ utf8 检视再一份,锁内单次
+    /// ~8GB 临时分配,实测主进程 Private 9.5GB、GUI "无响应"。缓存后每块
+    /// 只解一次;缓存**只留最近 1 块**(访问局部性:full_entry 顺序扫,块内
+    /// 连续命中;轮询新条目聚集在最新块),上限 = 单块明文 8-16MB,可控。
     pub fn full_entry(&self, idx: usize) -> Option<Value> {
         let (seq, entry) = self.entries.get(idx)?;
         let mut full = entry.clone();
@@ -271,7 +281,7 @@ impl LogRing {
         // 2) 封存块里找(seq 落在某块区间)。块可能已被挤出裁剪:找不到
         //    就只返回骨架(与旧版巨行被挤出后详情为空一致)。
         if let Some(block) = self.sealed.iter().find(|b| b.first_seq <= *seq && *seq <= b.last_seq) {
-            if let Some(jsonl) = decompress_block(block) {
+            if let Some(jsonl) = self.decompress_block_cached(block) {
                 let text = String::from_utf8_lossy(&jsonl);
                 let offset = *seq - block.first_seq;
                 for (row, line) in text.lines().enumerate() {
@@ -285,6 +295,27 @@ impl LogRing {
             }
         }
         Some(full)
+    }
+
+    /// 块解压,带**单槽缓存**(最近解过的块)。命中免解压(整块 50ms 级);
+    /// 未命中解压后回填缓存。`&self` + Mutex:full_entry 是 &self,缓存更新
+    /// 需要内部可变性。挤出/清空时缓存不主动失效——缓存键是 (first_seq,
+    /// last_seq),挤出后旧键查不到块,自然不命中;同键新块不存在(seq 单调),
+    /// 无脏读。
+    fn decompress_block_cached(&self, block: &SealedBlock) -> Option<Vec<u8>> {
+        {
+            let cache = self.decompressed.lock().ok()?;
+            if let Some((f, l, buf)) = cache.as_ref() {
+                if *f == block.first_seq && *l == block.last_seq {
+                    return Some(buf.clone());
+                }
+            }
+        }
+        let jsonl = decompress_block(block)?;
+        if let Ok(mut cache) = self.decompressed.lock() {
+            *cache = Some((block.first_seq, block.last_seq, jsonl.clone()));
+        }
+        Some(jsonl)
     }
 }
 
@@ -3762,7 +3793,7 @@ fn hour_key_to_unix(key: u64, day: u64, _now: u64) -> i64 {
         (day as i64) * 86_400 - offset + ((key % 24) as i64) * 3600
     } else {
         // 旧 UTC 键:天部分与本文件天号对不上 → 直接按 UTC 小时解。
-        ((key * 3600) as i64)
+        key as i64 * 3600
     }
 }
 

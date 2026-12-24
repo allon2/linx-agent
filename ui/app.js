@@ -4889,8 +4889,16 @@ async function refreshLogs() {
         // (例:客户端 lastSeq=5,环里只剩 seq≥7 → 补不上)。仅 first_seq
         // 前进但 ≤ lastSeq+1 时,挤掉的都是客户端已有的旧条目,缓存照用
         // (高位流水号模型:关注连续性,不关注头部位置)。
+        // 作废不再全量重拉(2026-12-24 无响应事故):巨行场景环 30 秒挤出
+        // 一段,客户端跟进不及 → 作废 → get_logs 全量(后端锁内解压整环,
+        // 数秒)→ 3 秒后又作废 → 每次全量都是一次卡顿 + GB 级临时分配。
+        // 改为**对齐式续传**:作废时把缓存起点直接跳到环内最旧(旧条目
+        // 本来就被挤出,前端也没有它们——显示上少一段,但 3 秒轮询恢复
+        // 增量,零卡顿;历史靠「加载更多」从文件读,不受影响)。
         if (inc.entries.length === 0 && inc.first_seq > logsCache.lastSeq + 1 && inc.last_seq > 0) {
-          logsCache = null;
+          logsCache.entries = [];
+          logsCache.firstSeq = inc.first_seq;
+          logsCache.lastSeq = inc.first_seq - 1; // 下轮 afterSeq 从环起点续
         } else if (inc.entries.length > 0) {
           // 新条目接在缓存尾(旧→新);同步水位与环起点。
           logsCache.entries = logsCache.entries.concat(inc.entries);
