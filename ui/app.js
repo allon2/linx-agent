@@ -3312,8 +3312,8 @@ function buildSessionSubtable(rows, projectKey) {
       invoke("delete_claude_session", {
         projectKey, sessionId: s.session_id,
       }).then(async (res) => {
-        // 删除已重扫落盘:清会话缓存,重查展开中项目(与重扫同语义),
-        // 用返回的行重渲整表(展开态保留)。
+        // 删除已重扫落盘(含 already_gone 幂等路径):清会话缓存,
+        // 重查展开中项目(与重扫同语义),用返回的行重渲整表。
         clearProjectSessionCache();
         const { since, until, tzOffset } = projectUsageParams();
         await Promise.all([...projectExpanded].map((k) => ensureProjectSessions(k, since, until, tzOffset)));
@@ -3321,10 +3321,15 @@ function buildSessionSubtable(rows, projectKey) {
         lastProjectUsageRows = r2;
         renderProjectUsageRows(r2);
       }).catch((err) => {
+        // 失败反馈走行内(按钮位置显示红字,2.5 秒复原)——原生 alert
+        // 在 WebView2 里可能被吞,不可依赖(2026-12-26)。
         delBtn.disabled = false;
-        delBtn.textContent = t("proj_s_delete");
-        delBtn.classList.remove("armed");
-        alert(t("proj_s_delete_failed") + String(err));
+        delBtn.textContent = t("proj_s_delete_failed") + String(err).slice(0, 40);
+        delBtn.classList.add("armed");
+        setTimeout(() => {
+          delBtn.textContent = t("proj_s_delete");
+          delBtn.classList.remove("armed");
+        }, 2500);
       });
     });
     opTd.append(delBtn);
