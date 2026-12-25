@@ -71,6 +71,37 @@ pub struct ProjectDays {
     pub cwd: String,
     /// 本地日期("yyyy-mm-dd")→ 当天聚合。
     pub days: BTreeMap<String, DayAgg>,
+    /// 会话级聚合(2026-12-25,用量页项目行可折叠展示会话明细):
+    /// sessionId → 会话聚合。**搭文件扫描的便车**(本来就在逐文件逐行读,
+    /// 零额外 IO);旧缓存无此字段(serde default),首次重扫后补全。
+    #[serde(default)]
+    pub sessions: BTreeMap<String, SessionAgg>,
+}
+
+/// 单会话聚合(一个 .jsonl = 一个会话)。只存统计与标题,**不存消息内容**。
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SessionAgg {
+    /// 会话标题:转录里 type=summary 行的 summary(取最后一条);没有则
+    /// 回退**首条真实用户消息**文本(isMeta/空文本跳过,80 字符截断单行化)。
+    #[serde(default)]
+    pub title: String,
+    /// 最早有数据的本地天(天键 "yyyy-mm-dd";会话行按日期范围过滤用)。
+    #[serde(default)]
+    pub first_day: String,
+    /// 最后一条消息的 unix 秒(会话行按时间倒序排)。
+    #[serde(default)]
+    pub last_ts: u64,
+    pub user_turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub thinking_tokens: u64,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
 }
 
 /// 缓存文件根:{"updated": unix秒, "tz_offset": 秒, "projects": {key: ProjectDays}}
@@ -273,6 +304,8 @@ pub fn scan_days(tz_offset: i64) -> BTreeMap<String, ProjectDays> {
             // 天桶:文件内逐行归日(跨零点的长会话各天的 token 各归各天;
             // 会话数只记第一天)。
             let mut per_day: BTreeMap<String, DayAgg> = BTreeMap::new();
+            // 会话级聚合(同一次逐行循环顺带累加,零额外 IO)。
+            let mut sess = SessionAgg::default();
             for line in reader.lines() {
                 let Ok(line) = line else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else {
@@ -287,21 +320,59 @@ pub fn scan_days(tz_offset: i64) -> BTreeMap<String, ProjectDays> {
                 }
                 // 行时间戳缺失/解析失败:归到"未知"桶键 ""(不参与日期过滤,
                 // 只进「全部」范围)。
-                let day = v
+                let ts = v
                     .get("timestamp")
                     .and_then(|t| t.as_str())
-                    .and_then(iso_to_unix)
+                    .and_then(iso_to_unix);
+                let day = ts
                     .map(|sec| local_day_key(sec, tz_offset))
                     .unwrap_or_default();
                 if first_day.is_none() && !day.is_empty() {
                     first_day = Some(day.clone());
                 }
+                if let Some(sec) = ts {
+                    sess.last_ts = sess.last_ts.max(sec);
+                }
                 let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                // 标题:summary 行取最后一条(会话被重命名/摘要时的最终标题)。
+                if typ == "summary" {
+                    if let Some(s) = v.get("summary").and_then(|s| s.as_str()) {
+                        if !s.trim().is_empty() {
+                            sess.title = clip_title(s);
+                        }
+                    }
+                }
+                // 首条真实用户消息兜底(仅在还没有 summary 时记;summary 出现
+                // 得晚也不影响——summary 一旦出现即覆盖 title)。isMeta 与
+                // Claude Code 内置注入文本(meta 提示/compact 续接语)不算。
+                if typ == "user" && sess.title.is_empty() && !v.get("isMeta").and_then(|m| m.as_bool()).unwrap_or(false) {
+                    if let Some(msg) = v.get("message") {
+                        let text = match msg.get("content") {
+                            Some(Value::String(s)) => s.clone(),
+                            Some(Value::Array(a)) => a
+                                .iter()
+                                .filter_map(|x| x.get("type").and_then(|t| t.as_str()))
+                                .zip(a.iter())
+                                .filter(|(t, _)| *t == "text")
+                                .filter_map(|(_, x)| x.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            _ => String::new(),
+                        };
+                        let cleaned = strip_meta_prefix(&text);
+                        if let Some(ct) = cleaned {
+                            if !ct.trim().is_empty() {
+                                sess.title = clip_title(&ct);
+                            }
+                        }
+                    }
+                }
                 match typ {
                     "user" => {
                         let e = per_day.entry(day).or_default();
                         if is_user_turn(&v) {
                             e.user_turns += 1;
+                            sess.user_turns += 1;
                         }
                     }
                     "assistant" => {
@@ -320,9 +391,15 @@ pub fn scan_days(tz_offset: i64) -> BTreeMap<String, ProjectDays> {
                         e.cache_read_tokens += u.cache_read;
                         e.cache_write_tokens += u.cache_write;
                         e.thinking_tokens += u.thinking;
+                        sess.input_tokens += u.input;
+                        sess.output_tokens += u.output;
+                        sess.cache_read_tokens += u.cache_read;
+                        sess.cache_write_tokens += u.cache_write;
+                        sess.thinking_tokens += u.thinking;
                         let (cost, priced) = estimate_cost(&u);
                         if priced {
                             e.cost_usd = Some(e.cost_usd.unwrap_or(0.0) + cost);
+                            sess.cost_usd = Some(sess.cost_usd.unwrap_or(0.0) + cost);
                         } else {
                             e.unpriced_rows += 1;
                         }
@@ -333,12 +410,28 @@ pub fn scan_days(tz_offset: i64) -> BTreeMap<String, ProjectDays> {
             if per_day.is_empty() {
                 continue;
             }
+            // 会话聚合入桶:first_day = 会话行日期过滤的锚(与天级"会话数记
+            // 第一天"同口径);文件名 stem = sessionId。
+            sess.first_day = first_day
+                .clone()
+                .or_else(|| per_day.keys().next().cloned())
+                .unwrap_or_default();
+            let session_id = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
             // 项目键:文件内 cwd 优先,缺失回退目录名。
             let key = if file_cwd.is_empty() { dir_name.clone() } else { file_cwd.clone() };
             let e = acc.entry(key).or_insert_with(|| {
                 let (project, cwd) = project_display(&file_cwd, &dir_name);
-                ProjectDays { project, cwd, days: BTreeMap::new() }
+                ProjectDays { project, cwd, days: BTreeMap::new(), sessions: BTreeMap::new() }
             });
+            // 会话聚合入桶(文件名 stem = sessionId;标题/统计已在逐行循环里
+            // 累好)。空会话(无任何统计且无标题)不入桶。
+            if !session_id.is_empty() && (sess.user_turns + sess.input_tokens + sess.output_tokens > 0 || !sess.title.is_empty()) {
+                e.sessions.insert(session_id, sess);
+            }
             // 会话数:记在该文件最早有数据的本地天(跨天会话不重复计)。
             let first_key = first_day
                 .or_else(|| per_day.keys().next().cloned())
@@ -383,6 +476,7 @@ pub fn scan_and_save(tz_offset: i64) -> UsageCache {
             project: pd.project.clone(),
             cwd: pd.cwd.clone(),
             days: BTreeMap::new(),
+            sessions: BTreeMap::new(),
         });
         entry.project = pd.project.clone();
         entry.cwd = pd.cwd.clone();
@@ -390,6 +484,11 @@ pub fn scan_and_save(tz_offset: i64) -> UsageCache {
             // 覆盖语义:该天直接以本次扫描为准(费用重新计价,内置价表更新
             // 时旧天也会修正);缓存独有的天原样保留(转录被清理不缩水)。
             entry.days.insert(day, agg);
+        }
+        // 会话桶同覆盖语义:本次扫到的会话以本次为准(标题/统计重算);
+        // 缓存独有(本次未扫到 = 转录文件已删)的会话保留。
+        for (sid, sagg) in pd.sessions {
+            entry.sessions.insert(sid, sagg);
         }
     }
     cache.updated = now_unix();
@@ -457,9 +556,131 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
+/// 会话标题清洗:压平空白(换行/连续空格 → 单空格)+ 80 字符截断(加 …)。
+fn clip_title(s: &str) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = flat.chars().take(80).collect();
+    if flat.chars().count() > 80 {
+        out.push('…');
+    }
+    out
+}
+
+/// 剔除 Claude Code 注入的伪用户消息(不能当会话标题,2026-12-25 真实
+/// 转录验证):
+/// - "Name this chat from the user's first request…" = 自动起名 meta 提示
+/// - "This session is being continued from a previous…" = compact 续接语
+/// - "[Image #1] …" 前缀 = 粘图包装,剥掉后是用户真话
+/// 返回 None = 该行不是可用标题来源(继续找下一行)。
+fn strip_meta_prefix(text: &str) -> Option<String> {
+    let t = text.trim_start();
+    if t.starts_with("Name this chat from the user")
+        || t.starts_with("This session is being continued from a previous")
+    {
+        return None;
+    }
+    let mut cur = t;
+    while let Some(rest) = cur.strip_prefix("[Image #") {
+        // "[Image #1] 真话" → 找 "] " 剥掉 "[Image #1]"。
+        let Some(idx) = rest.find("]") else { break };
+        let after = &rest[idx + 1..];
+        cur = after.trim_start();
+        if cur.is_empty() {
+            return None; // 只贴了图没写字:不算标题
+        }
+    }
+    if cur.is_empty() {
+        None
+    } else {
+        Some(cur.to_string())
+    }
+}
+
+/// 某项目的会话级行(用量页项目行展开时懒加载):按 [since, until] 过滤
+/// (会话锚 = first_day,与天级"会话数记第一天"同口径),最后活动时间倒序。
+/// `project_key` = 缓存的 cwd(前端从项目行带上,与项目键一致)。
+pub fn cached_project_sessions(
+    project_key: &str,
+    since: Option<u64>,
+    until: Option<u64>,
+    tz_offset: i64,
+) -> Vec<serde_json::Value> {
+    let cache = load_cache().unwrap_or(UsageCache::default());
+    let Some(pd) = cache.projects.get(project_key) else {
+        return Vec::new();
+    };
+    let since_day = since.map(|s| local_day_key(s, tz_offset));
+    let until_day = until.map(|u| local_day_key(u, tz_offset));
+    let mut rows: Vec<(String, &SessionAgg)> = pd
+        .sessions
+        .iter()
+        .filter(|(_, s)| {
+            let d = s.first_day.as_str();
+            if let Some(sd) = &since_day {
+                if d.is_empty() || d < sd.as_str() {
+                    return false;
+                }
+            }
+            if let Some(ud) = &until_day {
+                if d.is_empty() || d > ud.as_str() {
+                    return false;
+                }
+            }
+            true
+        })
+        .map(|(sid, s)| (sid.clone(), s))
+        .collect();
+    // 最后活动时间倒序;无时间戳的排最后(ID 兜底稳定序)。
+    rows.sort_by(|a, b| b.1.last_ts.cmp(&a.1.last_ts).then(a.0.cmp(&b.0)));
+    rows.into_iter()
+        .map(|(sid, s)| {
+            serde_json::json!({
+                "session_id": sid,
+                "title": s.title,
+                "first_day": s.first_day,
+                "last_ts": s.last_ts,
+                "user_turns": s.user_turns,
+                "input_tokens": s.input_tokens,
+                "output_tokens": s.output_tokens,
+                "cache_read_tokens": s.cache_read_tokens,
+                "cache_write_tokens": s.cache_write_tokens,
+                "thinking_tokens": s.thinking_tokens,
+                "cost_usd": s.cost_usd,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_meta_prefix_real_samples() {
+        // 2026-12-25 真实转录样本(见 ~/.claude/projects/*/):
+        // Claude Code 内置起名 meta 提示 → 不当标题。
+        assert_eq!(strip_meta_prefix("Name this chat from the user's first request.\nWrite a concise title..."), None);
+        // compact 续接语 → 不当标题。
+        assert_eq!(strip_meta_prefix("This session is being continued from a previous conversation..."), None);
+        // 粘图前缀剥掉后是真话。
+        assert_eq!(
+            strip_meta_prefix("[Image #1]  这个下载次数是从哪里得到的"),
+            Some("这个下载次数是从哪里得到的".to_string())
+        );
+        // 只贴图不写字 → 不算。
+        assert_eq!(strip_meta_prefix("[Image #1] "), None);
+        // 普通消息原样。
+        assert_eq!(strip_meta_prefix("怎么在agent中增加代理"), Some("怎么在agent中增加代理".to_string()));
+    }
+
+    #[test]
+    fn clip_title_flattens_and_truncates() {
+        assert_eq!(clip_title("  a\n  b   c "), "a b c");
+        let long = "字".repeat(100);
+        let clipped = clip_title(&long);
+        assert_eq!(clipped.chars().count(), 81); // 80 + …
+        assert!(clipped.ends_with('…'));
+    }
 
     #[test]
     fn iso_to_unix_utc_and_offsets() {

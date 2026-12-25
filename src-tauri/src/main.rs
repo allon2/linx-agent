@@ -563,7 +563,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage, rescan_claude_project_usage
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage, rescan_claude_project_usage, get_claude_project_sessions
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -1195,6 +1195,25 @@ fn get_claude_project_usage(
             .collect::<Vec<_>>(),
         "updated": updated,
     }))
+}
+
+/// 某项目的会话级行(用量页项目行**展开时懒加载**):从缓存读,按日期
+/// 范围过滤(会话锚 = first_day),最后活动时间倒序。`project_key` = 项目
+/// 行的 cwd(与缓存的键一致)。缓存过期不在这里重扫——展开是高频交互,
+/// 快路径只读盘上的缓存;重扫由页面加载/「重新加载」负责。
+#[tauri::command]
+fn get_claude_project_sessions(
+    project_key: String,
+    since: Option<u64>,
+    until: Option<u64>,
+    tz_offset: Option<i64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    Ok(claude_usage::cached_project_sessions(
+        &project_key,
+        since,
+        until,
+        tz_offset.unwrap_or(0),
+    ))
 }
 
 /// 「用量」页「重新加载」:重扫转录 + 落盘,返回合并后的按范围求和行。

@@ -1654,6 +1654,45 @@ svg.flow-links {
   font-weight: normal;
 }
 
+/* 用量页(按项目):项目行可折叠(2026-12-25)。项目行整行可点,箭头
+   ▸/▾ 指示状态;展开后插入会话子表(次级缩进 + 弱化配色)。 */
+.proj-usage-table tbody tr.proj-row {
+  cursor: pointer;
+}
+.proj-usage-table tbody tr.proj-row:hover td {
+  background: color-mix(in srgb, var(--muted) 8%, transparent);
+}
+.proj-usage-table tbody tr.proj-row.expanded td {
+  background: color-mix(in srgb, var(--muted) 6%, transparent);
+}
+.proj-name-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.proj-caret {
+  display: inline-block;
+  width: 12px;
+  color: var(--muted);
+  flex: none;
+}
+.proj-session-table {
+  margin: 2px 0 6px 20px; /* 次级缩进:视觉上挂在项目行下 */
+  width: calc(100% - 20px);
+}
+.proj-session-table th,
+.proj-session-table td {
+  font-size: 12px;
+  padding: 3px 8px;
+  color: color-mix(in srgb, currentColor 78%, var(--muted));
+}
+.proj-session-table thead th {
+  color: var(--muted);
+}
+.proj-sessions-row > td {
+  padding: 0 8px;
+}
+
 .log-table td.status-2xx {
   color: var(--ok);
 }

@@ -3207,6 +3207,76 @@ function localTzOffsetSecs() {
   return -new Date().getTimezoneOffset() * 60;
 }
 
+// 项目行展开状态(cwd → true)。内存态:切页不丢;重扫/换范围后保留
+// (数据重查,状态不重置)。
+const projectExpanded = new Set();
+// 最近一次项目行数据(loadProjectUsage 记):项目行点击时本地重渲。
+let lastProjectUsageRows = null;
+// 已加载的会话子行缓存(cwd → {since, until, rows}):同项目重复展开不再
+// 打后端;「重新加载」/范围变化使其作废(clearProjectSessionCache)。
+const projectSessionCache = new Map();
+
+function clearProjectSessionCache() {
+  projectSessionCache.clear();
+}
+
+// 单个项目的会话子表:有缓存用缓存;没有就 invoke(异步,返回后若该项目
+// 仍展开则重渲)。
+async function ensureProjectSessions(cwd, since, until, tzOffset) {
+  const key = `${cwd}\u0000${since}\u0000${until}`;
+  if (projectSessionCache.has(key)) return projectSessionCache.get(key);
+  try {
+    const rows = await invoke("get_claude_project_sessions", {
+      projectKey: cwd, since, until, tzOffset,
+    });
+    projectSessionCache.set(key, rows || []);
+    return rows || [];
+  } catch {
+    projectSessionCache.set(key, []);
+    return [];
+  }
+}
+
+function buildSessionSubtable(rows) {
+  // 会话子表:复用 log-table 样式 + 次级缩进类。列:标题(含 ID)/最后活动/
+  // 轮数/输入/输出/缓存/推理/费用——与项目行对齐(项目列换成标题)。
+  const wrap = el("tr", "proj-sessions-row");
+  const td = el("td", null);
+  td.colSpan = 8;
+  const table = el("table", "log-table proj-session-table");
+  const thead = el("thead");
+  const htr = el("tr");
+  ["proj_s_title", "proj_s_last", "proj_s_turns", "proj_col_input", "proj_col_output", "proj_col_cache", "proj_col_thinking", "proj_col_cost"].forEach((k) =>
+    htr.append(el("th", null, t(k)))
+  );
+  thead.append(htr);
+  table.append(thead);
+  const tbody = el("tbody");
+  if (!rows.length) {
+    const er = el("tr");
+    er.append(el("td", "hint", t("proj_sessions_empty")));
+    tbody.append(er);
+  }
+  for (const s of rows) {
+    const tr = el("tr");
+    const titleTd = el("td", null, s.title || "—");
+    titleTd.title = (s.title ? s.title + "\n" : "") + "ID " + (s.session_id || "");
+    tr.append(titleTd);
+    tr.append(el("td", null, s.last_ts ? formatTime(s.last_ts) : "—"));
+    tr.append(el("td", null, String(s.user_turns || 0)));
+    tr.append(el("td", null, fmtTokens(s.input_tokens || 0)));
+    tr.append(el("td", null, fmtTokens(s.output_tokens || 0)));
+    tr.append(el("td", null, fmtTokens((s.cache_read_tokens || 0) + (s.cache_write_tokens || 0))));
+    tr.append(el("td", null, fmtTokens(s.thinking_tokens || 0)));
+    tr.append(el("td", null, s.cost_usd != null ? "$" + s.cost_usd.toFixed(2) : "—"));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  td.append(table);
+  wrap.append(td);
+  return wrap;
+}
+
 function renderProjectUsageRows(rows) {
   const box = document.getElementById("projectsUsage");
   const hint = document.getElementById("projectUsageHint");
@@ -3226,7 +3296,7 @@ function renderProjectUsageRows(rows) {
       (totalCost > 0 ? ` · ≈$${totalCost.toFixed(2)}` : "");
   }
   box.innerHTML = "";
-  const table = el("table", "log-table");
+  const table = el("table", "log-table proj-usage-table");
   const thead = el("thead");
   const htr = el("tr");
   ["proj_col_project", "proj_col_sessions", "proj_col_turns", "proj_col_input", "proj_col_output", "proj_col_cache", "proj_col_thinking", "proj_col_cost"].forEach((k) =>
@@ -3235,11 +3305,15 @@ function renderProjectUsageRows(rows) {
   thead.append(htr);
   table.append(thead);
   const tbody = el("tbody");
+  const { since, until, tzOffset } = projectUsageParams();
   for (const r of rows) {
-    const tr = el("tr");
-    // 项目名 + 完整路径(title 悬浮可看)。
-    const nameTd = el("td", null, r.project || "—");
-    nameTd.title = r.cwd || r.project || "";
+    // 项目行:首列箭头 + 项目名;整行可点(展开/收起)。
+    const expanded = projectExpanded.has(r.cwd || r.project);
+    const tr = el("tr", expanded ? "proj-row expanded" : "proj-row");
+    tr.title = r.cwd || r.project || "";
+    const nameTd = el("td", "proj-name-cell");
+    nameTd.append(el("span", "proj-caret", expanded ? "▾" : "▸"));
+    nameTd.append(el("span", null, r.project || "—"));
     tr.append(nameTd);
     tr.append(el("td", null, String(r.sessions || 0)));
     tr.append(el("td", null, String(r.user_turns || 0)));
@@ -3248,7 +3322,37 @@ function renderProjectUsageRows(rows) {
     tr.append(el("td", null, fmtTokens((r.cache_read_tokens || 0) + (r.cache_write_tokens || 0))));
     tr.append(el("td", null, fmtTokens(r.thinking_tokens || 0)));
     tr.append(el("td", null, r.cost_usd != null ? "$" + r.cost_usd.toFixed(2) : "—"));
+    const key = r.cwd || r.project || "";
+    tr.addEventListener("click", () => {
+      if (projectExpanded.has(key)) {
+        projectExpanded.delete(key);
+      } else {
+        projectExpanded.add(key);
+        // 首次展开:懒加载会话(异步返回后重渲填充)。
+        const cacheKey = `${key}\u0000${since}\u0000${until}`;
+        if (!projectSessionCache.has(cacheKey)) {
+          ensureProjectSessions(key, since, until, tzOffset).then(() => {
+            if (projectExpanded.has(key)) {
+              if (document.querySelector(".side-item.active")?.dataset.tab === "projects") {
+                lastProjectUsageRows = null; // 强制重渲
+                loadProjectUsage();
+              }
+            }
+          });
+        }
+      }
+      if (lastProjectUsageRows) {
+        renderProjectUsageRows(lastProjectUsageRows); // 本地切换:立即重渲
+      } else {
+        loadProjectUsage();
+      }
+    });
     tbody.append(tr);
+    // 展开态:插会话子表(有缓存立即;无缓存先渲染占位,数据到后重渲)。
+    if (expanded) {
+      const cacheKey = `${key}\u0000${since}\u0000${until}`;
+      tbody.append(buildSessionSubtable(projectSessionCache.get(cacheKey) || []));
+    }
   }
   table.append(tbody);
   box.append(table);
@@ -3268,7 +3372,10 @@ async function loadProjectUsage() {
     const { since, until, tzOffset } = projectUsageParams();
     // 兼容两种返回:新 {rows, updated} / 旧裸数组(mock)。
     const res = await invoke("get_claude_project_usage", { since, until, tzOffset });
-    renderProjectUsageRows(Array.isArray(res) ? res : res && res.rows);
+    const rows = Array.isArray(res) ? res : res && res.rows;
+    // 记住最近一次行数据:项目行点击时本地重渲用(免一次 IPC 往返)。
+    lastProjectUsageRows = rows;
+    renderProjectUsageRows(rows);
   } catch (e) {
     box.innerHTML = "";
     box.append(el("div", "hint", String(e)));
@@ -3291,7 +3398,16 @@ async function rescanProjectUsage() {
   try {
     const { since, until, tzOffset } = projectUsageParams();
     const res = await invoke("rescan_claude_project_usage", { since, until, tzOffset });
-    renderProjectUsageRows(Array.isArray(res) ? res : res && res.rows);
+    // 重扫后转录可能新增/变化:会话子表缓存全部作废;展开着的项目重查
+    // (否则子表停在作废后的空占位)。
+    clearProjectSessionCache();
+    const rows = Array.isArray(res) ? res : res && res.rows;
+    lastProjectUsageRows = rows;
+    const expandedKeys = [...projectExpanded];
+    if (expandedKeys.length) {
+      await Promise.all(expandedKeys.map((k) => ensureProjectSessions(k, since, until, tzOffset)));
+    }
+    renderProjectUsageRows(rows);
   } catch (e) {
     box.innerHTML = "";
     box.append(el("div", "hint", String(e)));
@@ -5532,7 +5648,11 @@ function main() {
   document.getElementById("reloadAgents").addEventListener("click", loadAgentClients);
   // 用量页(按项目):时间范围切换/重新加载都重读(重新加载 = 强制重扫落盘)。
   const projRange = document.getElementById("projectRange");
-  if (projRange) projRange.addEventListener("change", loadProjectUsage);
+  if (projRange) projRange.addEventListener("change", () => {
+    // 范围变了:会话子表按旧范围缓存作废(展开状态保留,数据重查)。
+    clearProjectSessionCache();
+    loadProjectUsage();
+  });
   const reloadProjects = document.getElementById("reloadProjects");
   if (reloadProjects) reloadProjects.addEventListener("click", rescanProjectUsage);
 

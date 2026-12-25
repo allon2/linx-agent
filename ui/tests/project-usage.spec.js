@@ -45,7 +45,8 @@ test('表格渲染:项目行/缩位 token/费用列(无价显示 —)', async ({
   const rows = page.locator('#projectsUsage tbody tr');
   await expect(rows).toHaveCount(2);
   const first = rows.first();
-  await expect(first.locator('td').nth(0)).toHaveText('notes-web');
+  // 首列 = 箭头 + 项目名(toHaveText 全文含箭头;用toContainText 查名)。
+  await expect(first.locator('td').nth(0)).toContainText('notes-web');
   await expect(first.locator('td').nth(1)).toHaveText('12');
   await expect(first.locator('td').nth(2)).toHaveText('131');
   // 3.09M / 1.8M / 20.07M(缓存 = 读+写)/ 771.93k;费用 $38.18。
@@ -54,10 +55,10 @@ test('表格渲染:项目行/缩位 token/费用列(无价显示 —)', async ({
   await expect(first.locator('td').nth(5)).toHaveText('20.07M');
   await expect(first.locator('td').nth(6)).toHaveText('771.9k');
   await expect(first.locator('td').nth(7)).toHaveText('$38.18');
-  // 第二行:费用 None → 「—」;项目名 title 带完整路径。
+  // 第二行:费用 None → 「—」;项目名 title 带完整路径(title 挂在整行 tr)。
   const second = rows.nth(1);
   await expect(second.locator('td').nth(7)).toHaveText('—');
-  await expect(second.locator('td').nth(0)).toHaveAttribute('title', /chan\.py$/);
+  await expect(second).toHaveAttribute('title', /chan\.py$/);
 });
 
 test('空数据:显示未找到转录提示', async ({ page }) => {
@@ -70,4 +71,94 @@ test('提示行:项目数 + 总 token + 总费用', async ({ page }) => {
   const hint = await page.locator('#projectUsageHint').textContent();
   expect(hint).toContain('2');
   expect(hint).toContain('≈$38.18');
+});
+
+// ---- 可折叠会话明细(2026-12-25) ----
+
+const MOCK_SESSIONS = [
+  { session_id: '5197af40-4f67-4275', title: '修复折叠表的滚动锚定', first_day: '2026-12-24', last_ts: 1766999400, user_turns: 89, input_tokens: 380000000, output_tokens: 420000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.42 },
+  { session_id: '2c400cfb-85e3-497f', title: '测试分类器 是否超时', first_day: '2026-12-24', last_ts: 1766910000, user_turns: 60, input_tokens: 132000000, output_tokens: 180000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.18 },
+];
+
+test('项目行可点:展开插入会话子表(懒加载一次),再点收起', async ({ page }) => {
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    get_claude_project_sessions: MOCK_SESSIONS,
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  // 初始:只有 2 个项目行,无子表。
+  await expect(page.locator('#projectsUsage tbody tr.proj-row')).toHaveCount(2);
+  await expect(page.locator('.proj-session-table')).toHaveCount(0);
+  // 点第一行展开:子表出现,会话按时间倒序。
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table')).toHaveCount(1);
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  await expect(page.locator('.proj-session-table tbody tr').first()).toContainText('修复折叠表的滚动锚定');
+  await expect(page.locator('.proj-session-table tbody tr').nth(1)).toContainText('测试分类器');
+  // 箭头状态。
+  await expect(page.locator('tr.proj-row').first().locator('.proj-caret')).toHaveText('▾');
+  // 收起:子表消失。
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table')).toHaveCount(0);
+  await expect(page.locator('tr.proj-row').first().locator('.proj-caret')).toHaveText('▸');
+});
+
+test('懒加载缓存:重复展开只打一次后端;重扫后作废', async ({ page }) => {
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    rescan_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    // 计数在**页面侧**(mock 函数经 toString→eval 还原到页面上下文,
+    // 引用 node 侧闭包变量会 ReferenceError)。
+    get_claude_project_sessions: (args) => {
+      window.__sessCalls = (window.__sessCalls || 0) + 1;
+      return [
+        { session_id: '5197af40', title: 't1', first_day: '2026-12-24', last_ts: 1766999400, user_turns: 89, input_tokens: 380000000, output_tokens: 420000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.42 },
+        { session_id: '2c400cfb', title: 't2', first_day: '2026-12-24', last_ts: 1766910000, user_turns: 60, input_tokens: 132000000, output_tokens: 180000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.18 },
+      ];
+    },
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  const calls1 = await page.evaluate(() => window.__sessCalls || 0);
+  expect(calls1).toBe(1);
+  // 收起再展开:走缓存,不再 invoke。
+  await page.locator('tr.proj-row').first().click();
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  const calls2 = await page.evaluate(() => window.__sessCalls || 0);
+  expect(calls2).toBe(1);
+  // 「重新加载」(重扫):缓存作废,展开中的项目重查。
+  await page.locator('#reloadProjects').click();
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  const calls3 = await page.evaluate(() => window.__sessCalls || 0);
+  expect(calls3).toBe(2);
+});
+
+test('会话标题缺省:无标题显示 —,悬浮看完整 ID', async ({ page }) => {
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    get_claude_project_sessions: [
+      { session_id: 'abc-123', title: '', first_day: '2026-12-24', last_ts: 1766999400, user_turns: 3, input_tokens: 1000, output_tokens: 500, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: null },
+    ],
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  await page.locator('tr.proj-row').first().click();
+  const titleTd = page.locator('.proj-session-table tbody tr').first().locator('td').first();
+  await expect(titleTd).toHaveText('—');
+  await expect(titleTd).toHaveAttribute('title', /abc-123/);
+});
+
+test('范围内无会话:子表显示空态提示', async ({ page }) => {
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    get_claude_project_sessions: [],
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table')).toContainText('该日期范围内没有会话');
 });
