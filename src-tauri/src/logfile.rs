@@ -1272,17 +1272,21 @@ mod tests {
     /// msg 带各自的标记键(cold/warm/hot)与递增 time,供尾部读过滤。
     /// 小时按**布局口径**(本机天*24+本机小时,与被测代码同口径)。
     /// 返回 (dir, now_layout_hour, today_layout_day)。
-    fn cold_day_setup(tag: &str) -> (PathBuf, u64, u64) {
+    fn cold_day_setup(tag: &str) -> (PathBuf, u64, u64, u64) {
+        // 返回 (dir, now_hour, cold_abs, warm_abs):冷/温用**绝对布局
+        // 小时**(now_hour−3 / −1,跨天自动落到昨天的天目录)——2026-12-26
+        // 修:此前用 (now_hour−3)%24 当钟点写进"今天"目录,午夜后 3 小时
+        // 内(00:00–02:59)会算出未来小时,压缩器判不冷,测试必挂。
         let dir = std::env::temp_dir().join(format!("agent-cold-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let now_hour = current_layout_hour_test();
-        let today = now_hour / 24;
-        let date = days_to_date(today);
-        let day_dir = dir.join(&date);
-        std::fs::create_dir_all(&day_dir).unwrap();
-        for (hh_off, marker) in [(3usize, "cold"), (1, "warm"), (0, "hot")] {
-            let hh = (now_hour - hh_off as u64) % 24;
-            let base = now_hour * 1000 + hh_off as u64 * 100;
+        for (off, marker) in [(3usize, "cold"), (1, "warm"), (0, "hot")] {
+            let abs = now_hour - off as u64; // 绝对布局小时(回退跨天)
+            let (day, hh) = split_hour(abs);
+            let date = days_to_date(day);
+            let day_dir = dir.join(&date);
+            std::fs::create_dir_all(&day_dir).unwrap();
+            let base = abs * 1000;
             let mut text = String::new();
             for i in 0..10u64 {
                 text.push_str(&format!(
@@ -1296,37 +1300,45 @@ mod tests {
             )
             .unwrap();
         }
-        (dir, now_hour, today)
+        (dir, now_hour, now_hour - 3, now_hour - 1)
     }
 
     #[test]
     fn cold_hour_files_compressed_within_today() {
-        let (dir, now_hour, today) = cold_day_setup("main");
-        let date = days_to_date(today);
-        let day_dir = dir.join(&date);
+        let (dir, now_hour, cold_abs, warm_abs) = cold_day_setup("main");
+        let (cold_day, cold_hh) = split_hour(cold_abs);
+        let (warm_day, warm_hh) = split_hour(warm_abs);
+        let (hot_day, hot_hh) = split_hour(now_hour);
+        let cold_dir = dir.join(days_to_date(cold_day));
+        let warm_dir = dir.join(days_to_date(warm_day));
+        let hot_dir = dir.join(days_to_date(hot_day));
+        let today = days_to_date(now_hour / 24);
         // 走维护一轮(冷压缩在 compress_cold_and_legacy 里)。
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 冷文件(−3h)被压成 .log.xz,明文消失;温(−1h)/当前(0h)保持明文。
-        let cold_hh = (now_hour - 3) % 24;
-        let warm_hh = (now_hour - 1) % 24;
-        let hot_hh = now_hour % 24;
+        // 冷文件(−3h,跨天归昨天)被压成 .log.xz,明文消失;温(−1h)/
+        // 当前(0h)保持明文。
         assert!(
-            day_dir.join(format!("gateway-{date}-{cold_hh:02}.log.xz")).is_file(),
+            cold_dir.join(format!("gateway-{}-{cold_hh:02}.log.xz", days_to_date(cold_day))).is_file(),
             "冷小时文件应被即时压缩"
         );
         assert!(
-            !day_dir.join(format!("gateway-{date}-{cold_hh:02}.log")).exists(),
+            !cold_dir.join(format!("gateway-{}-{cold_hh:02}.log", days_to_date(cold_day))).exists(),
             "冷小时明文应被删除"
         );
-        assert!(day_dir.join(format!("gateway-{date}-{warm_hh:02}.log")).is_file(), "上一小时保持明文");
-        assert!(day_dir.join(format!("gateway-{date}-{hot_hh:02}.log")).is_file(), "当前小时保持明文");
-        // 读路径照常:read_day_text 混合明文+压档,三类标记行都在。
-        let text = read_day_text(&dir, today);
-        assert!(text.contains("\"cold\":true"), "冷档内容应可读");
-        assert!(text.contains("\"warm\":true") && text.contains("\"hot\":true"));
+        assert!(warm_dir.join(format!("gateway-{}-{warm_hh:02}.log", days_to_date(warm_day))).is_file(), "上一小时保持明文");
+        assert!(hot_dir.join(format!("gateway-{}-{hot_hh:02}.log", days_to_date(hot_day))).is_file(), "当前小时保持明文");
+        // 读路径照常:read_day_text 混合明文+压档,三类标记行都在
+        // (冷行在冷文件所属的天目录——午夜前 3 小时跑时是昨天)。
+        let cold_text = read_day_text(&dir, cold_day);
+        assert!(cold_text.contains("\"cold\":true"), "冷档内容应可读");
+        // 温/热各自在所属天目录(午夜前 3 小时跑时温在昨天)。
+        let warm_text = read_day_text(&dir, warm_day);
+        assert!(warm_text.contains("\"warm\":true"), "温档(所在天)应可读");
+        let hot_text = read_day_text(&dir, hot_day);
+        assert!(hot_text.contains("\"hot\":true"), "热档(所在天)应可读");
         // 尾部流式读(tail_day_lines)也能读出压档里的行。
-        let (picked, _) = tail_day_lines(&dir, today, 100, |v| {
+        let (picked, _) = tail_day_lines(&dir, cold_day, 100, |v| {
             v.get("msg").and_then(|m| m.get("cold")).and_then(|c| c.as_bool()).unwrap_or(false)
         });
         assert_eq!(picked.len(), 10, "压档里的冷行应被尾部读命中");
@@ -1335,31 +1347,35 @@ mod tests {
 
     #[test]
     fn cold_compression_respects_existing_gz_and_empty_file() {
-        let (dir, now_hour, today) = cold_day_setup("reuse");
-        let date = days_to_date(today);
-        let day_dir = dir.join(&date);
-        let cold_hh = (now_hour - 3) % 24;
+        let (dir, now_hour, cold_abs, warm_abs) = cold_day_setup("reuse");
+        let _ = warm_abs;
+        let (cold_day, cold_hh) = split_hour(cold_abs);
+        let cold_date = days_to_date(cold_day);
+        let cold_dir = dir.join(&cold_date);
         // 冷文件位置预置一份旧格式 .gz(模拟升级前已压):明文残留应被跳过。
-        let cold_name = format!("gateway-{date}-{cold_hh:02}");
-        std::fs::remove_file(day_dir.join(format!("{cold_name}.log"))).unwrap();
-        std::fs::write(day_dir.join(format!("{cold_name}.log.gz")), b"stale-bytes").unwrap();
-        std::fs::write(day_dir.join(format!("{cold_name}.log")), "{\"residual\":1}\n").unwrap();
-        // 另一个冷小时:空明文文件应直接删而不留档。
-        let empty_hh = (now_hour - 5) % 24;
-        std::fs::write(day_dir.join(format!("gateway-{date}-{empty_hh:02}.log")), "").unwrap();
+        let cold_name = format!("gateway-{cold_date}-{cold_hh:02}");
+        std::fs::remove_file(cold_dir.join(format!("{cold_name}.log"))).unwrap();
+        std::fs::write(cold_dir.join(format!("{cold_name}.log.gz")), b"stale-bytes").unwrap();
+        std::fs::write(cold_dir.join(format!("{cold_name}.log")), "{\"residual\":1}\n").unwrap();
+        // 另一个冷小时:空明文文件应直接删而不留档(−5h,同为绝对回退)。
+        let (empty_day, empty_hh) = split_hour(now_hour - 5);
+        let empty_date = days_to_date(empty_day);
+        let empty_dir = dir.join(&empty_date);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join(format!("gateway-{empty_date}-{empty_hh:02}.log")), "").unwrap();
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
         // 预置 .gz 原样保留(没被重压覆盖);明文残留不动(内容可能在 .gz 里
         // 已有,重压会重复,留给过期清理)。
         assert_eq!(
-            std::fs::read(day_dir.join(format!("{cold_name}.log.gz"))).unwrap(),
+            std::fs::read(cold_dir.join(format!("{cold_name}.log.gz"))).unwrap(),
             b"stale-bytes",
             "已有 .gz 不应被重压覆盖"
         );
-        assert!(day_dir.join(format!("{cold_name}.log")).is_file(), "已有 .gz 时的明文残留不动");
+        assert!(cold_dir.join(format!("{cold_name}.log")).is_file(), "已有 .gz 时的明文残留不动");
         // 空文件:明文被删且不产生档。
-        assert!(!day_dir.join(format!("gateway-{date}-{empty_hh:02}.log")).exists());
-        assert!(!day_dir.join(format!("gateway-{date}-{empty_hh:02}.log.xz")).exists());
+        assert!(!empty_dir.join(format!("gateway-{empty_date}-{empty_hh:02}.log")).exists());
+        assert!(!empty_dir.join(format!("gateway-{empty_date}-{empty_hh:02}.log.xz")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1367,35 +1383,41 @@ mod tests {
     fn xz_cold_files_readable_after_maintenance() {
         // 冷小时文件被压成 .log.xz 后,读路径(全量读/尾部流式读)应原样
         // 读出行内容;天目录保留(隔天归档已取消)。
-        let (dir, now_hour, today) = cold_day_setup("xzread");
-        let date = days_to_date(today);
-        let day_dir = dir.join(&date);
+        let (dir, now_hour, cold_abs, warm_abs) = cold_day_setup("xzread");
+        let (cold_day, cold_hh) = split_hour(cold_abs);
+        let (warm_day, warm_hh) = split_hour(warm_abs);
+        let (hot_day, hot_hh) = split_hour(now_hour);
+        let cold_dir = dir.join(days_to_date(cold_day));
+        let warm_dir = dir.join(days_to_date(warm_day));
+        let hot_dir = dir.join(days_to_date(hot_day));
         let logger = Logger::new(dir.clone(), 2, false, true);
         logger.info(json!({"event": "test"}));
-        // 冷文件(−3h)被压成 .log.xz,明文消失;温(−1h)/当前(0h)保持明文。
-        let cold_hh = (now_hour - 3) % 24;
-        let warm_hh = (now_hour - 1) % 24;
-        let hot_hh = now_hour % 24;
+        // 冷文件(−3h,跨天归昨天)被压成 .log.xz,明文消失;温(−1h)/
+        // 当前(0h)保持明文。
         assert!(
-            day_dir.join(format!("gateway-{date}-{cold_hh:02}.log.xz")).is_file(),
+            cold_dir.join(format!("gateway-{}-{cold_hh:02}.log.xz", days_to_date(cold_day))).is_file(),
             "冷小时文件应被即时压缩成 xz"
         );
         assert!(
-            !day_dir.join(format!("gateway-{date}-{cold_hh:02}.log")).exists(),
+            !cold_dir.join(format!("gateway-{}-{cold_hh:02}.log", days_to_date(cold_day))).exists(),
             "冷小时明文应被删除"
         );
-        assert!(day_dir.join(format!("gateway-{date}-{warm_hh:02}.log")).is_file(), "上一小时保持明文");
-        assert!(day_dir.join(format!("gateway-{date}-{hot_hh:02}.log")).is_file(), "当前小时保持明文");
+        assert!(warm_dir.join(format!("gateway-{}-{warm_hh:02}.log", days_to_date(warm_day))).is_file(), "上一小时保持明文");
+        assert!(hot_dir.join(format!("gateway-{}-{hot_hh:02}.log", days_to_date(hot_day))).is_file(), "当前小时保持明文");
         // 天目录保留(隔天归档取消):模拟隔天再触发一轮维护,目录不动。
         let logger2 = Logger::new(dir.clone(), 2, false, true);
         logger2.info(json!({"event": "test2"}));
-        assert!(day_dir.is_dir(), "天目录不再被隔天归档删除");
-        // 读路径照常:read_day_text 混合明文+xz 档,三类标记行都在。
-        let text = read_day_text(&dir, today);
-        assert!(text.contains("\"cold\":true"), "xz 档内容应可读");
-        assert!(text.contains("\"warm\":true") && text.contains("\"hot\":true"));
+        assert!(cold_dir.is_dir(), "天目录不再被隔天归档删除");
+        // 读路径照常:read_day_text 混合明文+xz 档,各标记行在各自天目录
+        // (午夜前 3 小时跑时温在昨天、冷在昨天)。
+        let cold_text = read_day_text(&dir, cold_day);
+        assert!(cold_text.contains("\"cold\":true"), "xz 档内容应可读");
+        let warm_text = read_day_text(&dir, warm_day);
+        assert!(warm_text.contains("\"warm\":true"), "温档(所在天)应可读");
+        let hot_text = read_day_text(&dir, hot_day);
+        assert!(hot_text.contains("\"hot\":true"), "热档(所在天)应可读");
         // 尾部流式读(tail_day_lines)也能读出 xz 档里的行。
-        let (picked, _) = tail_day_lines(&dir, today, 100, |v| {
+        let (picked, _) = tail_day_lines(&dir, cold_day, 100, |v| {
             v.get("msg").and_then(|m| m.get("cold")).and_then(|c| c.as_bool()).unwrap_or(false)
         });
         assert_eq!(picked.len(), 10, "xz 档里的冷行应被尾部读命中");
@@ -1406,17 +1428,19 @@ mod tests {
     fn legacy_gz_hour_files_still_readable_alongside_xz() {
         // 历史兼容:同一目录里旧 gzip 小时档与新 xz 小时档混存,读路径都要
         // 认(gzip 读 gz,xz 读 xz,按扩展名分流)。
-        let (dir, now_hour, today) = cold_day_setup("mixera");
-        let date = days_to_date(today);
-        let day_dir = dir.join(&date);
+        let (dir, now_hour, cold_abs, warm_abs) = cold_day_setup("mixera");
         // 冷小时(−3h)压成旧格式 .log.gz(模拟升级前压缩的档):手工编一个
-        // 最小 gzip 成员(单行 JSON 的 gzip,flate2 编码)。
-        let cold_hh = (now_hour - 3) % 24;
-        let cold_name = format!("gateway-{date}-{cold_hh:02}");
+        // 最小 gzip 成员(单行 JSON 的 gzip,flate2 编码)。绝对回退,跨天
+        // 归属各自的天目录。
+        let (cold_day, cold_hh) = split_hour(cold_abs);
+        let (warm_day, warm_hh) = split_hour(warm_abs);
+        let cold_date = days_to_date(cold_day);
+        let cold_dir = dir.join(&cold_date);
+        let cold_name = format!("gateway-{cold_date}-{cold_hh:02}");
         {
             use flate2::write::GzEncoder;
             use flate2::Compression;
-            let f = File::create(day_dir.join(format!("{cold_name}.log.gz"))).unwrap();
+            let f = File::create(cold_dir.join(format!("{cold_name}.log.gz"))).unwrap();
             let mut enc = GzEncoder::new(f, Compression::fast());
             for i in 0..10u64 {
                 use std::io::Write as _;
@@ -1429,26 +1453,29 @@ mod tests {
             }
             enc.finish().unwrap();
         }
-        std::fs::remove_file(day_dir.join(format!("{cold_name}.log"))).unwrap();
+        std::fs::remove_file(cold_dir.join(format!("{cold_name}.log"))).unwrap();
         // 温小时(−1h)压成新格式 .log.xz。
-        let warm_hh = (now_hour - 1) % 24;
-        let warm_name = format!("gateway-{date}-{warm_hh:02}");
+        let warm_date = days_to_date(warm_day);
+        let warm_dir = dir.join(&warm_date);
+        let warm_name = format!("gateway-{warm_date}-{warm_hh:02}");
         assert!(compress_file_xz(
-            &day_dir.join(format!("{warm_name}.log")),
-            &day_dir.join(format!("{warm_name}.log.xz")),
+            &warm_dir.join(format!("{warm_name}.log")),
+            &warm_dir.join(format!("{warm_name}.log.xz")),
         ));
-        std::fs::remove_file(day_dir.join(format!("{warm_name}.log"))).unwrap();
-        // 全量读:gz 与 xz 的行都能读出。
-        let text = read_day_text(&dir, today);
-        assert!(text.contains("\"cold\":true"), "旧 gz 档应可读");
-        assert!(text.contains("\"warm\":true"), "新 xz 档应可读");
-        // 尾部读:两种档都能命中。
-        let (picked, _) = tail_day_lines(&dir, today, 100, |v| {
-            let m = v.get("msg");
-            m.and_then(|m| m.get("cold")).or_else(|| m.and_then(|m| m.get("warm")))
-                .and_then(|c| c.as_bool()).unwrap_or(false)
+        std::fs::remove_file(warm_dir.join(format!("{warm_name}.log"))).unwrap();
+        // 全量读:gz 与 xz 的行都能读出(各自的天目录)。
+        let cold_text = read_day_text(&dir, cold_day);
+        assert!(cold_text.contains("\"cold\":true"), "旧 gz 档应可读");
+        let warm_text = read_day_text(&dir, warm_day);
+        assert!(warm_text.contains("\"warm\":true"), "新 xz 档应可读");
+        // 尾部读:两种档都能命中(各自天目录分别读)。
+        let (picked_cold, _) = tail_day_lines(&dir, cold_day, 100, |v| {
+            v.get("msg").and_then(|m| m.get("cold")).and_then(|c| c.as_bool()).unwrap_or(false)
         });
-        assert_eq!(picked.len(), 20, "gz+xz 两档各 10 行都应命中");
+        let (picked_warm, _) = tail_day_lines(&dir, warm_day, 100, |v| {
+            v.get("msg").and_then(|m| m.get("warm")).and_then(|c| c.as_bool()).unwrap_or(false)
+        });
+        assert_eq!(picked_cold.len() + picked_warm.len(), 20, "gz+xz 两档各 10 行都应命中");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
