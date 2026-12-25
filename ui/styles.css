@@ -1697,6 +1697,12 @@ svg.flow-links {
   font-size: 12px;
   padding: 1px 10px;
 }
+/* 行内确认态:实底红,提醒第二击才真删。 */
+.proj-session-table .proj-sess-del.armed {
+  background: var(--err);
+  border-color: var(--err);
+  color: #fff;
+}
 
 .log-table td.status-2xx {
   color: var(--ok);

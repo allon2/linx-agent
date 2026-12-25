@@ -3285,13 +3285,29 @@ function buildSessionSubtable(rows, projectKey) {
     tr.append(el("td", null, fmtTokens((s.cache_read_tokens || 0) + (s.cache_write_tokens || 0))));
     tr.append(el("td", null, fmtTokens(s.thinking_tokens || 0)));
     tr.append(el("td", null, s.cost_usd != null ? "$" + s.cost_usd.toFixed(2) : "—"));
-    // 删除按钮(行尾):点击弹确认,确认后删转录文件 + 刷新整表。
+    // 删除按钮(行尾):两段式行内确认——点一次变「确认删除?」,
+    // 再点才删;点别处/取消恢复。不依赖 webview 原生 confirm
+    // (2026-12-25 真实环境点击无反应,弃用原生弹窗走行内确认)。
     const opTd = el("td");
     const delBtn = el("button", "btn small danger proj-sess-del", t("proj_s_delete"));
+    let armed = false;
+    let disarmTimer = null;
     delBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation(); // 不触发行点击(虽然子行无展开行为)
-      const label = s.title || s.session_id;
-      if (!confirm(t("proj_s_delete_confirm").replace("{title}", label))) return;
+      ev.stopPropagation();
+      if (!armed) {
+        // 第一击:进入确认态,3.5 秒内不确认自动复原。
+        armed = true;
+        delBtn.textContent = t("proj_s_confirm_del");
+        delBtn.classList.add("armed");
+        disarmTimer = setTimeout(() => {
+          armed = false;
+          delBtn.textContent = t("proj_s_delete");
+          delBtn.classList.remove("armed");
+        }, 3500);
+        return;
+      }
+      clearTimeout(disarmTimer);
+      armed = false;
       delBtn.disabled = true;
       invoke("delete_claude_session", {
         projectKey, sessionId: s.session_id,
@@ -3306,6 +3322,8 @@ function buildSessionSubtable(rows, projectKey) {
         renderProjectUsageRows(r2);
       }).catch((err) => {
         delBtn.disabled = false;
+        delBtn.textContent = t("proj_s_delete");
+        delBtn.classList.remove("armed");
         alert(t("proj_s_delete_failed") + String(err));
       });
     });
