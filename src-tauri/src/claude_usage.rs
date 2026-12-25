@@ -636,11 +636,14 @@ pub fn delete_session(project_key: &str, session_id: &str) -> Result<serde_json:
             let _ = std::fs::remove_dir_all(&sub);
         }
     }
-    if deleted.is_empty() {
-        return Err(format!("转录文件不存在(可能已删除): {jsonl_name}"));
-    }
-    // 清缓存:该项目的天桶 + 会话桶全清(转录已删,重扫出的天桶是唯一
-    // 真值;不清则"缓存独有天不缩水"语义会把删掉的会话数字留住)。
+    // **幂等**(2026-12-26):文件已不在 = 目标状态已达成(此前手动删过/
+    // 已删成功),**照常清缓存+重扫**并标记 already_gone,不报错——
+    // 否则缓存里的会话桶永远残留,列表还会显示已删会话。
+    let already_gone = deleted.is_empty();
+    // 清缓存:该会话从其所在项目的会话桶移除 + 该项目天桶全清
+    // (天桶是聚合,转录删后重扫出的天桶才是真值;不清则"缓存独有
+    // 天不缩水"语义会把删掉的会话数字留住)。already_gone 时也照清
+    // ——清的是缓存残留。
     if let Some(mut cache) = load_cache() {
         // project_key 命中缓存则直接用;否则按会话桶反查(文件被移动过)。
         let key_to_clear = if !project_key.is_empty() && cache.projects.contains_key(project_key) {
@@ -673,6 +676,7 @@ pub fn delete_session(project_key: &str, session_id: &str) -> Result<serde_json:
     let rows = cached_usage(None, None, 0);
     Ok(serde_json::json!({
         "deleted": deleted,
+        "already_gone": already_gone,
         "updated": cache.updated,
         "rows": rows.into_iter()
             .map(|p| serde_json::to_value(p).unwrap_or_default())
@@ -743,13 +747,16 @@ mod tests {
         assert!(delete_session("", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").is_err()); // 33 位
         assert!(delete_session("", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err()); // 非十六进制
         assert!(delete_session("", "").is_err());
-        // 合法格式但文件不存在 → Err(不 panic);顺带验证 UUID 带连字符
-        // 通过校验。CI 无 ~/.claude/projects(projects_root=None)→ 错误
-        // 是"找不到";本机有目录 → 错误是"不存在"。两种都算通过校验层。
+        // 合法格式但文件不存在 → **幂等成功**(清缓存+重扫,不报错;
+        // 2026-12-26 改:此前报"不存在"错,导致缓存残留无法清)。
+        // 本机有 ~/.claude/projects 才走这条;CI 无目录仍 Err("找不到")。
         let miss = delete_session("", "deadbeef-0000-0000-0000-000000000000");
-        assert!(miss.is_err());
-        let msg = miss.unwrap_err();
-        assert!(msg.contains("不存在") || msg.contains("找不到"), "意外错误: {msg}");
+        if projects_root().is_some() {
+            let v = miss.expect("幂等删除应成功");
+            assert_eq!(v["already_gone"], serde_json::json!(true));
+        } else {
+            assert!(miss.is_err());
+        }
     }
 
     #[test]
