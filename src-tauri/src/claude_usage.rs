@@ -761,3 +761,23 @@ fn scan_real_machine() {
     let total: u64 = all.values().map(|p| p.days.values().map(|d| d.input_tokens + d.output_tokens).sum::<u64>()).sum();
     assert!(total > 0, "真实转录总 token 为 0!");
 }
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    // 诊断(2026-12-25 用量页会话子表空):用**真实缓存文件**(数据目录
+    // 环境变量指向安装目录)直调查询,排除前端/IPC 因素。需
+    // LINX_AGENT_DATA_DIR=D:/programs/linx-agent/data 运行。
+    #[test]
+    fn probe_real_cache_sessions() {
+        if std::env::var("LINX_AGENT_DATA_DIR").is_err() {
+            return; // 常规测试无数据目录,跳过
+        }
+        let now = now_unix();
+        let since = Some(now - 7 * 86400);
+        let rows = cached_project_sessions("E:\\rust\\mybatis-helper", since, None, 28800);
+        println!("probe: 命中会话数 = {}", rows.len());
+        assert!(!rows.is_empty(), "真实缓存应命中近 7 天会话");
+    }
+}

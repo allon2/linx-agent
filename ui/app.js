@@ -3231,9 +3231,11 @@ async function ensureProjectSessions(cwd, since, until, tzOffset) {
     });
     projectSessionCache.set(key, rows || []);
     return rows || [];
-  } catch {
-    projectSessionCache.set(key, []);
-    return [];
+  } catch (err) {
+    // 诊断(2026-12-25 会话子表空):失败不再静默吞成空数组,把错误
+    // 显示在子表首行(项目行展开即可见),定位后恢复为空态。
+    projectSessionCache.set(key, [{ __error: String(err) }]);
+    return [{ __error: String(err) }];
   }
 }
 
@@ -3259,6 +3261,13 @@ function buildSessionSubtable(rows) {
   }
   for (const s of rows) {
     const tr = el("tr");
+    if (s.__error) {
+      // 诊断行:IPC 失败原因直接可见(定位后会恢复空态行为)。
+      tr.append(el("td", "hint", "诊断: " + s.__error));
+      for (let i = 0; i < 7; i++) tr.append(el("td"));
+      tbody.append(tr);
+      continue;
+    }
     const titleTd = el("td", null, s.title || "—");
     titleTd.title = (s.title ? s.title + "\n" : "") + "ID " + (s.session_id || "");
     tr.append(titleTd);
