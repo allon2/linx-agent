@@ -599,6 +599,86 @@ fn strip_meta_prefix(text: &str) -> Option<String> {
 /// 某项目的会话级行(用量页项目行展开时懒加载):按 [since, until] 过滤
 /// (会话锚 = first_day,与天级"会话数记第一天"同口径),最后活动时间倒序。
 /// `project_key` = 缓存的 cwd(前端从项目行带上,与项目键一致)。
+/// 删除一个会话(用量页会话子表的删除按钮,2026-12-25):
+/// 1. 校验 session_id(只允许 UUID 字符集,拒绝路径穿越);
+/// 2. 在 `~/.claude/projects` **全项目目录**里找 `<sessionId>.jsonl`
+///    (转录文件 = 会话本体)及其同名附属目录,删除;
+/// 3. 清缓存里该会话所属项目的天桶 + 会话桶(天桶是聚合,精确回退
+///    做不到;转录已删,重新全量扫描出的天桶是唯一真值);
+/// 4. 全量重扫落盘(秒级)并返回重扫后的缓存行。
+/// `project_key` 用于快速定位,但**不信任它做文件路径**(文件可能已被
+/// 移动);真正定位靠 session_id 文件名全盘查找。
+pub fn delete_session(project_key: &str, session_id: &str) -> Result<serde_json::Value, String> {
+    // UUID 格式白名单:去连字符后 32 位十六进制。防 session_id 带
+    // ../、绝对路径等穿越构造。
+    let compact = session_id.replace('-', "");
+    if compact.len() != 32 || !compact.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("非法 session_id: {session_id}"));
+    }
+    let root = projects_root().ok_or_else(|| "找不到 ~/.claude/projects".to_string())?;
+    let jsonl_name = format!("{session_id}.jsonl");
+    let mut deleted = Vec::new();
+    let Ok(dirs) = std::fs::read_dir(&root) else {
+        return Err("读转录目录失败".to_string());
+    };
+    for dir in dirs.flatten() {
+        let dir_path = dir.path();
+        if !dir_path.is_dir() {
+            continue;
+        }
+        let f = dir_path.join(&jsonl_name);
+        if f.is_file() && std::fs::remove_file(&f).is_ok() {
+            deleted.push(f.display().to_string());
+        }
+        // 会话附属子目录(<sessionId>/):一并删。
+        let sub = dir_path.join(session_id);
+        if sub.is_dir() {
+            let _ = std::fs::remove_dir_all(&sub);
+        }
+    }
+    if deleted.is_empty() {
+        return Err(format!("转录文件不存在(可能已删除): {jsonl_name}"));
+    }
+    // 清缓存:该项目的天桶 + 会话桶全清(转录已删,重扫出的天桶是唯一
+    // 真值;不清则"缓存独有天不缩水"语义会把删掉的会话数字留住)。
+    if let Some(mut cache) = load_cache() {
+        // project_key 命中缓存则直接用;否则按会话桶反查(文件被移动过)。
+        let key_to_clear = if !project_key.is_empty() && cache.projects.contains_key(project_key) {
+            Some(project_key.to_string())
+        } else {
+            cache
+                .projects
+                .iter()
+                .find(|(_, pd)| pd.sessions.contains_key(session_id))
+                .map(|(k, _)| k.clone())
+        };
+        if let Some(k) = key_to_clear {
+            if let Some(pd) = cache.projects.get_mut(&k) {
+                pd.days.clear();
+                pd.sessions.remove(session_id);
+            }
+        }
+        cache.updated = now_unix();
+        if let Ok(json) = serde_json::to_string_pretty(&cache) {
+            let p = cache_path();
+            let tmp = p.with_extension("json.tmp");
+            if std::fs::write(&tmp, &json).is_ok() {
+                let _ = std::fs::rename(&tmp, &p);
+            }
+        }
+    }
+    // 全量重扫(秒级):天桶以删后转录为准。
+    scan_and_save(0);
+    let cache = load_cache().unwrap_or_default();
+    let rows = cached_usage(None, None, 0);
+    Ok(serde_json::json!({
+        "deleted": deleted,
+        "updated": cache.updated,
+        "rows": rows.into_iter()
+            .map(|p| serde_json::to_value(p).unwrap_or_default())
+            .collect::<Vec<_>>(),
+    }))
+}
 pub fn cached_project_sessions(
     project_key: &str,
     since: Option<u64>,
@@ -654,6 +734,20 @@ pub fn cached_project_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_session_rejects_bad_session_ids() {
+        // 路径穿越/注入构造必须被拒(不触盘,非法格式在开头就报错)。
+        assert!(delete_session("", "../x/../../etc").is_err());
+        assert!(delete_session("", "abc").is_err());
+        assert!(delete_session("", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").is_err()); // 33 位
+        assert!(delete_session("", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err()); // 非十六进制
+        assert!(delete_session("", "").is_err());
+        // 合法格式但文件不存在 → Err(不 panic);顺带验证 UUID 带连字符通过校验。
+        let miss = delete_session("", "deadbeef-0000-0000-0000-000000000000");
+        assert!(miss.is_err());
+        assert!(miss.unwrap_err().contains("不存在"));
+    }
 
     #[test]
     fn strip_meta_prefix_real_samples() {

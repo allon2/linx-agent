@@ -3242,16 +3242,17 @@ async function ensureProjectSessions(cwd, since, until, tzOffset) {
   }
 }
 
-function buildSessionSubtable(rows) {
+function buildSessionSubtable(rows, projectKey) {
   // 会话子表:复用 log-table 样式 + 次级缩进类。列:标题(含 ID)/最后活动/
-  // 轮数/输入/输出/缓存/推理/费用——与项目行对齐(项目列换成标题)。
+  // 轮数/输入/输出/缓存/推理/费用/操作——与项目行对齐(项目列换成标题,
+  // 尾列 = 删除按钮)。
   const wrap = el("tr", "proj-sessions-row");
   const td = el("td", null);
-  td.colSpan = 8;
+  td.colSpan = 9;
   const table = el("table", "log-table proj-session-table");
   const thead = el("thead");
   const htr = el("tr");
-  ["proj_s_title", "proj_s_last", "proj_s_turns", "proj_col_input", "proj_col_output", "proj_col_cache", "proj_col_thinking", "proj_col_cost"].forEach((k) =>
+  ["proj_s_title", "proj_s_last", "proj_s_turns", "proj_col_input", "proj_col_output", "proj_col_cache", "proj_col_thinking", "proj_col_cost", "proj_s_ops"].forEach((k) =>
     htr.append(el("th", null, t(k)))
   );
   thead.append(htr);
@@ -3267,26 +3268,62 @@ function buildSessionSubtable(rows) {
     if (s.__error) {
       // 诊断行:IPC 失败原因直接可见(定位后会恢复空态行为)。
       tr.append(el("td", "hint", "诊断: " + s.__error));
-      for (let i = 0; i < 7; i++) tr.append(el("td"));
+      for (let i = 0; i < 8; i++) tr.append(el("td"));
       tbody.append(tr);
       continue;
     }
     const titleTd = el("td", null, s.title || "—");
     titleTd.title = (s.title ? s.title + "\n" : "") + "ID " + (s.session_id || "");
     tr.append(titleTd);
-    tr.append(el("td", null, s.last_ts ? formatTime(s.last_ts) : "—"));
+    // 最后活动:last_ts 是裸 unix 秒(格式化到分钟,悬停看完整)。
+    const lastTd = el("td", null, s.last_ts ? fmtDateTime(s.last_ts) : "—");
+    if (s.last_ts) lastTd.title = new Date(s.last_ts * 1000).toLocaleString();
+    tr.append(lastTd);
     tr.append(el("td", null, String(s.user_turns || 0)));
     tr.append(el("td", null, fmtTokens(s.input_tokens || 0)));
     tr.append(el("td", null, fmtTokens(s.output_tokens || 0)));
     tr.append(el("td", null, fmtTokens((s.cache_read_tokens || 0) + (s.cache_write_tokens || 0))));
     tr.append(el("td", null, fmtTokens(s.thinking_tokens || 0)));
     tr.append(el("td", null, s.cost_usd != null ? "$" + s.cost_usd.toFixed(2) : "—"));
+    // 删除按钮(行尾):点击弹确认,确认后删转录文件 + 刷新整表。
+    const opTd = el("td");
+    const delBtn = el("button", "btn small danger proj-sess-del", t("proj_s_delete"));
+    delBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation(); // 不触发行点击(虽然子行无展开行为)
+      const label = s.title || s.session_id;
+      if (!confirm(t("proj_s_delete_confirm").replace("{title}", label))) return;
+      delBtn.disabled = true;
+      invoke("delete_claude_session", {
+        projectKey, sessionId: s.session_id,
+      }).then(async (res) => {
+        // 删除已重扫落盘:清会话缓存,重查展开中项目(与重扫同语义),
+        // 用返回的行重渲整表(展开态保留)。
+        clearProjectSessionCache();
+        const { since, until, tzOffset } = projectUsageParams();
+        await Promise.all([...projectExpanded].map((k) => ensureProjectSessions(k, since, until, tzOffset)));
+        const r2 = Array.isArray(res) ? res : res && res.rows;
+        lastProjectUsageRows = r2;
+        renderProjectUsageRows(r2);
+      }).catch((err) => {
+        delBtn.disabled = false;
+        alert(t("proj_s_delete_failed") + String(err));
+      });
+    });
+    opTd.append(delBtn);
+    tr.append(opTd);
     tbody.append(tr);
   }
   table.append(tbody);
   td.append(table);
   wrap.append(td);
   return wrap;
+}
+
+// unix 秒 → "MM-dd HH:mm"(会话子表「最后活动」列;悬停看完整日期)。
+function fmtDateTime(secs) {
+  const d = new Date(secs * 1000);
+  const p = (n) => String(n).padStart(2, "0");
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
 function renderProjectUsageRows(rows) {
@@ -3361,7 +3398,7 @@ function renderProjectUsageRows(rows) {
     tbody.append(tr);
     // 展开态:插会话子表(有缓存立即;无缓存先渲染占位,数据到后重渲)。
     if (expanded) {
-      tbody.append(buildSessionSubtable(projectSessionCache.get(key) || []));
+      tbody.append(buildSessionSubtable(projectSessionCache.get(key) || [], key));
     }
   }
   table.append(tbody);

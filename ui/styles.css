@@ -1692,6 +1692,11 @@ svg.flow-links {
 .proj-sessions-row > td {
   padding: 0 8px;
 }
+/* 会话子表操作列:删除按钮(复用 btn small danger,补最小覆盖)。 */
+.proj-session-table .proj-sess-del {
+  font-size: 12px;
+  padding: 1px 10px;
+}
 
 .log-table td.status-2xx {
   color: var(--ok);

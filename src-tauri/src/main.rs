@@ -563,7 +563,7 @@ fn run_gui(cfg: config::Config, config_path: PathBuf, host: String, port: u16) {
             start_update_download, update_download_status,
             test_models, test_models_image,
             get_sensitive_logs, delete_sensitive_log, clear_sensitive_logs, search_logs,
-            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage, rescan_claude_project_usage, get_claude_project_sessions
+            get_usage_stats, get_tray_usage, tray_usage_ready, get_hourly_requests, get_file_logs_before, set_data_dir, get_claude_project_usage, rescan_claude_project_usage, get_claude_project_sessions, delete_claude_session
         ])
         .build(tauri::generate_context!())
         .expect("启动 Tauri 应用失败")
@@ -1214,6 +1214,22 @@ fn get_claude_project_sessions(
         until,
         tz_offset.unwrap_or(0),
     ))
+}
+
+/// 删除一个会话(会话子表行尾删除按钮):删 ~/.claude/projects 下的转录
+/// .jsonl(及附属目录)+ 清缓存该项目桶 + 全量重扫,返回重扫后的
+/// 项目行(前端直接重渲整表)。同步命令:删除本身快,重扫秒级、
+/// 且发生频率极低(单会话删除),不值得 async 化的复杂度。
+#[tauri::command]
+async fn delete_claude_session(
+    project_key: String,
+    session_id: String,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        claude_usage::delete_session(&project_key, &session_id)
+    })
+    .await
+    .map_err(|e| format!("删除任务失败: {e}"))?
 }
 
 /// 「用量」页「重新加载」:重扫转录 + 落盘,返回合并后的按范围求和行。

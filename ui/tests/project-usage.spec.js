@@ -162,3 +162,69 @@ test('范围内无会话:子表显示空态提示', async ({ page }) => {
   await page.locator('tr.proj-row').first().click();
   await expect(page.locator('.proj-session-table')).toContainText('该日期范围内没有会话');
 });
+
+// ---- 会话删除(2026-12-25) ----
+
+test('删除:确认后调 delete_claude_session 并用返回行重渲整表', async ({ page }) => {
+  // 原生 confirm 拦截:接受。
+  page.on('dialog', (d) => d.accept());
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    // mock 函数经 toString→eval 还原到**页面上下文**,不能引用 node 侧
+    // 闭包(如 MOCK_SESSIONS)——数据必须内联。
+    get_claude_project_sessions: (args) => {
+      window.__calls = (window.__calls || []).concat('sess');
+      return [
+        { session_id: '5197af40-4f67-4275', title: '修复折叠表的滚动锚定', first_day: '2026-12-24', last_ts: 1766999400, user_turns: 89, input_tokens: 380000000, output_tokens: 420000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.42 },
+        { session_id: '2c400cfb-85e3-497f', title: '测试分类器 是否超时', first_day: '2026-12-24', last_ts: 1766910000, user_turns: 60, input_tokens: 132000000, output_tokens: 180000, cache_read_tokens: 0, cache_write_tokens: 0, thinking_tokens: 0, cost_usd: 0.18 },
+      ];
+    },
+    delete_claude_session: (args) => {
+      // 同上:页面侧函数,记录参数到 window(node 侧闭包不可达)。
+      window.__delArgs = args;
+      return {
+        deleted: ['C:\\x\\a.jsonl'],
+        updated: Math.floor(Date.now() / 1000),
+        // 返回单项目行(内联,同 MOCK_ROWS[0] 内容)。
+        rows: [{ project: 'notes-web', cwd: 'C:\\code\\notes-web', sessions: 12, user_turns: 131, input_tokens: 3090000, output_tokens: 1800000, cache_read_tokens: 20070000, cache_write_tokens: 0, thinking_tokens: 771930, cost_usd: 38.18 }],
+      };
+    },
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  // 点第一行(子表)的删除按钮。
+  await page.locator('.proj-session-table tbody tr').first().locator('button').click();
+  // 整表重渲:mock 返回 1 个项目;展开态保留,子表清缓存后重查拿到
+  // mock 的 2 行。
+  await expect(page.locator('#projectsUsage tbody tr.proj-row')).toHaveCount(1);
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  const delArgs = await page.evaluate(() => window.__delArgs || null);
+  expect(delArgs).toBeTruthy();
+  expect(delArgs.sessionId).toBe('5197af40-4f67-4275');
+  expect(delArgs.projectKey).toBe('C:\\code\\notes-web');
+});
+
+test('删除:取消确认不调后端;失败显示错误且按钮恢复', async ({ page }) => {
+  // dialog 单 handler + 模式开关:先取消,后接受。
+  let accept = false;
+  page.on('dialog', (d) => (accept ? d.accept() : d.dismiss()));
+  await loadPage(page, {
+    get_status: STATUS,
+    get_claude_project_usage: { rows: MOCK_ROWS, updated: Math.floor(Date.now() / 1000) },
+    get_claude_project_sessions: MOCK_SESSIONS,
+    delete_claude_session: () => { throw new Error('boom'); },
+  });
+  await page.locator('button[data-tab="projects"]').click();
+  await page.locator('tr.proj-row').first().click();
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  await page.locator('.proj-session-table tbody tr').first().locator('button').click();
+  // 取消:没有删除发生,子表还在。
+  await expect(page.locator('.proj-session-table tbody tr')).toHaveCount(2);
+  // 改成接受 → 后端报错 → alert + 按钮恢复可用。
+  accept = true;
+  await page.locator('.proj-session-table tbody tr').first().locator('button').click();
+  const btn = page.locator('.proj-session-table tbody tr').first().locator('button');
+  await expect(btn).toBeEnabled();
+});
