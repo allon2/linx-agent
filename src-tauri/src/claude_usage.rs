@@ -743,10 +743,13 @@ mod tests {
         assert!(delete_session("", "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx").is_err()); // 33 位
         assert!(delete_session("", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err()); // 非十六进制
         assert!(delete_session("", "").is_err());
-        // 合法格式但文件不存在 → Err(不 panic);顺带验证 UUID 带连字符通过校验。
+        // 合法格式但文件不存在 → Err(不 panic);顺带验证 UUID 带连字符
+        // 通过校验。CI 无 ~/.claude/projects(projects_root=None)→ 错误
+        // 是"找不到";本机有目录 → 错误是"不存在"。两种都算通过校验层。
         let miss = delete_session("", "deadbeef-0000-0000-0000-000000000000");
         assert!(miss.is_err());
-        assert!(miss.unwrap_err().contains("不存在"));
+        let msg = miss.unwrap_err();
+        assert!(msg.contains("不存在") || msg.contains("找不到"), "意外错误: {msg}");
     }
 
     #[test]
