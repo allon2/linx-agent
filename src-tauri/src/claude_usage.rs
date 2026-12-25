@@ -596,13 +596,6 @@ fn strip_meta_prefix(text: &str) -> Option<String> {
     }
 }
 
-/// 缓存里的项目键抽样(诊断用):返回全部键,调用方自行截断。
-pub fn cache_project_keys() -> Vec<String> {
-    load_cache()
-        .map(|c| c.projects.keys().cloned().collect())
-        .unwrap_or_default()
-}
-
 /// 某项目的会话级行(用量页项目行展开时懒加载):按 [since, until] 过滤
 /// (会话锚 = first_day,与天级"会话数记第一天"同口径),最后活动时间倒序。
 /// `project_key` = 缓存的 cwd(前端从项目行带上,与项目键一致)。
@@ -769,22 +762,3 @@ fn scan_real_machine() {
     assert!(total > 0, "真实转录总 token 为 0!");
 }
 
-#[cfg(test)]
-mod probe_tests {
-    use super::*;
-
-    // 诊断(2026-12-25 用量页会话子表空):用**真实缓存文件**(数据目录
-    // 环境变量指向安装目录)直调查询,排除前端/IPC 因素。需
-    // LINX_AGENT_DATA_DIR=D:/programs/linx-agent/data 运行。
-    #[test]
-    fn probe_real_cache_sessions() {
-        if std::env::var("LINX_AGENT_DATA_DIR").is_err() {
-            return; // 常规测试无数据目录,跳过
-        }
-        let now = now_unix();
-        let since = Some(now - 7 * 86400);
-        let rows = cached_project_sessions("E:\\rust\\mybatis-helper", since, None, 28800);
-        println!("probe: 命中会话数 = {}", rows.len());
-        assert!(!rows.is_empty(), "真实缓存应命中近 7 天会话");
-    }
-}

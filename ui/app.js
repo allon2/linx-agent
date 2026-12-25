@@ -3221,30 +3221,24 @@ function clearProjectSessionCache() {
 }
 
 // 单个项目的会话子表:有缓存用缓存;没有就 invoke(异步,返回后若该项目
-// 仍展开则重渲)。
+// 仍展开则重渲)。**缓存键 = cwd(不含 since/until 秒值)**——此前键里
+// 拼 `Date.now()/1000` 算的 since,每次 projectUsageParams() 调用都在
+// 变(秒级),ensure 存键与渲染取键相差几秒必 miss → 子表永远空态
+// (2026-12-25 根因)。范围切换/重扫已通过 clearProjectSessionCache()
+// 主动作废,键无需带范围。
 async function ensureProjectSessions(cwd, since, until, tzOffset) {
-  const key = `${cwd}\u0000${since}\u0000${until}`;
+  const key = cwd;
   if (projectSessionCache.has(key)) return projectSessionCache.get(key);
   try {
     const res = await invoke("get_claude_project_sessions", {
       projectKey: cwd, since, until, tzOffset,
     });
-    // 诊断版(2026-12-25):后端回显参数与键样本;诊断包直接显示在
-    // 子表首行。定位后恢复纯数组。
-    if (res && res.__diag) {
-      const d = res.__diag;
-      const msg = `key=${JSON.stringify(d.received_project_key)} since=${d.since} tz=${d.tz_offset} 命中=${d.row_count} 缓存键样本=${JSON.stringify(d.sample_cache_keys)}`;
-      projectSessionCache.set(key, [{ __error: msg }]);
-      return [{ __error: msg }];
-    }
     const rows = Array.isArray(res) ? res : res && res.rows;
     projectSessionCache.set(key, rows || []);
     return rows || [];
-  } catch (err) {
-    // 诊断(2026-12-25 会话子表空):失败不再静默吞成空数组,把错误
-    // 显示在子表首行(项目行展开即可见),定位后恢复为空态。
-    projectSessionCache.set(key, [{ __error: String(err) }]);
-    return [{ __error: String(err) }];
+  } catch {
+    projectSessionCache.set(key, []);
+    return [];
   }
 }
 
@@ -3346,9 +3340,8 @@ function renderProjectUsageRows(rows) {
         projectExpanded.delete(key);
       } else {
         projectExpanded.add(key);
-        // 首次展开:懒加载会话(异步返回后重渲填充)。
-        const cacheKey = `${key}\u0000${since}\u0000${until}`;
-        if (!projectSessionCache.has(cacheKey)) {
+        // 首次展开:懒加载会话(异步返回后重渲填充)。缓存键 = cwd。
+        if (!projectSessionCache.has(key)) {
           ensureProjectSessions(key, since, until, tzOffset).then(() => {
             if (projectExpanded.has(key)) {
               if (document.querySelector(".side-item.active")?.dataset.tab === "projects") {
@@ -3368,8 +3361,7 @@ function renderProjectUsageRows(rows) {
     tbody.append(tr);
     // 展开态:插会话子表(有缓存立即;无缓存先渲染占位,数据到后重渲)。
     if (expanded) {
-      const cacheKey = `${key}\u0000${since}\u0000${until}`;
-      tbody.append(buildSessionSubtable(projectSessionCache.get(cacheKey) || []));
+      tbody.append(buildSessionSubtable(projectSessionCache.get(key) || []));
     }
   }
   table.append(tbody);
