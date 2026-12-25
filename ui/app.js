@@ -3226,9 +3226,18 @@ async function ensureProjectSessions(cwd, since, until, tzOffset) {
   const key = `${cwd}\u0000${since}\u0000${until}`;
   if (projectSessionCache.has(key)) return projectSessionCache.get(key);
   try {
-    const rows = await invoke("get_claude_project_sessions", {
+    const res = await invoke("get_claude_project_sessions", {
       projectKey: cwd, since, until, tzOffset,
     });
+    // 诊断版(2026-12-25):后端回显参数与键样本;诊断包直接显示在
+    // 子表首行。定位后恢复纯数组。
+    if (res && res.__diag) {
+      const d = res.__diag;
+      const msg = `key=${JSON.stringify(d.received_project_key)} since=${d.since} tz=${d.tz_offset} 命中=${d.row_count} 缓存键样本=${JSON.stringify(d.sample_cache_keys)}`;
+      projectSessionCache.set(key, [{ __error: msg }]);
+      return [{ __error: msg }];
+    }
+    const rows = Array.isArray(res) ? res : res && res.rows;
     projectSessionCache.set(key, rows || []);
     return rows || [];
   } catch (err) {

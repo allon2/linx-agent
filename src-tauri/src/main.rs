@@ -1207,13 +1207,30 @@ fn get_claude_project_sessions(
     since: Option<u64>,
     until: Option<u64>,
     tz_offset: Option<i64>,
-) -> Result<Vec<serde_json::Value>, String> {
-    Ok(claude_usage::cached_project_sessions(
+) -> Result<serde_json::Value, String> {
+    // 诊断版(2026-12-25):回显收到的参数 + 缓存键抽样,前端原样显示,
+    // 一眼看出参数是否正确到达、键是否匹配。定位后恢复纯数组返回。
+    let rows = claude_usage::cached_project_sessions(
         &project_key,
         since,
         until,
         tz_offset.unwrap_or(0),
-    ))
+    );
+    let sample_keys: Vec<String> = claude_usage::cache_project_keys()
+        .into_iter()
+        .take(4)
+        .collect();
+    Ok(serde_json::json!({
+        "__diag": {
+            "received_project_key": project_key,
+            "since": since,
+            "until": until,
+            "tz_offset": tz_offset,
+            "row_count": rows.len(),
+            "sample_cache_keys": sample_keys,
+        },
+        "rows": rows,
+    }))
 }
 
 /// 「用量」页「重新加载」:重扫转录 + 落盘,返回合并后的按范围求和行。

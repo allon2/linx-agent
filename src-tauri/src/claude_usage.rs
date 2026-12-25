@@ -596,6 +596,13 @@ fn strip_meta_prefix(text: &str) -> Option<String> {
     }
 }
 
+/// 缓存里的项目键抽样(诊断用):返回全部键,调用方自行截断。
+pub fn cache_project_keys() -> Vec<String> {
+    load_cache()
+        .map(|c| c.projects.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
 /// 某项目的会话级行(用量页项目行展开时懒加载):按 [since, until] 过滤
 /// (会话锚 = first_day,与天级"会话数记第一天"同口径),最后活动时间倒序。
 /// `project_key` = 缓存的 cwd(前端从项目行带上,与项目键一致)。
