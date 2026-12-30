@@ -83,27 +83,29 @@ test('加载更多:默认只显内存日志,点击从文件读10条放最下面'
   expect(models[9]).toBe('gpt-mem-9');
   expect(models[10]).toBe('gpt-file-0');
   expect(models[19]).toBe('gpt-file-9');
-  // 后端调用参数:before = 当前显示最旧一条(mem-9)的时间,count = 10。
+  // 后端调用参数:before = 当前显示最旧一条(mem-9)的时间,count = 50
+  // (2026-12-24 起一批从 10 条提到 50 条)。
   const calls = await page.evaluate(() => window.__CALLS__);
   expect(calls.length).toBe(1);
   const B = Math.floor(Date.now() / 1000);
   expect(calls[0].before).toBeGreaterThan(B - 30); // mem-9 ≈ 现在-9 秒
   expect(calls[0].before).toBeLessThan(B);
-  expect(calls[0].count).toBe(10);
+  expect(calls[0].count).toBe(50);
 });
 
-test('加载更多:第二次点击拼第二批,返回不足10条按钮收起', async ({ page }) => {
+test('加载更多:第二次点击拼第二批,返回不足50条按钮收起', async ({ page }) => {
   await loadPage(page, { get_logs: memLogs(10) });
   await setMock(page, {
     get_logs: memLogs(10),
     get_file_logs_before: async () => {
-      // 函数体自包含;第 1 次返回 10 条(file-0..9),第 2 次返回 3 条
-      // (file-20..22,更旧,读尽)。都按后端语义新→旧返回。
+      // 函数体自包含;第 1 次返回 50 条(file-0..49),第 2 次返回 3 条
+      // (file-60..62,更旧,读尽)。都按后端语义新→旧返回。
+      // 2026-12-24 起一批 50 条,不足 50 = 文件读尽、按钮收起。
       window.__CALL2__ = (window.__CALL2__ || 0) + 1;
       const B = Math.floor(Date.now() / 1000);
       const first = window.__CALL2__ === 1;
-      const n = first ? 10 : 3;
-      const off = first ? 0 : 20;
+      const n = first ? 50 : 3;
+      const off = first ? 0 : 60;
       const arr = [];
       for (let i = 0; i < n; i++) {
         arr.push({
@@ -121,16 +123,16 @@ test('加载更多:第二次点击拼第二批,返回不足10条按钮收起', a
   await openLogs(page);
   const btn = page.locator('.logs-load-more button');
   await btn.click();
-  await expect(page.locator('#logsList tbody tr')).toHaveCount(20);
-  // 第二批:3 条(不足 10)→ 拼到最下面 + 按钮收起。
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(60);
+  // 第二批:3 条(不足 50)→ 拼到最下面 + 按钮收起。
   await btn.click();
-  await expect(page.locator('#logsList tbody tr')).toHaveCount(23);
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(63);
   await expect(page.locator('.logs-load-more')).toHaveCount(0);
   const models = await page.locator('#logsList tbody tr td:nth-child(3)').allTextContents();
-  // 时间倒序:mem-0 最新在表头;第二批(最旧)在表尾,file-22 最旧在最后一行。
+  // 时间倒序:mem-0 最新在表头;第二批(最旧)在表尾,file-62 最旧在最后一行。
   expect(models[0]).toBe('gpt-mem-0');
-  expect(models[20]).toBe('gpt-file-20');
-  expect(models[22]).toBe('gpt-file-22');
+  expect(models[60]).toBe('gpt-file-60');
+  expect(models[62]).toBe('gpt-file-62');
 });
 
 test('清空日志:重置分页状态,重新点加载还能读文件', async ({ page }) => {
@@ -154,10 +156,10 @@ test('清空日志:重置分页状态,重新点加载还能读文件', async ({ 
       return arr;
     },
     get_file_logs_before: async () => {
-      // 函数体自包含:每次都返回 10 条(不读尽),新→旧。
+      // 函数体自包含:每次都返回 50 条(满批,不读尽),新→旧。
       const B = Math.floor(Date.now() / 1000);
       const arr = [];
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 50; i++) {
         arr.push({
           time: 't' + (B - 100 - i),
           client: 'claude-code',
@@ -177,7 +179,7 @@ test('清空日志:重置分页状态,重新点加载还能读文件', async ({ 
   await openLogs(page);
   const btn = page.locator('.logs-load-more button');
   await btn.click();
-  await expect(page.locator('#logsList tbody tr')).toHaveCount(20);
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(60);
   // 清空:内存 + 已加载的文件条目都清掉。
   await page.locator('#clearLogsBtn').click();
   await expect(page.locator('#logsList')).toContainText('暂无请求');
@@ -205,7 +207,7 @@ test('读尽:返回 0 条时按钮消失并提示"没有更早的记录"', async
   await expect(page.locator('#statusText')).toContainText('没有更早的记录');
 });
 
-test('读尽:返回不足 10 条时加载进列表并提示"已加载到最早"', async ({ page }) => {
+test('读尽:返回不足 50 条时加载进列表并提示"已加载到最早"', async ({ page }) => {
   await loadPage(page, { get_logs: memLogs(10) });
   await setMock(page, {
     get_logs: memLogs(10),
@@ -240,11 +242,11 @@ test('点击加载:按钮先变加载中并禁用,完成后恢复', async ({ pag
   await setMock(page, {
     get_logs: memLogs(10),
     get_file_logs_before: async () => {
-      // 模拟慢后端:600ms 后才返回(新→旧 10 条)。
+      // 模拟慢后端:600ms 后才返回(新→旧 50 条,2026-12-24 起一批 50)。
       await new Promise((r) => setTimeout(r, 600));
       const B = Math.floor(Date.now() / 1000);
       const arr = [];
-      for (let i = 0; i < 10; i++) {
+      for (let i = 0; i < 50; i++) {
         arr.push({
           time: 't' + (B - 100 - i),
           client: 'claude-code',
@@ -264,7 +266,7 @@ test('点击加载:按钮先变加载中并禁用,完成后恢复', async ({ pag
   await expect(btn).toHaveText('加载中…');
   await expect(btn).toBeDisabled();
   // 完成后:恢复文案与可用,数据进列表。
-  await expect(page.locator('#logsList tbody tr')).toHaveCount(20, { timeout: 5000 });
+  await expect(page.locator('#logsList tbody tr')).toHaveCount(60, { timeout: 5000 });
   await expect(btn).toHaveText('加载更多');
   await expect(btn).toBeEnabled();
 });
