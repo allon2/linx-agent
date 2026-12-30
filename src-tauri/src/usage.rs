@@ -241,7 +241,16 @@ impl UsageStore {
                 total.add(r);
             }
         }
-        total.to_json(json!("since"))
+        let mut out = total.to_json(json!("since"));
+        // 失败明细(status 0 = 连接失败;按条数降序,最多 4 组防长尾)。
+        let mut detail: Vec<(&String, &u64)> = total.error_detail.iter().collect();
+        detail.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        out["error_detail"] = json!(detail
+            .into_iter()
+            .take(4)
+            .map(|(k, n)| json!({"key": k, "count": n}))
+            .collect::<Vec<_>>());
+        out
     }
 
     /// 逐小时 token 聚合(「每小时用量」图表的 token 统计)。
@@ -321,6 +330,10 @@ struct Agg {
     duration_ms: u64,
     cost: f64,
     priced: u64,
+    /// 失败明细(仅 stats_since 聚合):`"<status> <upstream>"` → 条数,
+    /// 供托盘卡片「N 失败」悬停展示。口径与 errors 一致(只算 status >= 400;
+    /// status 0 = 连接失败,历史口径不计失败,这里也不计)。
+    error_detail: std::collections::BTreeMap<String, u64>,
 }
 
 impl Agg {
@@ -328,6 +341,10 @@ impl Agg {
         self.requests += 1;
         if r.status >= 400 {
             self.errors += 1;
+            *self
+                .error_detail
+                .entry(format!("{} {}", r.status, r.upstream))
+                .or_insert(0) += 1;
         }
         self.input += r.input_tokens as u64;
         self.output += r.output_tokens as u64;
@@ -634,6 +651,41 @@ mod tests {
         assert_eq!(s["output_tokens"], 2_000);
         // since=0 = 全量。
         assert_eq!(store.stats_since(0)["requests"], 2);
+    }
+
+    #[test]
+    fn stats_since_error_detail_groups_by_status_and_upstream() {
+        // 失败明细:同 status+upstream 合并计数,成功不计,status 0(连接
+        // 失败,历史口径)不计,最多返回 4 组。
+        let store = UsageStore::new(None, 10);
+        let mut e1 = rec("m", 500, 0, 0);
+        e1.upstream = "csii".into();
+        let mut e2 = rec("m", 500, 0, 0);
+        e2.upstream = "csii".into();
+        let mut e3 = rec("m", 429, 0, 0);
+        e3.upstream = "nvidia".into();
+        let mut e0 = rec("m", 0, 0, 0);
+        e0.upstream = "dead-up".into();
+        let ok = rec("m", 200, 10, 10);
+        for r in [e1, e2, e3, e0, ok] {
+            store.record(r);
+        }
+        let s = store.stats_since(0);
+        assert_eq!(s["errors"], 3); // 500×2 + 429×1;status 0 不算失败
+        let detail = s["error_detail"].as_array().unwrap();
+        let keys: Vec<(&str, u64)> = detail
+            .iter()
+            .map(|d| (d["key"].as_str().unwrap(), d["count"].as_u64().unwrap()))
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains(&("500 csii", 2)), "got {keys:?}");
+        assert!(keys.contains(&("429 nvidia", 1)), "got {keys:?}");
+        // 全成功:errors=0,明细为空数组。
+        let store2 = UsageStore::new(None, 10);
+        store2.record(rec("m", 200, 10, 10));
+        let s2 = store2.stats_since(0);
+        assert_eq!(s2["errors"], 0);
+        assert!(s2["error_detail"].as_array().unwrap().is_empty());
     }
 
     #[test]

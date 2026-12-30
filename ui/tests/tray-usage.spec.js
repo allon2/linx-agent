@@ -85,6 +85,42 @@ test('有失败请求:费用行带暗红「N 失败」后缀', async ({ page }) 
   await expect(costLine.locator('.err')).toHaveText(' · 2 失败');
 });
 
+test('失败明细悬停:title 按「上游 状态码 ×条数」分组,连接失败单独标注', async ({ page }) => {
+  await loadTrayPage(page, {
+    get_tray_usage: {
+      name: 'since', requests: 10, errors: 3,
+      input_tokens: 15_000, output_tokens: 500,
+      cache_read_tokens: 0, cache_write_tokens: 0,
+      body_bytes: 0, duration_ms: 0, cost_usd: 0.5, priced: 10,
+      error_detail: [
+        { key: '500 csii', count: 2 },
+        { key: '429 nvidia', count: 1 },
+        { key: '0 dead-up', count: 1 },
+      ],
+    },
+  });
+  const err = page.locator('#costLine .err');
+  await expect(err).toHaveText(' · 3 失败');
+  const title = await err.getAttribute('title');
+  expect(title).toContain('csii 500 ×2');
+  expect(title).toContain('nvidia 429 ×1');
+  expect(title).toContain('dead-up 连接失败 ×1');
+});
+
+test('旧后端无 error_detail:失败后缀不带 title(不报错)', async ({ page }) => {
+  await loadTrayPage(page, {
+    get_tray_usage: {
+      name: 'since', requests: 10, errors: 1,
+      input_tokens: 15_000, output_tokens: 500,
+      cache_read_tokens: 0, cache_write_tokens: 0,
+      body_bytes: 0, duration_ms: 0, cost_usd: 0.5, priced: 10,
+    },
+  });
+  const err = page.locator('#costLine .err');
+  await expect(err).toHaveText(' · 1 失败');
+  expect(await err.getAttribute('title')).toBeNull();
+});
+
 test('token 缩写:小数原样、万级 k、百万级 M', async ({ page }) => {
   await loadTrayPage(page, {
     get_tray_usage: {

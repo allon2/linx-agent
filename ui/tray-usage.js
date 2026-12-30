@@ -70,6 +70,22 @@
       const err = document.createElement("span");
       err.className = "err";
       err.textContent = " · " + errors + " " + t("tray_errors");
+      // 悬停明细:按「状态码 上游名 ×条数」分组(后端已聚好,最多 4 组),
+      // 如 "500 csii ×2, 429 nvidia ×1"。无明细(旧后端)不加 title。
+      const detail = Array.isArray(stats.error_detail) ? stats.error_detail : [];
+      if (detail.length) {
+        err.title = detail
+          .map((d) => {
+            const [code, ...rest] = String(d.key || "").split(" ");
+            const up = rest.join(" ") || "-";
+            const n = Number(d.count) || 0;
+            // status 0 = 连接失败(超时/拒连),单独标注。
+            return code === "0"
+              ? `${up} 连接失败 ×${n}`
+              : `${up} ${code} ×${n}`;
+          })
+          .join("\n");
+      }
       costLine.append(err);
     }
   }
