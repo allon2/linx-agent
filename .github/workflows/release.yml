@@ -699,11 +699,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          wf_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
-            --jq '.workflows[] | select(.path==".github/workflows/self-heal.yml") | .id')
-          ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf_id}/runs?per_page=100" \
-            --jq '[.workflow_runs[] | select(.event=="repository_dispatch" and .status=="completed" and .conclusion=="success") | .id] | .[]')
-          if [ -z "$ids" ]; then
+          # 按**文件名**直接取 workflow 与 runs(不是列表端点):接力 run 全删后
+          # GitHub 把 workflow 标成 state=deleted,列表端点不再返回它,
+          # `gh api .../actions/workflows` 里 select 不到 → wf_id 为空 →
+          # gh api 二段查询直接 404 整步失败(2026-12-30 首跑实证)。按文件名
+          # 的两个端点在 deleted 状态下照样 200。
+          ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/self-heal.yml/runs?per_page=100" \
+            --jq '[.workflow_runs[] | select(.event=="repository_dispatch" and .status=="completed" and .conclusion=="success") | .id] | .[]' || true)
+          if [ -z "${ids:-}" ]; then
             echo "无成功接力记录,无需清理"
             exit 0
           fi

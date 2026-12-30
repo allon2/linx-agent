@@ -58,12 +58,22 @@ impl Client {
     }
 
     /// 配置文件路径(Windows 与 Unix 各自的家目录约定)。
+    ///
+    /// **dsh 0.2.x 起配置迁移**(2026-12-30 实测):`~/.dsh/settings.yaml` 被
+    /// 废弃——启动时改名 `.imported`、内容迁进 profile 补丁层
+    /// (`~/.dsh/profiles/<profile>/cordis.patch.yml` 的 `llm-pi-ai` 条目,
+    /// desktop 应用的 profile 固定叫 `desktop`)。这里返回**新路径**;写法
+    /// 见 `apply_dsh`(旧 `settings.yaml` 存在时按旧格式兼容写)。
     pub fn config_path(&self) -> Option<PathBuf> {
         let home = home_dir()?;
         Some(match self {
             Client::ClaudeCode => home.join(".claude").join("settings.json"),
             Client::Codex => home.join(".codex").join("config.toml"),
-            Client::DeepseekHarness => home.join(".dsh").join("settings.yaml"),
+            Client::DeepseekHarness => home
+                .join(".dsh")
+                .join("profiles")
+                .join("desktop")
+                .join("cordis.patch.yml"),
             // OpenCode 用 XDG 配置目录,Windows 上也在 ~/.config/opencode。
             Client::Opencode => home.join(".config").join("opencode").join("opencode.json"),
             // Antigravity CLI(agy)的设置文件。
@@ -818,10 +828,131 @@ fn codex_catalog_entry(model: &GatewayModel) -> serde_json::Value {
 // ---------- DeepSeek harness (YAML) ----------
 
 /// dsh 的 provider 必须自带 `models` 列表:不在内置目录里的 provider 没有模型就不可用。
+///
+/// **dsh 0.2.x 起写 profile 补丁层**(config_path 已指向
+/// `~/.dsh/profiles/desktop/cordis.patch.yml`):文件是 **YAML 数组**(补丁条目,
+/// 见 dsh-app-boot `applyPatches`——同 id 条目后写者整体覆盖先写者的同名键,
+/// **不做深合并**),provider 配置在 `id: llm-pi-ai` 条目的
+/// `config.providers.<名字>`。写入策略 = **读改写**:
+/// - 已有 `llm-pi-ai` 条目(如 magpie 写的)→ 把 `providers.agent-gateway`
+///   合并进该条目的 providers 映射,magpie 的条目原样保留;
+/// - 没有 → 数组尾部追加一条完整条目(带 `name`,与 magpie 的写法一致)。
+///
+/// 旧版 dsh(< 0.2,`~/.dsh/settings.yaml` 还在)按旧格式直接写——两代互不
+/// 干扰:旧文件存在优先按旧格式处理,否则按新补丁层。
 fn apply_dsh(
     path: &std::path::Path,
     base_url: &str,
     _api_key: &str,
+    models: &[GatewayModel],
+) -> Result<String, String> {
+    // 旧版兼容:settings.yaml 还在(用户没升级 dsh 或升级后没启动过)→ 按旧
+    // 格式写到同目录。path 是新路径(cordis.patch.yml),旧文件是它的曾祖目录。
+    let legacy = path
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|dsh| dsh.join("settings.yaml"));
+    if let Some(legacy) = legacy {
+        if legacy.exists() {
+            return apply_dsh_legacy(&legacy, base_url, models);
+        }
+    }
+    // ---- 新版:profile 补丁层(YAML 数组)----
+    if path.exists() {
+        backup_file(Client::DeepseekHarness, path)?;
+    } else {
+        std::fs::create_dir_all(path.parent().ok_or("路径没有父目录")?)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut entries: Vec<serde_yaml::Value> = if path.exists() {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_yaml::from_str(&text)
+            .map_err(|e| format!("cordis.patch.yml 解析失败: {e}"))?
+    } else {
+        Vec::new()
+    };
+    // 找已有 llm-pi-ai 条目(整个文件可以有多条同 id?applyPatches 后写覆盖
+    // 前写——只该有一条;取最后一条,与 dsh 的生效语义一致)。
+    let llm_idx = entries
+        .iter()
+        .rposition(|e| e.get("id").and_then(|i| i.as_str()) == Some("llm-pi-ai"));
+    let gw_provider = dsh_gateway_provider_value(base_url, models);
+    match llm_idx {
+        Some(i) => {
+            // 合并进已有条目的 config.providers(保住 magpie 等其他 provider)。
+            let entry = entries
+                .get_mut(i)
+                .and_then(|e| e.as_mapping_mut())
+                .ok_or("llm-pi-ai 条目不是映射")?;
+            let cfg = entry
+                .entry(serde_yaml::Value::String("config".into()))
+                .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+            let cfg = cfg
+                .as_mapping_mut()
+                .ok_or("llm-pi-ai 条目的 config 不是映射")?;
+            let prov = cfg
+                .entry(serde_yaml::Value::String("providers".into()))
+                .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+            let prov = prov
+                .as_mapping_mut()
+                .ok_or("llm-pi-ai config.providers 不是映射")?;
+            prov.insert(
+                serde_yaml::Value::String("agent-gateway".into()),
+                gw_provider,
+            );
+        }
+        None => {
+            // 追加完整条目(name 与 magpie 写法一致,applyPatches 的 name 校验
+            // 靠它对上 bundle;缺了会 warn "name mismatch" 后跳过——实测
+            // magpie 条目带 name: "@deepseek-ai/dsh-llm-pi-ai")。
+            entries.push(serde_yaml::to_value(serde_json::json!({
+                "id": "llm-pi-ai",
+                "name": "@deepseek-ai/dsh-llm-pi-ai",
+                "config": { "providers": { "agent-gateway": gw_provider } },
+            }))
+            .map_err(|e| e.to_string())?);
+        }
+    }
+    let out = serde_yaml::to_string(&entries).map_err(|e| e.to_string())?;
+    std::fs::write(path, out).map_err(|e| e.to_string())?;
+    Ok(format!(
+        "llm-pi-ai.providers.agent-gateway → {} ({} 个模型,密钥走 AGENT_GATEWAY_KEY 环境变量)",
+        path.display(),
+        models.len()
+    ))
+}
+
+/// agent-gateway provider 的 YAML 值(displayName/apiKeyEnv/api/baseURL/models)。
+fn dsh_gateway_provider_value(
+    base_url: &str,
+    models: &[GatewayModel],
+) -> serde_yaml::Value {
+    serde_yaml::to_value(serde_json::json!({
+        "displayName": "Linx Agent",
+        "apiKeyEnv": "AGENT_GATEWAY_KEY",
+        "api": "openai-completions",
+        "baseURL": format!("{base_url}/v1"),
+        // 模型清单:dsh 不认识自定义 provider,没有 models 的 provider 无法提供任何模型。
+        // id/name 都用网关公开名(发请求时的 slug);dsh 没有 codex 那样的 display 分离。
+        "models": models
+            .iter()
+            .map(|m| serde_json::json!({
+                "id": m.id,
+                "name": m.id,
+                "contextWindow": 200000,
+                "maxTokens": 16384,
+                "input": ["text", "image"],
+            }))
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap_or(serde_yaml::Value::Null)
+}
+
+/// 旧版 dsh(< 0.2):直接写 `~/.dsh/settings.yaml` 的 llm-pi-ai.providers 映射。
+fn apply_dsh_legacy(
+    path: &std::path::Path,
+    base_url: &str,
     models: &[GatewayModel],
 ) -> Result<String, String> {
     backup_file(Client::DeepseekHarness, path)?;
@@ -835,46 +966,9 @@ fn apply_dsh(
         .ok_or("settings.yaml 缺少 llm-pi-ai.providers 段")?
         .as_mapping_mut()
         .ok_or("llm-pi-ai.providers 不是映射")?;
-    let entry = prov
-        .entry(serde_yaml::Value::String("agent-gateway".into()))
-        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
-    let m = entry
-        .as_mapping_mut()
-        .ok_or("provider 条目不是映射")?;
-    m.insert(
-        serde_yaml::Value::String("displayName".into()),
-        serde_yaml::Value::String("Linx Agent".into()),
-    );
-    m.insert(
-        serde_yaml::Value::String("apiKeyEnv".into()),
-        serde_yaml::Value::String("AGENT_GATEWAY_KEY".into()),
-    );
-    m.insert(
-        serde_yaml::Value::String("api".into()),
-        serde_yaml::Value::String("openai-completions".into()),
-    );
-    m.insert(
-        serde_yaml::Value::String("baseURL".into()),
-        serde_yaml::Value::String(format!("{base_url}/v1")),
-    );
-    // 模型清单:dsh 不认识自定义 provider,没有 models 的 provider 无法提供任何模型。
-    // id/name 都用网关公开名(发请求时的 slug);dsh 没有 codex 那样的 display 分离。
-    let model_list: Vec<serde_yaml::Value> = models
-        .iter()
-        .map(|m| {
-            serde_yaml::to_value(serde_json::json!({
-                "id": m.id,
-                "name": m.id,
-                "contextWindow": 200000,
-                "maxTokens": 16384,
-                "input": ["text", "image"],
-            }))
-            .unwrap_or(serde_yaml::Value::Null)
-        })
-        .collect();
-    m.insert(
-        serde_yaml::Value::String("models".into()),
-        serde_yaml::Value::Sequence(model_list),
+    prov.insert(
+        serde_yaml::Value::String("agent-gateway".into()),
+        dsh_gateway_provider_value(base_url, models),
     );
     let out = serde_yaml::to_string(&v).map_err(|e| e.to_string())?;
     std::fs::write(path, out).map_err(|e| e.to_string())?;
@@ -1176,7 +1270,27 @@ fn read_base_url(client: Client, path: &std::path::Path) -> Option<String> {
                 .map(String::from)
         }
         Client::DeepseekHarness => {
+            // 新版 dsh(0.2+):profile 补丁层 YAML **数组**,条目
+            // `{id: "llm-pi-ai", config: {providers: {agent-gateway: {...}}}}`。
             let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
+            if let Some(seq) = v.as_sequence() {
+                for e in seq.iter().rev() {
+                    if e.get("id").and_then(|i| i.as_str()) != Some("llm-pi-ai") {
+                        continue;
+                    }
+                    if let Some(u) = e
+                        .get("config")
+                        .and_then(|c| c.get("providers"))
+                        .and_then(|p| p.get("agent-gateway"))
+                        .and_then(|g| g.get("baseURL"))
+                        .and_then(|b| b.as_str())
+                    {
+                        return Some(String::from(u));
+                    }
+                }
+                return None;
+            }
+            // 旧版 settings.yaml:llm-pi-ai.providers.agent-gateway.baseURL。
             v.get("llm-pi-ai")?
                 .get("providers")?
                 .get("agent-gateway")?
@@ -1649,31 +1763,106 @@ mod tests {
     fn dsh_yaml_creates_provider() {
         let dir = test_dir("dsh");
         set_test_backup_root(dir.join("backups"));
-        let path = dir.join("settings.yaml");
+        // 新版 dsh(0.2+):写 profile 补丁层(cordis.patch.yml,YAML 数组),
+        // 已有 magpie 的 llm-pi-ai 条目时合并进它的 providers,不整条覆盖。
+        let dir2 = dir.join("profiles").join("desktop");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let path = dir2.join("cordis.patch.yml");
         std::fs::write(
             &path,
-            "llm-pi-ai:\n  providers:\n    existing:\n      baseURL: http://a\n",
+            "- id: llm-pi-ai # magpie\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n  config:\n    providers:\n      magpie:\n        displayName: Magpie\n        baseURL: http://127.0.0.1:3425/v1\n",
         )
         .unwrap();
-        apply_dsh(
+        let applied = apply_dsh(
             &path,
             "http://127.0.0.1:8787",
             "k",
             &[gm("a/b", ""), gm("c/d", "")],
         )
         .unwrap();
+        assert!(applied.contains("cordis.patch.yml"), "{applied}");
         let v: serde_yaml::Value =
             serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let gw = &v["llm-pi-ai"]["providers"]["agent-gateway"];
+        let entries = v.as_sequence().unwrap();
+        assert_eq!(entries.len(), 1, "不新增条目,合并进已有 llm-pi-ai");
+        let gw = &entries[0]["config"]["providers"]["agent-gateway"];
         assert_eq!(gw["baseURL"], "http://127.0.0.1:8787/v1");
+        assert_eq!(gw["displayName"], "Linx Agent");
         // 模型清单写入且可被 dsh 解析(dsh 的 provider 必须自带 models)。
         assert_eq!(gw["models"][0]["id"], "a/b");
         assert_eq!(gw["models"][1]["name"], "c/d");
-        // 已有 provider 保留。
+        // 已有 provider(magpie)保留。
+        assert_eq!(
+            entries[0]["config"]["providers"]["magpie"]["baseURL"],
+            "http://127.0.0.1:3425/v1"
+        );
+        // 条目自带 name(applyPatches 的 name 校验需要)。
+        assert_eq!(
+            entries[0]["name"],
+            "@deepseek-ai/dsh-llm-pi-ai"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_patch_appends_entry_when_absent() {
+        let dir = test_dir("dsh-append");
+        set_test_backup_root(dir.join("backups"));
+        let dir2 = dir.join("profiles").join("desktop");
+        std::fs::create_dir_all(&dir2).unwrap();
+        let path = dir2.join("cordis.patch.yml");
+        // 只有不相关的补丁条目:agent-gateway 条目不存在 → 数组尾部追加。
+        std::fs::write(&path, "- id: ui-settings\n  config:\n    enabled: true\n").unwrap();
+        apply_dsh(&path, "http://127.0.0.1:8787", "", &[gm("a/b", "")]).unwrap();
+        let v: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let entries = v.as_sequence().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1]["id"], "llm-pi-ai");
+        assert_eq!(entries[1]["name"], "@deepseek-ai/dsh-llm-pi-ai");
+        assert_eq!(
+            entries[1]["config"]["providers"]["agent-gateway"]["baseURL"],
+            "http://127.0.0.1:8787/v1"
+        );
+        // 原有条目原样保留。
+        assert_eq!(entries[0]["id"], "ui-settings");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dsh_legacy_settings_yaml_still_supported() {
+        // 旧版 dsh(< 0.2):`~/.dsh/settings.yaml` 存在 → 按旧格式写它,
+        // 不碰 profile 补丁层。
+        let dir = test_dir("dsh-legacy");
+        set_test_backup_root(dir.join("backups"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = dir.join("settings.yaml");
+        std::fs::write(
+            &legacy,
+            "llm-pi-ai:\n  providers:\n    existing:\n      baseURL: http://a\n",
+        )
+        .unwrap();
+        let patch = dir.join("profiles").join("desktop").join("cordis.patch.yml");
+        std::fs::create_dir_all(patch.parent().unwrap()).unwrap();
+        std::fs::write(&patch, "[]").unwrap();
+        apply_dsh(
+            &patch,
+            "http://127.0.0.1:8787",
+            "k",
+            &[gm("a/b", ""), gm("c/d", "")],
+        )
+        .unwrap();
+        // 旧文件被写入,补丁层未动。
+        let v: serde_yaml::Value =
+            serde_yaml::from_str(&std::fs::read_to_string(&legacy).unwrap()).unwrap();
+        let gw = &v["llm-pi-ai"]["providers"]["agent-gateway"];
+        assert_eq!(gw["baseURL"], "http://127.0.0.1:8787/v1");
+        assert_eq!(gw["models"][0]["id"], "a/b");
         assert_eq!(
             v["llm-pi-ai"]["providers"]["existing"]["baseURL"],
             "http://a"
         );
+        assert_eq!(std::fs::read_to_string(&patch).unwrap(), "[]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
