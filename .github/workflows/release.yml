@@ -677,6 +677,43 @@ jobs:
     uses: ./.github/workflows/sync-cnb.yml
     secrets: inherit
 
+  # 清理 self-heal 接力 run(2026-12-30):自愈经 self-heal.yml 独立 workflow
+  # 接力(rerun-failed-jobs 只能由已 completed 的 run 触发,本 run 自己调永远
+  # 403,架构所限),每次接力在 Actions 列表留一条绿勾记录——中转成功即无
+  # 信息量,成功闭环后统一删掉。conclusion=success 的删,失败/取消的保留
+  # (那是"接力失败需人工处理"的信号)。放在最后一棒(镜像同步)之后:
+  # 全绿才清,任何失败保留现场不删。
+  cleanup-self-heal:
+    name: 清理 self-heal 接力记录
+    needs: [sync-cnb-mirror]
+    if: ${{ github.repository == 'allon2/linx-agent' && success() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write # DELETE /actions/runs/{id}(删接力 run)
+    steps:
+      - name: 删除成功的 self-heal 接力 run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          wf_id=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows" \
+            --jq '.workflows[] | select(.path==".github/workflows/self-heal.yml") | .id')
+          ids=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${wf_id}/runs?per_page=100" \
+            --jq '[.workflow_runs[] | select(.event=="repository_dispatch" and .status=="completed" and .conclusion=="success") | .id] | .[]')
+          if [ -z "$ids" ]; then
+            echo "无成功接力记录,无需清理"
+            exit 0
+          fi
+          for id in $ids; do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${id}")
+            echo "删除接力 run $id: HTTP $code"
+          done
+
   # **平台排队超时自愈**:hosted runner 池紧张时,build job 在队列里等 15 分钟
   # 就被平台自动取消(status=cancelled、无日志、无产物;macOS 池高发,2026-12-17
   # 连续三轮实证)。这是瞬态抖动,重跑通常就过——只重跑**没成功的 job**
