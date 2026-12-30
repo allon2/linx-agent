@@ -711,9 +711,30 @@ impl HourlyStats {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         *map.entry(layout_hour).or_insert(0) += 1;
         self.persist(&map);
+        // 跨天清理:常驻进程不重启时,内存 map 里还留着昨天(更早天)的
+        // 小时键——它们在诞生当天就随 persist 写进当天的 stats.json 了
+        // (bump 时 now 天 == 键天),跨天后每次 persist 又被整张合并进
+        // **今天**的文件:昨天的量被复制到今天文件里,读侧按"键天 ≠ 文件
+        // 天 → 旧 UTC 键"解码,昨夜 22 点的量被画到今天早上 6-7 点
+        // (2026-12-30 实测:12-29 22:00 的 407 条出现在 12-30 的 06:00)。
+        // 键天 ≠ 当前天即残留,丢弃(计数已安全落盘)。
+        let cur_day = layout_hour / 24;
+        let stale: Vec<u64> = map
+            .keys()
+            .filter(|h| *h / 24 != cur_day)
+            .copied()
+            .collect();
+        for h in stale {
+            map.remove(&h);
+        }
     }
 
     /// 把内存计数合并写进 stats.json(读盘上现值 → 叠加内存增量 → 原子写)。
+    ///
+    /// 合并时**只合并键天 == 本文件天号的键**(`h / 24 == day`):bump 的键
+    /// 恒为"当下"的布局小时,正常情况全部吻合;吻合才合并是防御——万一调用
+    /// 方传入别天的键(或时钟回拨),也别把别的天的量复制进本文件(读侧按
+    /// 键天 ≠ 文件天判旧 UTC 键,会画到错误时段,见 bump 的跨天清理注释)。
     fn persist(&self, map: &BTreeMap<u64, u64>) {
         let (day, _) = local_layout(
             SystemTime::now()
@@ -729,6 +750,9 @@ impl HourlyStats {
         // 盘上现值为底(兼容其它实例/上次进程的累计),内存值覆盖同键。
         let mut merged = read_stats_file(&path);
         for (h, c) in map.iter() {
+            if h / 24 != day {
+                continue;
+            }
             merged.insert(*h, *c);
         }
         let tmp = path.with_extension("json.tmp");
@@ -1133,6 +1157,49 @@ mod tests {
         let date = days_to_date(day);
         let map = read_stats_file(&dir.join(&date).join(STATS_FILE));
         assert_eq!(map.get(&hour), Some(&2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hourly_stats_stale_day_keys_not_carried_into_new_day() {
+        // 跨天残留(2026-12-30 实测):常驻进程跨天不重启,内存 map 里昨天
+        // 的小时键在今天的 bump 里被整张 persist 进**今天**的 stats.json,
+        // 读侧按"键天 ≠ 文件天 → 旧 UTC 键"解码,昨夜 22 点的量画到今天
+        // 06:00。修后:bump 跨天清理内存残留 + persist 只合并键天吻合的键。
+        let dir = std::env::temp_dir().join(format!("agent-gw-stats3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats = HourlyStats::new(dir.clone());
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let (day, hh) = local_layout(secs);
+        let today_hour = day * 24 + hh as u64;
+        // 模拟昨天残留:直接往内存里塞昨天的键(绕过 bump——用今日 bump 触发
+        // persist 前种下)。昨日键 = (day-1)*24 + 22。
+        let yesterday_hour = (day - 1) * 24 + 22;
+        {
+            let mut map = stats.inner.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(yesterday_hour, 407);
+        }
+        // 今天的 bump:残留键应在 persist 前被过滤(persist 不写它)、persist
+        // 后被从内存丢弃。
+        stats.bump(today_hour);
+        let date = days_to_date(day);
+        let today_map = read_stats_file(&dir.join(&date).join(STATS_FILE));
+        assert_eq!(today_map.get(&today_hour), Some(&1));
+        assert_eq!(
+            today_map.get(&yesterday_hour),
+            None,
+            "昨天的键不得混进今天的 stats.json"
+        );
+        // 内存里的残留也被丢弃(后续 persist 不再复制)。
+        assert!(!stats
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&yesterday_hour));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
