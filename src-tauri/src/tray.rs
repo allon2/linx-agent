@@ -319,11 +319,11 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
 
     TrayIconBuilder::with_id(TRAY_ID)
         .icon(icon)
-        // tooltip 显示**固定名** linx-agent.exe(不拼版本号):带编译时间戳的
-        // 版本串又长又每天变,鼠标扫过只读得眼花;完整版本号在托盘菜单的
-        // 只读「版本」项与「更新」页都有(自更新比对读 exe 内嵌 build-ts,
-        // 不依赖 tooltip 文案,删版本号不伤更新链路)。
-        .tooltip("linx-agent.exe")
+        // tooltip 显示**固定名** linx-agent(不拼版本号、不带 .exe):带编译
+        // 时间戳的版本串又长又每天变,鼠标扫过只读得眼花;完整版本号在托盘
+        // 菜单的只读「版本」项与「更新」页都有(自更新比对读 exe 内嵌
+        // build-ts,不依赖 tooltip 文案,删版本号不伤更新链路)。
+        .tooltip("linx-agent")
         .menu(&menu)
         // 左键不弹菜单:左键直接激活窗口,菜单走右键。
         .show_menu_on_left_click(false)
