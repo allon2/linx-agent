@@ -59,15 +59,17 @@
     const errors = Number(stats.errors) || 0;
 
     // 缓存命中率后缀放**费用行**(「· 命中 0%」):卡片宽 260px、行样式
-    // nowrap+ellipsis,today 行「今天: 144.47M token (输入 143.94M · 输出
-    // 500.0k)」已顶满宽度,后缀拼在它后面会被截掉(表现为"看不到命中率",
-    // 2026-12-31)。cost 行短,放得下;有输入才有命中率(prompt_total)。
+    // nowrap+ellipsis,today 行顶满宽度后拼后缀必被截(2026-12-31 两连坑:
+    // 先截「缓存命中率」,缩短输入/输出全称后 163.42M 量级仍截「输出」)。
+    // today 行本身要用**最短写法**(「今天 163.42M (入 162.9M · 出 573k)」
+    // ≈220px,最坏 999.99M 量级也 ≤220px,内容区 ~238px 放得下);
+    // 费用行短,命中率放它后面安全。
     const promptTotal = inTok + crTok + cwTok;
     const hit = promptTotal > 0 ? Math.round((crTok / promptTotal) * 100) : null;
     document.getElementById("todayLine").textContent =
-      t("tray_today") + " " + fmtTokens(totalTok) + " token (" +
-      t("tray_input") + " " + fmtTokens(inTok) + " · " +
-      t("tray_output") + " " + fmtTokens(outTok) + ")";
+      t("tray_today") + " " + fmtTokens(totalTok) + " (" +
+      t("tray_input_short") + " " + fmtTokens(inTok) + " · " +
+      t("tray_output_short") + " " + fmtTokens(outTok) + ")";
 
     const costLine = document.getElementById("costLine");
     costLine.textContent = "≈" + fmtCost(cost) + " · " + req + " " + t("tray_requests");
