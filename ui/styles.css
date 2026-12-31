@@ -1712,6 +1712,12 @@ svg.flow-links {
   color: var(--err);
 }
 
+/* 用量表「缓存命中率」低命中提醒(大输入 + 命中 < 30%):成本大头警示 */
+.log-table td.status-warn {
+  color: var(--warn, #b8860b);
+  font-weight: 600;
+}
+
 /* 筛选命中详情内容时,详情列上方显示的命中片段 */
 .log-detail-cell {
   white-space: normal;

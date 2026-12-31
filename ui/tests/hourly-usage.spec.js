@@ -144,3 +144,32 @@ test('向 get_hourly_requests 传本地今天 00:00 与当前时间(unix 秒)', 
   // now 与页面时钟差 < 10s(容测试执行延迟)。
   expect(Math.abs(args.now - Math.floor(Date.now() / 1000))).toBeLessThan(10);
 });
+
+test('指标切换:输入 token 视图柱顶数值 = 该小时输入缩写,偏好落 localStorage', async ({ page }) => {
+  const nHours = new Date().getHours() + 1;
+  const counts = new Array(nHours).fill(0);
+  counts[0] = 1;
+  const agg = aggAtHours(counts);
+  agg.tokens = {
+    hours: counts.map((_, i) => ({ input: i === 0 ? 190_000 : 0, output: i === 0 ? 500 : 0 })),
+    input: 190_000,
+    output: 500,
+    cache_read: 0,
+    cache_write: 0,
+  };
+  const cols = await loadWithAgg(page, agg);
+  // 默认请求数视图:柱顶 = 1。
+  await expect(cols.first().locator('.hourly-count')).toHaveText('1');
+  // 切到「输入」:柱顶 = 190k(fmtTokens 缩写),提示行不变。
+  await page.locator('#hourlyMetric').selectOption('input');
+  await expect(page.locator('#hourlyUsage .hourly-col').first().locator('.hourly-count')).toHaveText('190.0k');
+  // 偏好记住:重载后仍为输入视图。
+  const stored = await page.evaluate(() => localStorage.getItem('hourly-metric'));
+  expect(stored).toBe('input');
+  await page.reload();
+  await page.locator('button[data-tab="logs"]').click();
+  await expect(page.locator('#hourlyUsage .hourly-col').first().locator('.hourly-count')).toHaveText('190.0k');
+  // 切回请求数视图。
+  await page.locator('#hourlyMetric').selectOption('requests');
+  await expect(page.locator('#hourlyUsage .hourly-col').first().locator('.hourly-count')).toHaveText('1');
+});

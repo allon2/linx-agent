@@ -15,6 +15,7 @@ function agg(name, extra = {}) {
     output_tokens: 0,
     cache_read_tokens: 0,
     cache_write_tokens: 0,
+    cache_hit_rate: 0,
     body_bytes: 0,
     duration_ms: 0,
     cost_usd: 0,
@@ -56,9 +57,11 @@ test('三张表渲染:按天/密钥/模型各一行,列齐全', async ({ page })
   // token 缩写:2500 原样、15000 → 15.0k。
   await expect(dayTable.locator('tbody td').nth(3)).toHaveText('2500');
   await expect(dayTable.locator('tbody td').nth(4)).toHaveText('15.0k');
+  // 命中率列(第 7 列,缓存读写后):2500 input + 0 缓存 → 0%。
+  await expect(dayTable.locator('tbody td').nth(7)).toHaveText('0%');
   // 耗时 830ms、成本 $0.50(金额 < 1 时保留 4 位小数)。
-  await expect(dayTable.locator('tbody td').nth(7)).toHaveText('830ms');
-  await expect(dayTable.locator('tbody td').nth(8)).toHaveText('$0.5000');
+  await expect(dayTable.locator('tbody td').nth(8)).toHaveText('830ms');
+  await expect(dayTable.locator('tbody td').nth(9)).toHaveText('$0.5000');
   // 按密钥表、按模型表各一行;大 token 用 M 缩写。
   await expect(page.locator('#usageByKey tbody td').first()).toHaveText('my-key');
   await expect(page.locator('#usageByModel tbody td').first()).toHaveText('claude-sonnet-5');
@@ -68,7 +71,7 @@ test('三张表渲染:按天/密钥/模型各一行,列齐全', async ({ page })
 test('未计价请求:成本列带 * 且 title 提示', async ({ page }) => {
   const row = agg('partial-model', { requests: 3, priced: 2, cost_usd: 0.01 });
   await loadWithStats(page, { total: row, by_day: [row], by_key: [], by_model: [row] });
-  const costTd = page.locator('#usageByDay tbody td').nth(8);
+  const costTd = page.locator('#usageByDay tbody td').nth(9);
   await expect(costTd).toHaveText('$0.0100 *');
   expect(await costTd.getAttribute('title')).toBeTruthy();
 });
@@ -105,4 +108,19 @@ test('价格列出现在模型表格(输入单价/输出单价,免费列后)', a
   await expect(row.locator('td').nth(6).locator('input')).toHaveValue('15');
   // 选中列已后移到 nth(10)。
   await expect(row.locator('td').nth(10).locator('input')).toBeChecked();
+});
+
+test('低命中率:大输入 + 命中 < 30% 标警示色,小输入不标', async ({ page }) => {
+  // 2500 input + 0 缓存:prompt_total < 1M,不标。
+  const small = agg('small', { requests: 3, priced: 3, input_tokens: 2500, cache_hit_rate: 0 });
+  await loadWithStats(page, { total: small, by_day: [small], by_key: [], by_model: [] });
+  await expect(page.locator('#usageByDay tbody td').nth(7)).toHaveText('0%');
+  await expect(page.locator('#usageByDay tbody td').nth(7)).not.toHaveClass(/status-warn/);
+  // 61M input + 0 缓存(今天 csii 的画像):0% + 大输入 → status-warn + 提示。
+  const big = agg('big', { requests: 645, priced: 645, input_tokens: 61_000_000, cache_hit_rate: 0 });
+  await loadWithStats(page, { total: big, by_day: [big], by_key: [], by_model: [] });
+  const hitTd = page.locator('#usageByDay tbody td').nth(7);
+  await expect(hitTd).toHaveText('0%');
+  await expect(hitTd).toHaveClass(/status-warn/);
+  expect(await hitTd.getAttribute('title')).toBeTruthy();
 });

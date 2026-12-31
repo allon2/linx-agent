@@ -39,8 +39,9 @@ test('卡片渲染三行:应用名 / 今日 token(输入·输出) / ≈费用 ·
   });
   const card = page.locator('#card');
   await expect(card.locator('.app')).toHaveText('Linx Agent');
-  // 61M + 1M = 62M(与 Magpie 截图同款格式)。
-  await expect(card.locator('#todayLine')).toHaveText('今天: 62.00M token (输入 61.00M · 输出 1.00M)');
+  // 61M + 1M = 62M(与 Magpie 截图同款格式)。全部输入无缓存(全 0)→
+  // 命中率 0%(prompt_total = input + cache_read + cache_write > 0 就显示)。
+  await expect(card.locator('#todayLine')).toHaveText('今天: 62.00M token (输入 61.00M · 输出 1.00M) · 缓存命中率 0%');
   await expect(card.locator('#costLine')).toHaveText('≈$7.71 · 767 个请求');
 });
 
@@ -131,7 +132,8 @@ test('token 缩写:小数原样、万级 k、百万级 M', async ({ page }) => {
     },
   });
   // 2500 + 15000 = 17500 → 17.5k;输入 2500 < 1万 → 原样(app.js 同口径)。
-  await expect(page.locator('#todayLine')).toHaveText('今天: 17.5k token (输入 2500 · 输出 15.0k)');
+  // 有输入(prompt_total > 0)→ 命中率 0% 后缀。
+  await expect(page.locator('#todayLine')).toHaveText('今天: 17.5k token (输入 2500 · 输出 15.0k) · 缓存命中率 0%');
   await expect(page.locator('#costLine')).toHaveText('≈$0 · 3 个请求');
 });
 

@@ -537,6 +537,20 @@ pub fn builtin_price(model: &str) -> Option<(f64, f64)> {
     if has("deepseek") {
         return Some((0.27, 1.10));
     }
+    // --- 智谱 GLM(csii 内网常见;按智谱官方 USD 价作内部核算参考)---
+    if has("glm-4.7") || has("glm-5") || has("glm-4-plus") {
+        return Some((0.6, 2.2));
+    }
+    if has("glm-4-flash") || has("glm-4-air") {
+        return Some((0.01, 0.05));
+    }
+    if has("glm") {
+        return Some((0.6, 2.2));
+    }
+    // --- MiniMax(官方 USD 价)---
+    if has("minimax") || has("mini-max") || has("abab") {
+        return Some((0.3, 1.2));
+    }
     None
 }
 

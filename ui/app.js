@@ -5341,14 +5341,14 @@ function renderUsageTable(tableId, rows, nameHeader) {
   if (!rows.length) {
     const tr = el("tr");
     const td = el("td", "hint", t("usage_none"));
-    td.colSpan = 9;
+    td.colSpan = 10;
     tr.append(td);
     table.append(tr);
     return;
   }
   const thead = el("thead");
   const htr = el("tr");
-  [nameHeader, "usage_col_requests", "usage_col_errors", "usage_col_input", "usage_col_output", "usage_col_cache_read", "usage_col_cache_write", "usage_col_duration", "usage_col_cost"].forEach((k) =>
+  [nameHeader, "usage_col_requests", "usage_col_errors", "usage_col_input", "usage_col_output", "usage_col_cache_read", "usage_col_cache_write", "usage_col_hit_rate", "usage_col_duration", "usage_col_cost"].forEach((k) =>
     htr.append(el("th", null, t(k)))
   );
   thead.append(htr);
@@ -5365,6 +5365,19 @@ function renderUsageTable(tableId, rows, nameHeader) {
     tr.append(el("td", null, fmtTokens(r.output_tokens)));
     tr.append(el("td", null, fmtTokens(r.cache_read_tokens)));
     tr.append(el("td", null, fmtTokens(r.cache_write_tokens)));
+    // 缓存命中率:cache_read / (input + cache_read + cache_write)。恒 0%
+    // = 上游没吃到缓存(csii vLLM 不回填计量,或模型不支持)——大上下文
+    // 长会话的成本高企的直接原因,一眼可见。无缓存数据时显示 —(不是 0%,
+    // 避免误导:0% 也可能是真的全 miss,列上用 title 区分)。
+    const promptTotal = (Number(r.input_tokens) || 0) + (Number(r.cache_read_tokens) || 0) + (Number(r.cache_write_tokens) || 0);
+    const hitRate = promptTotal > 0 ? (Number(r.cache_hit_rate) || 0) : null;
+    const hitTd = el("td", null, hitRate == null ? "—" : Math.round(hitRate * 100) + "%");
+    if (hitRate != null && hitRate < 0.3 && promptTotal > 1e6) {
+      // 大输入量 + 低命中率:提示这是成本大头(有 prompt cache 的上游能省 80%+)。
+      hitTd.title = t("usage_hit_rate_low_hint");
+      hitTd.className = "status-warn";
+    }
+    tr.append(hitTd);
     tr.append(el("td", null, fmtDuration(r.duration_ms)));
     // 成本列:有计价才显示金额;存在无计价请求时提示部分未计价。
     const costTd = el("td", null, r.priced === r.requests ? fmtCost(r.cost_usd) : `${fmtCost(r.cost_usd)} *`);
@@ -5428,13 +5441,26 @@ async function renderHourlyUsage() {
   }
   const HOURS = Math.max(1, buckets.length);
   const hourStart = now - (now % 3600);
-  const max = Math.max(...buckets, 1);
-  // 数据签名:分桶与总数都没变就不重建(3 秒轮询,数据不变时重建 17 列
+  // 图表指标:请求数(默认)/ 输入 token / 输出 token(下拉切换,localStorage
+  // 记忆)。token 维度用 hourly_tokens 的逐小时分桶——"哪个小时在烧 token"
+  // 比请求数直观得多(1 轮 190k 的会话 = 1 条请求)。
+  const metric = (() => {
+    try { return localStorage.getItem("hourly-metric") || "requests"; } catch { return "requests"; }
+  })();
+  const metricSel = document.getElementById("hourlyMetric");
+  if (metricSel && metricSel.value !== metric) metricSel.value = metric;
+  const tokHours = tokens && Array.isArray(tokens.hours) ? tokens.hours : null;
+  const values = buckets.map((v, i) => {
+    if (metric === "requests" || !tokHours || !tokHours[i]) return v;
+    return Number(tokHours[i][metric]) || 0;
+  });
+  const max = Math.max(...values, 1);
+  // 数据签名:分桶/指标/总数都没变就不重建(3 秒轮询,数据不变时重建 17 列
   // 柱状 DOM 纯属浪费)。「now」小时列的高亮随钟点走,并进签名;
   // token 总量也并进签名(请求数不变但 token 变了——上游计入 usage——要重画)。
   const tokIn = tokens ? Number(tokens.input) || 0 : 0;
   const tokOut = tokens ? Number(tokens.output) || 0 : 0;
-  const sig = JSON.stringify(buckets) + "|" + total + "|" + hourStart + "|" + tokIn + "|" + tokOut;
+  const sig = JSON.stringify(buckets) + "|" + total + "|" + hourStart + "|" + tokIn + "|" + tokOut + "|" + metric;
   if (sig === lastHourlySig) return;
   lastHourlySig = sig;
   box.innerHTML = "";
@@ -5451,13 +5477,14 @@ async function renderHourlyUsage() {
     hint.textContent = `${total} ${t("hourly_usage_total_suffix").replace("(近 24 小时)", "").replace("(last 24h)", "")}${tokPart}`.trim();
   }
   for (let i = 0; i < HOURS; i++) {
-    const v = buckets[i] || 0;
+    const v = values[i] || 0;
     const hourDate = new Date((dayStart + i * 3600) * 1000);
     const hh = String(hourDate.getHours()).padStart(2, "0") + ":00";
     const col = el("div", "hourly-col" + (dayStart + i * 3600 === hourStart ? " now" : ""));
     const bar = el("div", "hourly-bar");
     bar.style.height = v ? `${Math.max((v / max) * 100, 4)}%` : "2px";
-    const count = el("div", "hourly-count", v ? String(v) : "");
+    // 柱顶数值:token 指标用缩写(190k/1.2M),请求数原样。
+    const count = el("div", "hourly-count", v ? (metric === "requests" ? String(v) : fmtTokens(v)) : "");
     const label = el("div", "hourly-label", hh);
     // 悬停 title:请求数 + 该小时的输入/输出 token(有数据才带)。
     const ht = tokens && tokens.hours && tokens.hours[i];
@@ -5469,6 +5496,15 @@ async function renderHourlyUsage() {
     box.append(col);
   }
 }
+
+// 每小时图指标切换:记住偏好并立即重画(下一次 3 秒轮询前就见效)。
+document.addEventListener("change", (ev) => {
+  const sel = ev.target && ev.target.id === "hourlyMetric" ? ev.target : null;
+  if (!sel) return;
+  try { localStorage.setItem("hourly-metric", sel.value); } catch { /* ignore */ }
+  lastHourlySig = null; // 强制重建
+  renderHourlyUsage();
+});
 
 // 日志详情弹窗:查看该次请求的输入(用户消息)与模型返回文本。
 // 骨架模式(2026-12-24 晚):表格条目只带骨架字段,input/output/body 在

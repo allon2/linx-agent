@@ -359,6 +359,11 @@ impl Agg {
     }
 
     fn to_json(&self, name: Value) -> Value {
+        // 缓存命中率:缓存命中(prompt cache 读)占全部输入口径的比例。
+        // 分母 = input + cache_read + cache_write(上游若支持缓存,重复前缀
+        // 走 cache_read,新前缀走 cache_write,裸 input 是首次/无缓存部分)。
+        // 恒 0(如 csii vLLM 不回填计量)= 该上游没吃到缓存价,一眼可见。
+        let prompt_total = self.input + self.cache_read + self.cache_write;
         json!({
             "name": name,
             "requests": self.requests,
@@ -367,6 +372,11 @@ impl Agg {
             "output_tokens": self.output,
             "cache_read_tokens": self.cache_read,
             "cache_write_tokens": self.cache_write,
+            "cache_hit_rate": if prompt_total > 0 {
+                ((self.cache_read as f64 / prompt_total as f64) * 1e4).round() / 1e4
+            } else {
+                0.0
+            },
             "body_bytes": self.body_bytes,
             "duration_ms": self.duration_ms,
             "cost_usd": (self.cost * 1e6).round() / 1e6,

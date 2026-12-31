@@ -52,14 +52,21 @@
     const req = Number(stats.requests) || 0;
     const inTok = Number(stats.input_tokens) || 0;
     const outTok = Number(stats.output_tokens) || 0;
+    const crTok = Number(stats.cache_read_tokens) || 0;
+    const cwTok = Number(stats.cache_write_tokens) || 0;
     const totalTok = inTok + outTok;
     const cost = Number(stats.cost_usd) || 0;
     const errors = Number(stats.errors) || 0;
 
+    // 今天行末尾带缓存命中率(有输入才有意义):提示「这 77M 里有没有
+    // 走缓存价」——恒 0% 说明上游没吃到缓存(计费口径下最贵的那种)。
+    const promptTotal = inTok + crTok + cwTok;
+    const hit = promptTotal > 0 ? Math.round((crTok / promptTotal) * 100) : null;
+    const hitPart = hit == null ? "" : " · " + t("usage_col_hit_rate") + " " + hit + "%";
     document.getElementById("todayLine").textContent =
       t("tray_today") + " " + fmtTokens(totalTok) + " token (" +
       t("tray_input") + " " + fmtTokens(inTok) + " · " +
-      t("tray_output") + " " + fmtTokens(outTok) + ")";
+      t("tray_output") + " " + fmtTokens(outTok) + ")" + hitPart;
 
     const costLine = document.getElementById("costLine");
     costLine.textContent = "≈" + fmtCost(cost) + " · " + req + " " + t("tray_requests");

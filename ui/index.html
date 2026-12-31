@@ -120,10 +120,15 @@
               <div id="flowDiagram" class="flow-diagram"></div>
               <p class="hint" data-i18n="flow_hint"></p>
             </div>
-            <!-- 每小时用量柱状图:近 24 小时各小时请求数。 -->
+            <!-- 每小时用量柱状图:当天 00:00 起各小时请求数/token。 -->
             <div class="panel-head">
               <h3 data-i18n="hourly_usage_title">每小时用量</h3>
               <span class="hint" id="hourlyUsageHint"></span>
+              <select id="hourlyMetric" class="input" style="margin-left:auto;width:auto;">
+                <option value="requests" data-i18n="hourly_metric_requests">请求数</option>
+                <option value="input" data-i18n="usage_col_input">输入</option>
+                <option value="output" data-i18n="usage_col_output">输出</option>
+              </select>
             </div>
             <div id="hourlyUsage" class="hourly-usage"></div>
             <!-- 用量统计:按天 / 密钥 / 模型聚合(请求数、tokens、成本)。 -->

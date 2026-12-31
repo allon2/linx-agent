@@ -76,10 +76,34 @@ pub struct GatewayState {
     /// 不缓存的话日志页会持续吃满 IO(表现为窗口"未响应")。键 = day_start,
     /// 值 = (到期 unix 秒, 结果)。
     hourly_cache: std::sync::Mutex<Option<(u64, u64, Value)>>,
+    /// **异常用量滑窗检测**(2026-12-31):5 分钟内同一客户端的输入 token /
+    /// 请求轮次超阈值时,在请求日志里记一条 `event=usage_spike` 告警——长会话
+    /// agent 循环(上下文滚到 190k × 每几秒一轮)1.5 小时能烧 77M token,
+    /// 若是意外失控(工具失败重试/客户端死循环),没有告警就只能事后从用量
+    /// 图里发现。状态 = 每 client 的 (时间戳, 输入 token, 轮次) 滑窗。
+    spike_windows: Mutex<HashMap<String, SpikeWindow>>,
 }
 
 /// 客户端缓存容量上限(代理种类 × 超时档位,实际远小于此)。
 const HTTP_CLIENT_CACHE_CAP: usize = 32;
+
+/// 异常用量滑窗参数:窗口 5 分钟;输入 token 超 20M 或轮次超 300 视为异常
+/// (正常重活:190k 上下文 × 5 秒/轮 ≈ 23M/5min 会触发——本就是该提醒的量级;
+/// 300 轮 ≈ 平均 1 秒/轮,纯失败重试循环的特征)。阈值按量级拍板,宁松勿吵:
+/// 告警只记日志不拦截,误报成本 = 一行日志。
+const SPIKE_WINDOW_SECS: u64 = 300;
+const SPIKE_INPUT_TOKENS: u64 = 20_000_000;
+const SPIKE_REQUESTS: u64 = 300;
+
+/// 单客户端的用量滑窗:5 分钟内的 (时间戳, 输入 token) 序列 + 累计轮次。
+#[derive(Default)]
+struct SpikeWindow {
+    /// (unix 秒, 该秒的输入 token)——按秒合并,窗口内条目极少。
+    buckets: Vec<(u64, u64)>,
+    requests: u64,
+    /// 最近一次告警时间:同一窗口不重复报(告警只记一次,下一窗口重新计)。
+    last_alert: u64,
+}
 
 /// 内存日志环:条目 + 单调递增序号。seq 从 1 起;0 表示"没有日志"。
 ///
@@ -430,6 +454,7 @@ impl GatewayState {
             usage: UsageStore::new(Some(crate::usage::default_usage_dir()), usage_days),
             http_clients: Mutex::new(HashMap::new()),
             hourly_cache: std::sync::Mutex::new(None),
+            spike_windows: Mutex::new(HashMap::new()),
         })
     }
 
@@ -734,8 +759,89 @@ impl GatewayState {
             rec.cache_read_tokens,
             rec.cache_write_tokens,
         );
+        // 异常用量滑窗:超阈值记 usage_spike 告警(只记日志,不拦截)。
+        // CLI 最小内存模式没有日志环,跳过(不分配检测状态,省内存)。
+        if !self.minimal {
+            self.detect_usage_spike(&rec);
+        }
         self.usage.record(rec);
     }
+
+    /// 5 分钟滑窗检测单客户端(按 client 协议 + 密钥名分组——同一把密钥的
+    /// 爆量才算同一来源)的用量;超阈值且本窗口未报过 → 记告警日志。
+    fn detect_usage_spike(&self, rec: &UsageRecord) {
+        let now = rec.time;
+        let key = format!("{}:{}", rec.client, rec.key_name);
+        let Ok(mut windows) = self.spike_windows.lock() else {
+            return;
+        };
+        // 客户端数量有限(密钥数 × 协议数);超上限整表清理(异常兜底)。
+        if windows.len() > 64 {
+            windows.clear();
+        }
+        let w = windows.entry(key).or_default();
+        // 滑窗推进:丢弃窗口外的时间桶。
+        let cutoff = now.saturating_sub(SPIKE_WINDOW_SECS);
+        w.buckets.retain(|(t, _)| *t >= cutoff);
+        if w.requests > 0 && w.buckets.is_empty() {
+            // 桶全过期但轮次没清:说明上一窗口已结束,重置轮次与告警。
+            w.requests = 0;
+            w.last_alert = 0;
+        }
+        // 计入本条(输入口径 = 裸 input + cache_write + cache_read——全量重发
+        // 的每一分都烧钱,一起算)。按秒合并成桶,窗口内条目极少。
+        let input_now = rec.input_tokens as u64
+            + rec.cache_read_tokens as u64
+            + rec.cache_write_tokens as u64;
+        match w.buckets.iter_mut().find(|(t, _)| *t == now) {
+            Some((_, i)) => *i += input_now,
+            None => w.buckets.push((now, input_now)),
+        }
+        w.requests += 1;
+        let window_input: u64 = w.buckets.iter().map(|(_, i)| i).sum();
+        if w.last_alert == 0
+            && (window_input >= SPIKE_INPUT_TOKENS || w.requests >= SPIKE_REQUESTS)
+        {
+            w.last_alert = now;
+            let summary = if window_input >= SPIKE_INPUT_TOKENS {
+                format!(
+                    "5 分钟输入 {} token(阈值 {})",
+                    fmt_int(window_input),
+                    fmt_int(SPIKE_INPUT_TOKENS)
+                )
+            } else {
+                format!(
+                    "5 分钟 {} 轮请求(阈值 {})",
+                    w.requests, SPIKE_REQUESTS
+                )
+            };
+            log_request(
+                self,
+                json!({
+                    "event": "usage_spike",
+                    "client": rec.client,
+                    "key": rec.key_name,
+                    "model": rec.model,
+                    "upstream": rec.upstream,
+                    "detail": summary,
+                    "time": format!("t{now}"),
+                }),
+            );
+        }
+    }
+}
+
+/// 千分位整数(告警文案用,如 24,581,200)。
+fn fmt_int(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// 用量文件保留天数:跟随日志保留期(同源配置,最小 1 天)。
@@ -3215,6 +3321,112 @@ mod tests {
         assert_eq!(risk_summary("uncertain\n涉及数据库删除操作"), "涉及数据库删除操作");
         assert_eq!(risk_summary("UNCERTAIN"), "内容可能违反安全政策,请人工确认");
         assert_eq!(risk_summary(""), "内容可能违反安全政策,请人工确认");
+    }
+
+    #[test]
+    fn usage_spike_fires_once_per_window() {
+        // 滑窗检测(2026-12-31):5 分钟内同客户端输入超 20M → 记一条
+        // usage_spike 告警;同窗口内不重复报;窗口过期后重新计。
+        let config = Config::default();
+        let state = GatewayState::new_with_mode(
+            config,
+            std::env::temp_dir().join("agent-gw-spike-test.json"),
+            false,
+        );
+        let mk = |t: u64, input: u64| UsageRecord {
+            time: t,
+            key_name: "k1".into(),
+            client: "anthropic".into(),
+            model: "m".into(),
+            upstream: "u".into(),
+            upstream_model: "m".into(),
+            status: 200,
+            input_tokens: input as u32,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            body_bytes: 0,
+            duration_ms: 100,
+            cost_usd: None,
+        };
+        let t0 = 1_800_000_000u64;
+        // 第 1 条 5M(未超),第 2 条 16M(累计 21M 超 20M)→ 告警 1 条。
+        state.detect_usage_spike(&mk(t0, 5_000_000));
+        state.detect_usage_spike(&mk(t0 + 60, 16_000_000));
+        // 第 3 条(同窗口内):不重复告警。
+        state.detect_usage_spike(&mk(t0 + 120, 1_000_000));
+        let count_at = |state: &GatewayState| {
+            let logs = state.logs.lock().unwrap();
+            logs.as_ref()
+                .map(|ring| {
+                    ring.entries
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.get("event").and_then(Value::as_str) == Some("usage_spike")
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(count_at(&state), 1, "同窗口只报一次");
+        // 窗口过期(> 5 分钟)后重置:再超阈值 → 新告警。
+        state.detect_usage_spike(&mk(t0 + 700, SPIKE_INPUT_TOKENS));
+        assert_eq!(count_at(&state), 2, "新窗口重新告警");
+    }
+
+    #[test]
+    fn usage_spike_requests_threshold_and_key_isolation() {
+        // 轮次阈值:小请求高频(失败重试循环)也触发;不同密钥互不影响。
+        let config = Config::default();
+        let state = GatewayState::new_with_mode(
+            config,
+            std::env::temp_dir().join("agent-gw-spike-test2.json"),
+            false,
+        );
+        let mk = |t: u64, key: &str| UsageRecord {
+            time: t,
+            key_name: key.into(),
+            client: "anthropic".into(),
+            model: "m".into(),
+            upstream: "u".into(),
+            upstream_model: "m".into(),
+            status: 200,
+            input_tokens: 100,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            body_bytes: 0,
+            duration_ms: 10,
+            cost_usd: None,
+        };
+        let t0 = 1_800_000_000u64;
+        for i in 0..SPIKE_REQUESTS {
+            state.detect_usage_spike(&mk(t0 + i, "kA"));
+        }
+        let count_at = |state: &GatewayState| {
+            let logs = state.logs.lock().unwrap();
+            logs.as_ref()
+                .map(|ring| {
+                    ring.entries
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.get("event").and_then(Value::as_str) == Some("usage_spike")
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            count_at(&state),
+            1,
+            "{} 轮小请求触发一次告警",
+            SPIKE_REQUESTS
+        );
+        // 另一把密钥同时打满同样轮次:独立滑窗,也会告警(但只 1 条)。
+        for i in 0..SPIKE_REQUESTS {
+            state.detect_usage_spike(&mk(t0 + i, "kB"));
+        }
+        assert_eq!(count_at(&state), 2, "两把密钥各告警一次");
     }
 
     #[test]
