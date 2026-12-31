@@ -58,18 +58,26 @@
     const cost = Number(stats.cost_usd) || 0;
     const errors = Number(stats.errors) || 0;
 
-    // 今天行末尾带缓存命中率(有输入才有意义):提示「这 77M 里有没有
-    // 走缓存价」——恒 0% 说明上游没吃到缓存(计费口径下最贵的那种)。
+    // 缓存命中率后缀放**费用行**(「· 命中 0%」):卡片宽 260px、行样式
+    // nowrap+ellipsis,today 行「今天: 144.47M token (输入 143.94M · 输出
+    // 500.0k)」已顶满宽度,后缀拼在它后面会被截掉(表现为"看不到命中率",
+    // 2026-12-31)。cost 行短,放得下;有输入才有命中率(prompt_total)。
     const promptTotal = inTok + crTok + cwTok;
     const hit = promptTotal > 0 ? Math.round((crTok / promptTotal) * 100) : null;
-    const hitPart = hit == null ? "" : " · " + t("usage_col_hit_rate") + " " + hit + "%";
     document.getElementById("todayLine").textContent =
       t("tray_today") + " " + fmtTokens(totalTok) + " token (" +
       t("tray_input") + " " + fmtTokens(inTok) + " · " +
-      t("tray_output") + " " + fmtTokens(outTok) + ")" + hitPart;
+      t("tray_output") + " " + fmtTokens(outTok) + ")";
 
     const costLine = document.getElementById("costLine");
     costLine.textContent = "≈" + fmtCost(cost) + " · " + req + " " + t("tray_requests");
+    // 命中率后缀(费用行,红色失败提示之前)。
+    if (hit != null) {
+      const span = document.createElement("span");
+      span.className = "muted";
+      span.textContent = " · " + t("tray_hit_rate") + " " + hit + "%";
+      costLine.append(span);
+    }
     // 有失败请求时给个暗红后缀提示(不挤占版面)。
     const old = costLine.querySelector(".err");
     if (old) old.remove();
