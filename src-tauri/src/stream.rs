@@ -293,6 +293,14 @@ impl OpenaiStreamParser {
                     usage: Usage {
                         input_tokens: u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
                         output_tokens: u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+                        // OpenAI 风格的缓存命中(prompt_tokens_details.cached_tokens)
+                        // → Anthropic 语义的 cache_read,供用量统计计半价/零价与
+                        // Claude Code 客户端透传(上游不报时为 0,无副作用)。
+                        cache_read_input_tokens: u
+                            .get("prompt_tokens_details")
+                            .and_then(|d| d.get("cached_tokens"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u32,
                         ..Default::default()
                     },
                 });
@@ -520,6 +528,11 @@ impl GeminiStreamParser {
                 usage: Usage {
                     input_tokens: um.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(0) as u32,
                     output_tokens: um.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    // Gemini 上游缓存命中(cachedContentTokenCount)→ cache_read。
+                    cache_read_input_tokens: um
+                        .get("cachedContentTokenCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32,
                     ..Default::default()
                 },
             };
@@ -871,6 +884,7 @@ impl Renderer {
                         "usage": {
                             "input_tokens": self.usage.input_tokens,
                             "output_tokens": self.usage.output_tokens,
+                            "cache_read_input_tokens": self.usage.cache_read_input_tokens,
                         },
                     }),
                 ));
@@ -957,6 +971,13 @@ impl Renderer {
                 // 只有真拿到 usage 才发(全零不发,避免客户端当 0 计费)。
                 if self.usage.input_tokens > 0 || self.usage.output_tokens > 0 {
                     let u = &self.usage;
+                    // cached_tokens:上游(经归一化 cache_read)有缓存命中才带,
+                    // 让 OpenAI 客户端按缓存价计费;全零结构保持极简不扰动旧客户端。
+                    let details = if u.cache_read_input_tokens > 0 {
+                        json!({"cached_tokens": u.cache_read_input_tokens})
+                    } else {
+                        Value::Null
+                    };
                     out.push(sse(
                         "",
                         &json!({
@@ -969,6 +990,7 @@ impl Renderer {
                                 "prompt_tokens": u.input_tokens,
                                 "completion_tokens": u.output_tokens,
                                 "total_tokens": u.input_tokens + u.output_tokens,
+                                "prompt_tokens_details": details,
                             },
                         }),
                     ));
@@ -1339,6 +1361,8 @@ impl Renderer {
                         "usageMetadata": {
                             "promptTokenCount": self.usage.input_tokens,
                             "candidatesTokenCount": self.usage.output_tokens,
+                            "totalTokenCount": self.usage.input_tokens + self.usage.output_tokens,
+                            "cachedContentTokenCount": self.usage.cache_read_input_tokens,
                         },
                     }),
                 ));
@@ -1520,6 +1544,13 @@ pub fn normal_to_openai_response(r: &NormalResponse) -> Value {
         StopReason::Refusal => "content_filter",
         _ => "stop",
     };
+    // cached_tokens:归一化 cache_read > 0 才带(上游有缓存命中),
+    // OpenAI 客户端据此按缓存价计费;无命中保持 null(不扰动旧客户端)。
+    let cached = if r.usage.cache_read_input_tokens > 0 {
+        json!({"cached_tokens": r.usage.cache_read_input_tokens})
+    } else {
+        Value::Null
+    };
     json!({
         "id": r.id,
         "object": "chat.completion",
@@ -1535,6 +1566,7 @@ pub fn normal_to_openai_response(r: &NormalResponse) -> Value {
             "prompt_tokens": r.usage.input_tokens,
             "completion_tokens": r.usage.output_tokens,
             "total_tokens": r.usage.input_tokens + r.usage.output_tokens,
+            "prompt_tokens_details": cached,
         }
     })
 }
@@ -1583,6 +1615,12 @@ pub fn normal_to_responses_response(r: &NormalResponse) -> Value {
             "input_tokens": r.usage.input_tokens,
             "output_tokens": r.usage.output_tokens,
             "total_tokens": r.usage.input_tokens + r.usage.output_tokens,
+            // OpenAI Responses 规范的缓存命中字段(有命中才带)。
+            "input_tokens_details": if r.usage.cache_read_input_tokens > 0 {
+                json!({"cached_tokens": r.usage.cache_read_input_tokens})
+            } else {
+                Value::Null
+            },
         }
     })
 }
@@ -1616,6 +1654,12 @@ pub fn normal_to_gemini_response(r: &NormalResponse) -> Value {
             "promptTokenCount": r.usage.input_tokens,
             "candidatesTokenCount": r.usage.output_tokens,
             "totalTokenCount": r.usage.input_tokens + r.usage.output_tokens,
+            // Gemini 规范的缓存命中字段(有命中才带,0 不带避免老客户端误读)。
+            "cachedContentTokenCount": if r.usage.cache_read_input_tokens > 0 {
+                json!(r.usage.cache_read_input_tokens)
+            } else {
+                json!(0)
+            },
         },
         "responseId": r.id,
         "modelVersion": r.model,
@@ -1676,6 +1720,48 @@ mod tests {
         let all = frames.join("");
         assert!(!all.contains("prompt_tokens"), "无 usage 不应发 usage chunk: {all}");
         assert!(all.contains("[DONE]"));
+    }
+
+    #[test]
+    fn openai_upstream_cached_tokens_become_cache_read() {
+        // OpenAI 上游的 prompt_tokens_details.cached_tokens → 归一化 cache_read,
+        // Anthropic 客户端看到 cache_read_input_tokens、OpenAI 客户端看到
+        // prompt_tokens_details.cached_tokens(双向透传,2026-12-31)。
+        let frames = translate_stream_frames(
+            Protocol::Openai,
+            Protocol::Anthropic,
+            "m",
+            "id",
+            &[
+                r#"{"choices":[{"delta":{"content":"hi"},"index":0}]}"#.into(),
+                r#"{"choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#.into(),
+                r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":90}}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all = frames.join("");
+        assert!(
+            all.contains(r#""cache_read_input_tokens":90"#),
+            "cached_tokens 应转成 cache_read_input_tokens: {all}"
+        );
+        // OpenAI 客户端方向:usage chunk 里回填 prompt_tokens_details.cached_tokens。
+        let frames2 = translate_stream_frames(
+            Protocol::Openai,
+            Protocol::Openai,
+            "m",
+            "id",
+            &[
+                r#"{"choices":[{"delta":{"content":"hi"},"index":0}]}"#.into(),
+                r#"{"choices":[{"delta":{},"finish_reason":"stop","index":0}]}"#.into(),
+                r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":90}}}"#.into(),
+            ],
+            Vec::new(),
+        );
+        let all2 = frames2.join("");
+        assert!(
+            all2.contains(r#""cached_tokens":90"#),
+            "OpenAI 客户端应看到 cached_tokens: {all2}"
+        );
     }
 
     #[test]

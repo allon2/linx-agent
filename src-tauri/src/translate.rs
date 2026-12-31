@@ -1540,6 +1540,14 @@ pub fn openai_response_to_normal(body: &Value) -> NormalResponse {
                 .and_then(|u| u.get("completion_tokens"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32,
+            // OpenAI 风格缓存命中(prompt_tokens_details.cached_tokens)→
+            // Anthropic 语义 cache_read(vLLM/DeepSeek 等兼容端点报缓存时,
+            // 用量统计与 Claude Code 客户端都能看到;不报为 0)。
+            cache_read_input_tokens: usage
+                .and_then(|u| u.get("prompt_tokens_details"))
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
             ..Default::default()
         },
         content,
